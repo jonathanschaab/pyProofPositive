@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from guarantees.analyzer.config import AnalyzerConfig, FailOn
+from guarantees.analyzer.config import AnalyzerConfig, ConfigError, FailOn
 from guarantees.analyzer.engine import analyze_file, analyze_paths, analyze_source
 from guarantees.analyzer.reporter import format_json, format_text
 from guarantees.analyzer.results import (
@@ -24,6 +24,7 @@ __all__ = [
     "AnalysisReport",
     "AnalyzerConfig",
     "CheckResult",
+    "ConfigError",
     "Counterexample",
     "FailOn",
     "Hint",

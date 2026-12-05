@@ -17,10 +17,10 @@ def listdir(path: str) -> list: ...
 
 @io
 @nondeterministic
-@no_raise
-def getenv(key: str) -> str: ...
+@no_raise(allowed=(TypeError,))
+def getenv(key: str) -> str | None: ...
 
 @io
 @nondeterministic
-@no_raise
+@no_raise(allowed=(ValueError, OverflowError, TypeError, OSError))
 def urandom(n: int) -> bytes: ...

@@ -1,6 +1,6 @@
-"""Probabilistic & statistical verifier for @percentile_complexity.
+"""Probabilistic and statistical verifier for ``@percentile_complexity``.
 
-Uses exact symbolic probability mass partitioning (finite discrete PMFs and
+Uses exact rational probability mass partitioning (finite discrete PMFs and
 1-D piecewise-linear ``Uniform`` branch intervals) when tractable, falling back
 to seeded Wald Sequential Probability Ratio Testing (SPRT) explicitly tagged
 with ``ProofBasis.STATISTICAL_SPRT``.
@@ -9,24 +9,37 @@ with ``ProofBasis.STATISTICAL_SPRT``.
 from __future__ import annotations
 
 import ast
+import copy
 import math
 import random
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from fractions import Fraction
 from typing import Any
 
 from guarantees.analyzer.backends.ir_interpreter import (
     InterpreterUnsupportedError,
     StepLimitExceededError,
+    collect_unobservable_c_lines,
     compile_module_for_exec,
+    eval_predicate_exec,
     eval_predicate_safe,
     run_exec_sample,
     run_safe_sample,
 )
 from guarantees.analyzer.backends.resources import (
-    _infer_stmts_complexity,
     build_size_var_map,
+    infer_stmts_complexity,
 )
 from guarantees.analyzer.callgraph import CallGraph
-from guarantees.analyzer.parser import ParsedFunction, ParsedGuarantee, ParsedModule
+from guarantees.analyzer.ir import SSACFG
+from guarantees.analyzer.lowering import lower_to_ssa
+from guarantees.analyzer.parser import (
+    ParsedFunction,
+    ParsedGuarantee,
+    ParsedModule,
+    eval_numeric_literal,
+)
 from guarantees.analyzer.results import (
     CheckResult,
     Counterexample,
@@ -37,7 +50,7 @@ from guarantees.analyzer.results import (
     SourceLocation,
 )
 from guarantees.analyzer.stubs import StubRegistry
-from guarantees.complexity import BigO
+from guarantees.complexity import BigO, Term
 from guarantees.distributions import (
     Bernoulli,
     Categorical,
@@ -50,7 +63,40 @@ from guarantees.distributions import (
     Uniform,
 )
 from guarantees.exceptions import InvalidSpecError
-from guarantees.specs import GuaranteeKind
+from guarantees.specs import (
+    DEFAULT_SPRT_ALPHA,
+    DEFAULT_SPRT_BETA,
+    DEFAULT_SPRT_DELTA,
+    DEFAULT_SPRT_MAX_SAMPLES,
+    DEFAULT_SPRT_SEED,
+    GuaranteeKind,
+)
+
+_DIRECT_EXEC_CAVEAT = (
+    "direct_exec traces Python line events after executing module top-level code; "
+    "spawned threads and unmodeled native C extensions are not metered."
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _SprtConfig:
+    alpha: float
+    beta: float
+    delta: float
+    max_samples: int
+    seed: int
+
+
+@dataclass(frozen=True, slots=True)
+class _ParsedDistBundle:
+    joint: JointDist
+    exact_categoricals: Mapping[int, tuple[tuple[Any, Fraction], ...]]
+
+
+@dataclass(frozen=True, slots=True)
+class _ReqEvalResult:
+    status: str  # "pass" | "reject" | "error" | "unsupported" | "step_limit"
+    detail: str = ""
 
 
 def check_percentile_complexity(
@@ -64,121 +110,470 @@ def check_percentile_complexity(
     max_steps: int = 50_000,
     timeout_ms: int = 5_000,
     bmc_depth: int = 16,
+    cfg: SSACFG | None = None,
+    cfgs: Mapping[str, SSACFG] | None = None,
 ) -> CheckResult:
     """Verify ``@percentile_complexity(percentile, bound, dist=...)``."""
-    assert spec.percentile is not None and spec.complexity_bound is not None
-    percentile = spec.percentile
-    target = spec.complexity_bound
     loc = spec.location
-
-    joint, err_hint = _resolve_joint_distribution(fn, spec)
-    if joint is None:
-        return CheckResult(
-            function=fn.name,
-            qualname=fn.qualname,
-            guarantee="percentile_complexity",
-            outcome=Outcome.INCONCLUSIVE,
-            proof_basis=ProofBasis.UNPROVEN_SUBSET,
-            reason_code=err_hint.code if err_hint else ReasonCode.MISSING_DISTRIBUTION,
-            message=f"Cannot verify @percentile_complexity: {err_hint.message if err_hint else 'missing distribution.'}",
-            location=loc,
-            hints=(err_hint,) if err_hint else (),
+    if spec.percentile is None or spec.complexity_bound is None:
+        return _inconclusive(
+            fn,
+            loc,
+            ReasonCode.INVALID_SPEC,
+            "Missing percentile or complexity bound in @percentile_complexity.",
+            suggestion='Pass e.g. `@percentile_complexity(0.95, O("n"))`.',
+        )
+    if mod.scope is None:
+        return _inconclusive(
+            fn,
+            loc,
+            ReasonCode.SYNTAX_ERROR,
+            f"Module scope is unavailable for `{fn.qualname}`.",
+            suggestion="Fix syntax errors before verifying @percentile_complexity.",
+        )
+    if fn.is_async:
+        return _inconclusive(
+            fn,
+            loc,
+            ReasonCode.UNSUPPORTED_CONSTRUCT,
+            f"Async function `{fn.qualname}` is not supported by @percentile_complexity.",
+            suggestion="Verify synchronous helpers individually.",
+        )
+    if fn.node.args.vararg is not None or fn.node.args.kwarg is not None:
+        return _inconclusive(
+            fn,
+            loc,
+            ReasonCode.STAR_ARGS,
+            f"Variadic function `{fn.qualname}` is not supported by @percentile_complexity.",
+            suggestion="Replace `*args`/`**kwargs` with explicit typed parameters.",
+        )
+    if isinstance(max_steps, bool) or not isinstance(max_steps, int) or max_steps < 1:
+        return _inconclusive(
+            fn,
+            loc,
+            ReasonCode.INVALID_SPEC,
+            f"`max_steps` must be a positive integer, got {max_steps!r}.",
+            suggestion="Pass a positive integer for `max_steps`.",
         )
 
-    size_map = build_size_var_map(fn, target)
+    percentile = spec.percentile
+    if isinstance(percentile, bool) or not isinstance(percentile, (int, float)):
+        return _inconclusive(
+            fn,
+            loc,
+            ReasonCode.INVALID_SPEC,
+            f"Percentile must be a finite real number in (0, 1], got {percentile!r}.",
+            suggestion="Provide a percentile strictly greater than 0.0 and at most 1.0.",
+        )
+    percentile = float(percentile)
+    if not math.isfinite(percentile) or not (0.0 < percentile <= 1.0):
+        return _inconclusive(
+            fn,
+            loc,
+            ReasonCode.INVALID_SPEC,
+            f"Percentile must be in (0.0, 1.0], got {percentile!r}.",
+            suggestion="Provide a percentile strictly greater than 0.0 and at most 1.0.",
+        )
+
+    target = spec.complexity_bound
+    sprt_cfg, sprt_err = _validate_sprt_params(spec.sprt_params, loc)
+    if sprt_cfg is None:
+        assert sprt_err is not None
+        return _inconclusive_from_hint(fn, loc, sprt_err)
+
+    req_lams, req_err = _extract_requires_lambdas(fn, loc)
+    if req_err is not None:
+        return _inconclusive_from_hint(fn, loc, req_err)
+
+    bundle, err_hint = _resolve_joint_distribution(fn, spec)
+    if bundle is None:
+        hint = err_hint or Hint(
+            code=ReasonCode.MISSING_DISTRIBUTION,
+            message="Missing input distribution.",
+            location=loc,
+            suggestion="Pass `dist=...` or attach `@input_dist(param=...)`.",
+        )
+        return _inconclusive_from_hint(fn, loc, hint)
+
+    joint = bundle.joint
+    fn_key = callgraph.key_for_function(fn)
+    active_cfg = cfg
+    if active_cfg is None and cfgs is not None:
+        active_cfg = cfgs.get(fn_key) or cfgs.get(fn.canonical_name)
+    if active_cfg is None:
+        active_cfg = lower_to_ssa(fn, mod)
+
+    size_map = build_size_var_map(fn, target_vars=target.variables())
+    target_frac = _to_exact_fraction(percentile)
+    while_cache: dict[int, BigO | None] = {}
 
     # Tier 1a: Exact 1-D piecewise-linear Uniform interval partitioning
     exact_uniform = _try_exact_uniform_interval(
-        fn, mod, joint, percentile, target, size_map, callgraph, stubs, timeout_ms, bmc_depth, loc
+        fn=fn,
+        mod=mod,
+        joint=joint,
+        percentile=percentile,
+        target_frac=target_frac,
+        target=target,
+        size_map=size_map,
+        callgraph=callgraph,
+        stubs=stubs,
+        timeout_ms=timeout_ms,
+        bmc_depth=bmc_depth,
+        active_cfg=active_cfg,
+        cfgs=cfgs,
+        loc=loc,
     )
     if exact_uniform is not None:
         return exact_uniform
 
-    # Tier 1b: Exact finite discrete probability mass enumeration
-    pmf = joint.enumerate_pmf(max_points=1024)
+    # Tier 1b: Exact finite discrete probability mass enumeration using exact Fractions
+    pmf = _enumerate_exact_joint_pmf(joint, bundle.exact_categoricals, max_points=1024)
     if pmf is not None:
         exact_disc = _try_exact_discrete_pmf(
-            fn, mod, pmf, percentile, target, size_map, callgraph, stubs, max_steps, loc
+            fn=fn,
+            mod=mod,
+            pmf=pmf,
+            req_lams=req_lams,
+            percentile=percentile,
+            target_frac=target_frac,
+            target=target,
+            size_map=size_map,
+            callgraph=callgraph,
+            stubs=stubs,
+            max_steps=max_steps,
+            timeout_ms=timeout_ms,
+            bmc_depth=bmc_depth,
+            active_cfg=active_cfg,
+            cfgs=cfgs,
+            while_cache=while_cache,
+            loc=loc,
         )
         if exact_disc is not None:
             return exact_disc
 
     # Tier 2: Seeded Wald Sequential Probability Ratio Test (SPRT)
-    alpha = float(spec.sprt_params.get("alpha", 0.01))
-    beta = float(spec.sprt_params.get("beta", 0.01))
-    delta = float(spec.sprt_params.get("delta", 0.02))
-    max_samples = int(spec.sprt_params.get("max_samples", 10_000))
-    seed = int(spec.sprt_params.get("seed", 0))
-
     return _run_sprt(
         fn=fn,
         mod=mod,
         joint=joint,
+        req_lams=req_lams,
         percentile=percentile,
         target=target,
         size_map=size_map,
         callgraph=callgraph,
         stubs=stubs,
-        alpha=alpha,
-        beta=beta,
-        delta=delta,
-        max_samples=max_samples,
-        seed=seed,
+        sprt_cfg=sprt_cfg,
         allow_exec=allow_exec,
         max_steps=max_steps,
+        timeout_ms=timeout_ms,
+        bmc_depth=bmc_depth,
+        active_cfg=active_cfg,
+        cfgs=cfgs,
+        while_cache=while_cache,
         loc=loc,
     )
 
 
+def _inconclusive(
+    fn: ParsedFunction,
+    loc: SourceLocation,
+    code: ReasonCode,
+    message: str,
+    *,
+    suggestion: str,
+    details: Mapping[str, Any] | None = None,
+) -> CheckResult:
+    hint = Hint(code=code, message=message, location=loc, suggestion=suggestion)
+    return CheckResult(
+        function=fn.name,
+        qualname=fn.qualname,
+        guarantee="percentile_complexity",
+        outcome=Outcome.INCONCLUSIVE,
+        proof_basis=ProofBasis.UNPROVEN_SUBSET,
+        reason_code=code,
+        message=f"Cannot verify @percentile_complexity: {message}",
+        location=loc,
+        hints=(hint,),
+        details=dict(details) if details is not None else {},
+    )
+
+
+def _inconclusive_from_hint(
+    fn: ParsedFunction,
+    loc: SourceLocation,
+    hint: Hint,
+    *,
+    details: Mapping[str, Any] | None = None,
+) -> CheckResult:
+    return CheckResult(
+        function=fn.name,
+        qualname=fn.qualname,
+        guarantee="percentile_complexity",
+        outcome=Outcome.INCONCLUSIVE,
+        proof_basis=ProofBasis.UNPROVEN_SUBSET,
+        reason_code=hint.code,
+        message=f"Cannot verify @percentile_complexity: {hint.message}",
+        location=loc,
+        hints=(hint,),
+        details=dict(details) if details is not None else {},
+    )
+
+
+def _to_exact_fraction(value: int | float) -> Fraction:
+    """Convert a finite ``int`` or ``float`` to its exact decimal ``Fraction`` without overflow."""
+    if isinstance(value, int) and not isinstance(value, bool):
+        return Fraction(value)
+    return Fraction(str(float(value)))
+
+
+def _validate_sprt_params(
+    params: Mapping[str, Any], loc: SourceLocation
+) -> tuple[_SprtConfig | None, Hint | None]:
+    raw_alpha = params.get("alpha", DEFAULT_SPRT_ALPHA)
+    raw_beta = params.get("beta", DEFAULT_SPRT_BETA)
+    raw_delta = params.get("delta", DEFAULT_SPRT_DELTA)
+    raw_max_samples = params.get("max_samples", DEFAULT_SPRT_MAX_SAMPLES)
+    raw_seed = params.get("seed", DEFAULT_SPRT_SEED)
+
+    for label, raw in (("alpha", raw_alpha), ("beta", raw_beta), ("delta", raw_delta)):
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            return (
+                None,
+                Hint(
+                    code=ReasonCode.INVALID_SPEC,
+                    message=f"SPRT parameter `{label}` must be a finite real number, got {raw!r}.",
+                    location=loc,
+                    suggestion=f"Specify `0.0 < {label} < 1.0`.",
+                ),
+            )
+        fv = float(raw)
+        if not math.isfinite(fv) or not (0.0 < fv < 1.0):
+            return (
+                None,
+                Hint(
+                    code=ReasonCode.INVALID_SPEC,
+                    message=f"SPRT parameter `{label}` must satisfy 0.0 < {label} < 1.0, got {fv!r}.",
+                    location=loc,
+                    suggestion=f"Choose `{label}` strictly between 0.0 and 1.0.",
+                ),
+            )
+
+    alpha = float(raw_alpha)
+    beta = float(raw_beta)
+    delta = float(raw_delta)
+    if alpha + beta >= 1.0:
+        return (
+            None,
+            Hint(
+                code=ReasonCode.INVALID_SPEC,
+                message=f"SPRT requires alpha + beta < 1.0, got {alpha + beta!r}.",
+                location=loc,
+                suggestion="Reduce `alpha` and/or `beta` so their sum is strictly below 1.0.",
+            ),
+        )
+
+    if isinstance(raw_max_samples, bool) or not isinstance(raw_max_samples, int) or raw_max_samples < 1:
+        return (
+            None,
+            Hint(
+                code=ReasonCode.INVALID_SPEC,
+                message=f"SPRT `max_samples` must be an integer >= 1, got {raw_max_samples!r}.",
+                location=loc,
+                suggestion="Pass a positive integer for `max_samples`.",
+            ),
+        )
+    if isinstance(raw_seed, bool) or not isinstance(raw_seed, int):
+        return (
+            None,
+            Hint(
+                code=ReasonCode.INVALID_SPEC,
+                message=f"SPRT `seed` must be an integer, got {raw_seed!r}.",
+                location=loc,
+                suggestion="Pass an integer literal for `seed`.",
+            ),
+        )
+    return (_SprtConfig(alpha=alpha, beta=beta, delta=delta, max_samples=raw_max_samples, seed=raw_seed), None)
+
+
+def _extract_requires_lambdas(
+    fn: ParsedFunction, loc: SourceLocation
+) -> tuple[list[ast.Lambda], Hint | None]:
+    lams: list[ast.Lambda] = []
+    for g in fn.get_guarantees(GuaranteeKind.REQUIRES):
+        if g.predicate_ast is None:
+            desc = f"`{g.predicate_name}`" if g.predicate_name else "non-lambda predicate"
+            return (
+                [],
+                Hint(
+                    code=ReasonCode.INVALID_SPEC,
+                    message=f"Non-lambda `@requires` ({desc}) cannot be evaluated for @percentile_complexity.",
+                    location=g.location or loc,
+                    suggestion="Rewrite `@requires(...)` as an inline `lambda` predicate.",
+                ),
+            )
+        lams.append(g.predicate_ast)
+    return (lams, None)
+
+
+def _var_bigo(var: str) -> BigO:
+    return BigO.from_terms([Term.from_maps(poly_exps={var: Fraction(1)})])
+
+
+def _is_dist_unbounded_positive(dist: Distribution) -> bool:
+    if isinstance(dist, Geometric):
+        return True
+    if isinstance(dist, ListDist):
+        return _is_dist_unbounded_positive(dist.length)
+    return False
+
+
+def _is_dist_zero_constant(dist: Distribution) -> bool:
+    if isinstance(dist, DiscreteUniform) and dist.low == 0 and dist.high == 0:
+        return True
+    if isinstance(dist, ListDist) and isinstance(dist.length, DiscreteUniform) and dist.length.high == 0:
+        return True
+    if isinstance(dist, Bernoulli):
+        return True
+    return False
+
+
+def _stmts_unconditionally_raise(stmts: Sequence[ast.stmt]) -> bool:
+    for stmt in stmts:
+        if isinstance(stmt, ast.Raise):
+            return True
+        if isinstance(stmt, ast.Return):
+            return False
+    return False
+
+
 def _try_exact_uniform_interval(
+    *,
     fn: ParsedFunction,
     mod: ParsedModule,
     joint: JointDist,
     percentile: float,
+    target_frac: Fraction,
     target: BigO,
-    size_map: dict[str, str],
+    size_map: Mapping[str, str],
     callgraph: CallGraph,
     stubs: StubRegistry,
     timeout_ms: int,
     bmc_depth: int,
+    active_cfg: SSACFG,
+    cfgs: Mapping[str, SSACFG] | None,
     loc: SourceLocation,
 ) -> CheckResult | None:
-    """Compute exact Lebesgue measure when top-level `if` branches on a ``Uniform(a, b)`` param."""
+    """Compute exact rational Lebesgue measure for top-level 1-D ``Uniform(a, b)`` branches."""
+    fn_key = callgraph.key_for_function(fn)
+    if callgraph.is_recursive(fn_key):
+        return None
+    if active_cfg.unsupported_stmts():
+        return None
+    if fn.get_guarantees(GuaranteeKind.REQUIRES):
+        return None
+
     dmap = joint.as_dict()
     uniform_params = {k: v for k, v in dmap.items() if isinstance(v, Uniform) and v.high > v.low}
-    if not uniform_params or not fn.node.body or fn.get_guarantees(GuaranteeKind.REQUIRES):
+    if not uniform_params or not fn.node.body:
         return None
+
     body = [
         s
         for s in fn.node.body
         if not (isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant) and isinstance(s.value.value, str))
     ]
-    if len(body) != 1 or not isinstance(body[0], ast.If):
+    if len(body) == 1 and isinstance(body[0], ast.If):
+        if_stmt = body[0]
+        t_stmts: Sequence[ast.stmt] = if_stmt.body
+        f_stmts: Sequence[ast.stmt] = if_stmt.orelse
+    elif (
+        len(body) >= 2
+        and isinstance(body[0], ast.If)
+        and not body[0].orelse
+        and body[0].body
+        and isinstance(body[0].body[-1], (ast.Return, ast.Raise))
+    ):
+        if_stmt = body[0]
+        t_stmts = if_stmt.body
+        f_stmts = body[1:]
+    else:
         return None
-    if_stmt = body[0]
+
+    if _stmts_unconditionally_raise(t_stmts) or _stmts_unconditionally_raise(f_stmts):
+        return None
+
     interval = _extract_1d_threshold(if_stmt.test, uniform_params)
     if interval is None:
         return None
     pname, lo_t, hi_t = interval
     dist = uniform_params[pname]
-    p_true = max(0.0, min(hi_t, dist.high) - max(lo_t, dist.low)) / (dist.high - dist.low)
-    p_false = 1.0 - p_true
 
-    t_cost = _infer_stmts_complexity(
-        if_stmt.body, fn=fn, mod=mod, size_map=size_map, callgraph=callgraph, stubs=stubs,
-        timeout_ms=timeout_ms, bmc_depth=bmc_depth, hints=[],
+    dist_lo = _to_exact_fraction(dist.low)
+    dist_hi = _to_exact_fraction(dist.high)
+    width = dist_hi - dist_lo
+    if width <= 0:
+        return None
+    ov_lo = dist_lo if lo_t is None else max(lo_t, dist_lo)
+    ov_hi = dist_hi if hi_t is None else min(hi_t, dist_hi)
+    overlap = max(Fraction(0), ov_hi - ov_lo)
+    p_true = overlap / width
+    p_false = Fraction(1) - p_true
+
+    var_sizes: dict[str, BigO | None] = {}
+    unbounded_vars: set[str] = set()
+    for p, pd in dmap.items():
+        if _is_dist_zero_constant(pd):
+            var_sizes[p] = BigO.constant()
+        elif isinstance(pd, (Uniform, Normal)):
+            var_sizes[p] = None
+        else:
+            var_sizes[p] = _var_bigo(size_map.get(p, p))
+            if _is_dist_unbounded_positive(pd):
+                unbounded_vars.add(p)
+
+    t_cost = infer_stmts_complexity(
+        t_stmts,
+        fn=fn,
+        mod=mod,
+        size_map=size_map,
+        callgraph=callgraph,
+        stubs=stubs,
+        timeout_ms=timeout_ms,
+        bmc_depth=bmc_depth,
+        hints=[],
+        cfg=active_cfg,
+        cfgs=cfgs,
+        var_sizes=var_sizes,
+        active=frozenset({fn_key}),
+        target_vars=target.variables(),
+        unbounded_vars=frozenset(unbounded_vars),
     )
-    f_cost = _infer_stmts_complexity(
-        if_stmt.orelse, fn=fn, mod=mod, size_map=size_map, callgraph=callgraph, stubs=stubs,
-        timeout_ms=timeout_ms, bmc_depth=bmc_depth, hints=[],
+    f_cost = infer_stmts_complexity(
+        f_stmts,
+        fn=fn,
+        mod=mod,
+        size_map=size_map,
+        callgraph=callgraph,
+        stubs=stubs,
+        timeout_ms=timeout_ms,
+        bmc_depth=bmc_depth,
+        hints=[],
+        cfg=active_cfg,
+        cfgs=cfgs,
+        var_sizes=var_sizes,
+        active=frozenset({fn_key}),
+        target_vars=target.variables(),
+        unbounded_vars=frozenset(unbounded_vars),
     )
     if t_cost is None or f_cost is None:
         return None
 
-    prob_within = (p_true if t_cost.upper <= target else 0.0) + (
-        p_false if f_cost.upper <= target else 0.0
+    prob_within = (p_true if t_cost.upper <= target else Fraction(0)) + (
+        p_false if f_cost.upper <= target else Fraction(0)
     )
-    if prob_within + 1e-12 >= percentile:
+    if prob_within >= target_frac:
+        prob_f = float(prob_within)
         return CheckResult(
             function=fn.name,
             qualname=fn.qualname,
@@ -187,17 +582,22 @@ def _try_exact_uniform_interval(
             proof_basis=ProofBasis.EXACT_SYMBOLIC_PROBABILITY,
             message=(
                 f"Verified @percentile_complexity({percentile:.4g}, {target}): "
-                f"exact probability mass P={prob_within:.6f} >= {percentile:.6f}."
+                f"exact probability mass P={prob_f:.6f} >= {percentile:.6f}."
             ),
             location=loc,
-            details={"exact_probability": prob_within, "target_percentile": percentile, "bound": str(target)},
+            details={
+                "exact_probability": prob_f,
+                "exact_probability_rational": f"{prob_within.numerator}/{prob_within.denominator}",
+                "target_percentile": percentile,
+                "bound": str(target),
+            },
         )
 
-    # Only refute if slow branch provably has lower bound > target
-    max_possible = (p_true if not (t_cost.lower > target) else 0.0) + (
-        p_false if not (f_cost.lower > target) else 0.0
+    max_possible = (p_true if not (t_cost.lower > target) else Fraction(0)) + (
+        p_false if not (f_cost.lower > target) else Fraction(0)
     )
-    if max_possible + 1e-12 < percentile:
+    if max_possible < target_frac:
+        max_f = float(max_possible)
         return CheckResult(
             function=fn.name,
             qualname=fn.qualname,
@@ -207,82 +607,241 @@ def _try_exact_uniform_interval(
             reason_code=ReasonCode.PERCENTILE_VIOLATED,
             message=(
                 f"Refuted @percentile_complexity({percentile:.4g}, {target}): "
-                f"exact probability mass within {target} is at most {max_possible:.6f} < {percentile:.6f}."
+                f"exact probability mass within {target} is at most {max_f:.6f} < {percentile:.6f}."
             ),
             location=loc,
             counterexample=Counterexample(
-                violating_value={"probability_within_bound": max_possible, "required": percentile}
+                violating_value={"probability_within_bound": max_f, "required": percentile}
             ),
-            details={"exact_probability": max_possible, "target_percentile": percentile},
+            details={
+                "exact_probability": max_f,
+                "exact_probability_rational": f"{max_possible.numerator}/{max_possible.denominator}",
+                "target_percentile": percentile,
+            },
         )
     return None
 
 
 def _extract_1d_threshold(
-    test: ast.expr, uniform_params: dict[str, Uniform]
-) -> tuple[str, float, float] | None:
+    test: ast.expr, uniform_params: Mapping[str, Uniform]
+) -> tuple[str, Fraction | None, Fraction | None] | None:
     if not isinstance(test, ast.Compare) or len(test.ops) != 1:
         return None
-    l, op, r = test.left, test.ops[0], test.comparators[0]
-    if isinstance(l, ast.Name) and l.id in uniform_params:
-        c = _const_float(r)
+    left, op, right = test.left, test.ops[0], test.comparators[0]
+    if isinstance(left, ast.Name) and left.id in uniform_params:
+        c = _eval_finite_fraction(right)
         if c is None:
             return None
         if isinstance(op, (ast.Lt, ast.LtE)):
-            return (l.id, float("-inf"), c)
+            return (left.id, None, c)
         if isinstance(op, (ast.Gt, ast.GtE)):
-            return (l.id, c, float("inf"))
-    if isinstance(r, ast.Name) and r.id in uniform_params:
-        c = _const_float(l)
+            return (left.id, c, None)
+    if isinstance(right, ast.Name) and right.id in uniform_params:
+        c = _eval_finite_fraction(left)
         if c is None:
             return None
         if isinstance(op, (ast.Lt, ast.LtE)):
-            return (r.id, c, float("inf"))
+            return (right.id, c, None)
         if isinstance(op, (ast.Gt, ast.GtE)):
-            return (r.id, float("-inf"), c)
+            return (right.id, None, c)
     return None
 
 
+def _eval_finite_fraction(node: ast.AST) -> Fraction | None:
+    val = eval_numeric_literal(node)
+    if val is None:
+        return None
+    if isinstance(val, float) and not math.isfinite(val):
+        return None
+    return _to_exact_fraction(val)
+
+
+def _enumerate_exact_dist_pmf(
+    dist: Distribution,
+    exact_categoricals: Mapping[int, tuple[tuple[Any, Fraction], ...]],
+    max_points: int,
+) -> list[tuple[Any, Fraction]] | None:
+    if isinstance(dist, DiscreteUniform):
+        count = dist.high - dist.low + 1
+        if count > max_points:
+            return None
+        p = Fraction(1, count)
+        return [(v, p) for v in range(dist.low, dist.high + 1)]
+    if isinstance(dist, Bernoulli):
+        pf = _to_exact_fraction(dist.p)
+        out: list[tuple[Any, Fraction]] = []
+        if pf > 0:
+            out.append((True, pf))
+        if pf < 1:
+            out.append((False, Fraction(1) - pf))
+        return out if len(out) <= max_points else None
+    if isinstance(dist, Categorical):
+        if len(dist.entries) > max_points:
+            return None
+        raw = exact_categoricals.get(id(dist))
+        if raw is not None:
+            total = sum((w for _, w in raw), Fraction(0))
+            if total <= 0:
+                return None
+            return [(k, w / total) for k, w in raw]
+        pairs = [(k, _to_exact_fraction(p)) for k, p in dist.entries]
+        total = sum((w for _, w in pairs), Fraction(0))
+        if total <= 0:
+            return None
+        return [(k, w / total) for k, w in pairs]
+    if isinstance(dist, ListDist):
+        len_pmf = _enumerate_exact_dist_pmf(dist.length, exact_categoricals, max_points)
+        elem_pmf = _enumerate_exact_dist_pmf(dist.element, exact_categoricals, max_points)
+        if len_pmf is None or elem_pmf is None:
+            return None
+        out_lists: list[tuple[Any, Fraction]] = []
+        k = len(elem_pmf)
+        for length_val, p_len in len_pmf:
+            if isinstance(length_val, bool) or not isinstance(length_val, int) or length_val < 0:
+                return None
+            if length_val == 0:
+                if len(out_lists) + 1 > max_points:
+                    return None
+                out_lists.append(([], p_len))
+                continue
+            if k == 0:
+                continue
+            if k > 1 and length_val > 30:
+                return None
+            count = k**length_val
+            if len(out_lists) + count > max_points:
+                return None
+            acc: list[tuple[list[Any], Fraction]] = [([], p_len)]
+            for _ in range(length_val):
+                nxt: list[tuple[list[Any], Fraction]] = []
+                for prefix, pp in acc:
+                    for ev, pe in elem_pmf:
+                        nxt.append(([*prefix, copy.deepcopy(ev)], pp * pe))
+                acc = nxt
+            out_lists.extend(acc)
+        return out_lists
+    return None
+
+
+def _enumerate_exact_joint_pmf(
+    joint: JointDist,
+    exact_categoricals: Mapping[int, tuple[tuple[Any, Fraction], ...]],
+    max_points: int = 1024,
+) -> list[tuple[dict[str, Any], Fraction]] | None:
+    acc: list[tuple[dict[str, Any], Fraction]] = [({}, Fraction(1))]
+    for name, dist in joint.params:
+        pmf = _enumerate_exact_dist_pmf(dist, exact_categoricals, max_points)
+        if pmf is None:
+            return None
+        if len(acc) * len(pmf) > max_points:
+            return None
+        nxt: list[tuple[dict[str, Any], Fraction]] = []
+        for base_map, base_p in acc:
+            for val, p in pmf:
+                merged = dict(base_map)
+                merged[name] = copy.deepcopy(val)
+                nxt.append((merged, base_p * p))
+        acc = nxt
+    return acc
+
+
 def _try_exact_discrete_pmf(
+    *,
     fn: ParsedFunction,
     mod: ParsedModule,
-    pmf: list[tuple[dict[str, Any], float]],
+    pmf: Sequence[tuple[dict[str, Any], Fraction]],
+    req_lams: Sequence[ast.Lambda],
     percentile: float,
+    target_frac: Fraction,
     target: BigO,
-    size_map: dict[str, str],
+    size_map: Mapping[str, str],
     callgraph: CallGraph,
     stubs: StubRegistry,
     max_steps: int,
+    timeout_ms: int,
+    bmc_depth: int,
+    active_cfg: SSACFG,
+    cfgs: Mapping[str, SSACFG] | None,
+    while_cache: dict[int, BigO | None],
     loc: SourceLocation,
 ) -> CheckResult | None:
-    req_lams = [
-        g.predicate_ast
-        for g in fn.get_guarantees(GuaranteeKind.REQUIRES)
-        if g.predicate_ast is not None
-    ]
-    valid_mass = 0.0
-    fast_mass = 0.0
+    valid_mass = Fraction(0)
+    fast_mass = Fraction(0)
     slow_example: tuple[dict[str, Any], str] | None = None
 
     for sample, prob in pmf:
+        sample_snap = copy.deepcopy(sample)
+        req_res = _eval_requires_sample(
+            req_lams, sample_snap, fn, mod, callgraph, stubs, cfgs=cfgs
+        )
+        if req_res.status == "reject":
+            continue
+        if req_res.status == "error":
+            return _inconclusive(
+                fn,
+                loc,
+                ReasonCode.INVALID_SPEC,
+                f"@requires predicate raised during evaluation: {req_res.detail}",
+                suggestion="Guard partial operations inside `@requires` (e.g. `n != 0 and 10 // n > 0`).",
+                details={"sample": sample_snap},
+            )
+        if req_res.status in ("unsupported", "step_limit"):
+            return None
+
         try:
-            if any(not eval_predicate_safe(lam, sample, fn, mod, callgraph, stubs) for lam in req_lams):
-                continue
             trace = run_safe_sample(
-                fn, mod, sample, size_map, callgraph, stubs, max_steps=max_steps
+                fn,
+                mod,
+                sample_snap,
+                size_map,
+                callgraph,
+                stubs,
+                max_steps=max_steps,
+                timeout_ms=timeout_ms,
+                bmc_depth=bmc_depth,
+                cfg=active_cfg,
+                cfgs=cfgs,
+                while_cache=while_cache,
             )
         except (InterpreterUnsupportedError, StepLimitExceededError):
             return None
+
+        if trace.raised is not None:
+            return _inconclusive(
+                fn,
+                loc,
+                ReasonCode.UNHANDLED_RAISE,
+                (
+                    f"`{fn.qualname}` raised unhandled `{trace.raised}` during exact PMF evaluation "
+                    f"on sample {sample_snap!r}."
+                ),
+                suggestion="Restrict inputs with `@requires(...)` or handle the exception in the function.",
+                details={
+                    "raised": trace.raised,
+                    "sample": sample_snap,
+                    "backend": "ssa_interpreter",
+                },
+            )
+
         valid_mass += prob
         if trace.executed_complexity <= target:
             fast_mass += prob
         elif slow_example is None:
-            slow_example = (sample, str(trace.executed_complexity))
+            slow_example = (sample_snap, str(trace.executed_complexity))
 
-    if valid_mass <= 0.0:
-        return None
+    if valid_mass <= 0:
+        return _inconclusive(
+            fn,
+            loc,
+            ReasonCode.SPRT_UNDECIDED,
+            f"No support points satisfied @requires across {len(pmf)} discrete point(s).",
+            suggestion="Check that the input distribution assigns positive mass to inputs satisfying `@requires`.",
+            details={"support_points": len(pmf), "valid_samples": 0},
+        )
+
     cond_prob = fast_mass / valid_mass
-    if cond_prob + 1e-12 >= percentile:
+    cond_f = float(cond_prob)
+    if cond_prob >= target_frac:
         return CheckResult(
             function=fn.name,
             qualname=fn.qualname,
@@ -291,15 +850,17 @@ def _try_exact_discrete_pmf(
             proof_basis=ProofBasis.EXACT_SYMBOLIC_PROBABILITY,
             message=(
                 f"Verified @percentile_complexity({percentile:.4g}, {target}): "
-                f"exact discrete probability P={cond_prob:.6f} >= {percentile:.6f} "
+                f"exact discrete probability P={cond_f:.6f} >= {percentile:.6f} "
                 f"over {len(pmf)} support points."
             ),
             location=loc,
             details={
-                "exact_probability": cond_prob,
+                "exact_probability": cond_f,
+                "exact_probability_rational": f"{cond_prob.numerator}/{cond_prob.denominator}",
                 "support_points": len(pmf),
                 "target_percentile": percentile,
                 "bound": str(target),
+                "backend": "ssa_interpreter",
             },
         )
     return CheckResult(
@@ -311,19 +872,98 @@ def _try_exact_discrete_pmf(
         reason_code=ReasonCode.PERCENTILE_VIOLATED,
         message=(
             f"Refuted @percentile_complexity({percentile:.4g}, {target}): "
-            f"exact discrete probability P={cond_prob:.6f} < {percentile:.6f}."
+            f"exact discrete probability P={cond_f:.6f} < {percentile:.6f}."
         ),
         location=loc,
         counterexample=Counterexample(
             inputs=slow_example[0] if slow_example else {},
             violating_value={
-                "exact_probability": cond_prob,
+                "exact_probability": cond_f,
                 "required": percentile,
                 "slow_path_complexity": slow_example[1] if slow_example else None,
             },
         ),
-        details={"exact_probability": cond_prob, "support_points": len(pmf)},
+        details={
+            "exact_probability": cond_f,
+            "exact_probability_rational": f"{cond_prob.numerator}/{cond_prob.denominator}",
+            "support_points": len(pmf),
+            "backend": "ssa_interpreter",
+        },
     )
+
+
+def _eval_requires_sample(
+    req_lams: Sequence[ast.Lambda],
+    sample: Mapping[str, Any],
+    fn: ParsedFunction,
+    mod: ParsedModule,
+    callgraph: CallGraph,
+    stubs: StubRegistry,
+    *,
+    compiled_ns: Mapping[str, Any] | None = None,
+    cfgs: Mapping[str, SSACFG] | None = None,
+    max_steps: int = 5_000,
+) -> _ReqEvalResult:
+    for lam in req_lams:
+        try:
+            verdict = eval_predicate_safe(
+                lam, sample, fn, mod, callgraph, stubs, max_steps=max_steps, cfgs=cfgs
+            )
+        except StepLimitExceededError as exc:
+            return _ReqEvalResult("step_limit", str(exc))
+        except InterpreterUnsupportedError as exc:
+            if compiled_ns is None:
+                return _ReqEvalResult("unsupported", str(exc))
+            try:
+                verdict = eval_predicate_exec(
+                    lam, sample, fn, compiled_ns=compiled_ns, max_steps=max_steps
+                )
+            except StepLimitExceededError as exec_exc:
+                return _ReqEvalResult("step_limit", str(exec_exc))
+            except InterpreterUnsupportedError as exec_exc:
+                return _ReqEvalResult("unsupported", str(exec_exc))
+        if verdict is None:
+            return _ReqEvalResult("error", f"predicate `{ast.unparse(lam)}` raised a runtime exception.")
+        if not verdict:
+            return _ReqEvalResult("reject")
+    return _ReqEvalResult("pass")
+
+
+def _compute_sprt_bounds(
+    percentile: float, cfg: _SprtConfig
+) -> tuple[float, float, float, float, float, float, float] | None:
+    """Return ``(p_low, p_high, eff_delta, upper_thr, lower_thr, inc_success, inc_fail)`` or ``None``."""
+    p_high = percentile
+    eff_delta = cfg.delta if cfg.delta < p_high else p_high * 0.5
+    p_low = p_high - eff_delta
+    if not (0.0 < p_low < p_high < 1.0):
+        return None
+    try:
+        upper_thr = math.log((1.0 - cfg.beta) / cfg.alpha)
+        lower_thr = math.log(cfg.beta / (1.0 - cfg.alpha))
+        inc_success = math.log(p_high / p_low)
+        inc_fail = math.log1p(-p_high) - math.log1p(-p_low)
+    except (ValueError, ZeroDivisionError, OverflowError):
+        return None
+    if not all(math.isfinite(v) for v in (upper_thr, lower_thr, inc_success, inc_fail)):
+        return None
+    if not (upper_thr > 0.0 > lower_thr and inc_success > 0.0 and inc_fail < 0.0):
+        return None
+    return (p_low, p_high, eff_delta, upper_thr, lower_thr, inc_success, inc_fail)
+
+
+def _sample_has_nonzero_size(sample: Mapping[str, Any]) -> bool:
+    has_sized = False
+    for val in sample.values():
+        if isinstance(val, (list, tuple, dict, set, frozenset, str, bytes, bytearray)):
+            has_sized = True
+            if len(val) > 0:
+                return True
+        elif isinstance(val, int) and not isinstance(val, bool):
+            has_sized = True
+            if val != 0:
+                return True
+    return not has_sized
 
 
 def _run_sprt(
@@ -331,118 +971,349 @@ def _run_sprt(
     fn: ParsedFunction,
     mod: ParsedModule,
     joint: JointDist,
+    req_lams: Sequence[ast.Lambda],
     percentile: float,
     target: BigO,
-    size_map: dict[str, str],
+    size_map: Mapping[str, str],
     callgraph: CallGraph,
     stubs: StubRegistry,
-    alpha: float,
-    beta: float,
-    delta: float,
-    max_samples: int,
-    seed: int,
+    sprt_cfg: _SprtConfig,
     allow_exec: bool,
     max_steps: int,
+    timeout_ms: int,
+    bmc_depth: int,
+    active_cfg: SSACFG,
+    cfgs: Mapping[str, SSACFG] | None,
+    while_cache: dict[int, BigO | None],
     loc: SourceLocation,
 ) -> CheckResult:
-    """Run seeded Wald Sequential Probability Ratio Test for ``H0: p >= p0`` vs ``H1: p <= p1``."""
-    p0 = min(1.0 - 1e-6, percentile if percentile < 1.0 else 1.0 - delta * 0.5)
-    p1 = max(1e-6, p0 - delta)
-    if p1 >= p0:
-        p1 = max(1e-6, p0 * 0.9)
+    """Run seeded Wald SPRT for ``H0: p >= p_high`` vs ``H1: p <= p_low``."""
+    is_strict_all = percentile == 1.0
+    p_low = 0.0
+    p_high = 1.0
+    eff_delta = sprt_cfg.delta
+    upper_thr = float("inf")
+    lower_thr = float("-inf")
+    inc_success = 0.0
+    inc_fail = 0.0
 
-    upper_thr = math.log((1.0 - beta) / alpha)
-    lower_thr = math.log(beta / (1.0 - alpha))
-    inc_success = math.log(p0 / p1)
-    inc_fail = math.log((1.0 - p0) / (1.0 - p1))
+    if not is_strict_all:
+        computed = _compute_sprt_bounds(percentile, sprt_cfg)
+        if computed is None:
+            return _inconclusive(
+                fn,
+                loc,
+                ReasonCode.INVALID_SPEC,
+                (
+                    f"Cannot form valid SPRT hypothesis interval for percentile={percentile!r}, "
+                    f"alpha={sprt_cfg.alpha!r}, beta={sprt_cfg.beta!r}, delta={sprt_cfg.delta!r}."
+                ),
+                suggestion="Choose a representable percentile strictly in (0, 1) and valid error bounds.",
+            )
+        p_low, p_high, eff_delta, upper_thr, lower_thr, inc_success, inc_fail = computed
 
-    req_lams = [
-        g.predicate_ast
-        for g in fn.get_guarantees(GuaranteeKind.REQUIRES)
-        if g.predicate_ast is not None
-    ]
-    rng = random.Random(seed)
+    max_draws = sprt_cfg.max_samples * 5
+    use_direct_exec = False
+    compiled_ns: dict[str, Any] | None = None
+    exceeding_c_lines: dict[int, str] = {}
+    unknown_c_lines: dict[int, str] = {}
+    watched_lines: dict[int, str] = {}
+    stmt_const_factor = max(32.0, float(_count_function_stmts(fn, mod, callgraph)) * 4.0)
+
+    def _base_details(n_valid_v: int, rate_v: float, backend_v: str) -> dict[str, Any]:
+        info: dict[str, Any] = {
+            "samples": n_valid_v,
+            "empirical_rate": rate_v,
+            "alpha": sprt_cfg.alpha,
+            "beta": sprt_cfg.beta,
+            "delta": sprt_cfg.delta,
+            "seed": sprt_cfg.seed,
+            "backend": backend_v,
+        }
+        if eff_delta != sprt_cfg.delta:
+            info["effective_delta"] = eff_delta
+        if backend_v == "direct_exec":
+            info["module_executed"] = True
+            info["non_asymptotic_caveat"] = _DIRECT_EXEC_CAVEAT
+        return info
+
+    def _switch_to_direct_exec(reason: str) -> CheckResult | None:
+        nonlocal use_direct_exec, compiled_ns, exceeding_c_lines, unknown_c_lines, watched_lines
+        if not allow_exec:
+            return CheckResult(
+                function=fn.name,
+                qualname=fn.qualname,
+                guarantee="percentile_complexity",
+                outcome=Outcome.INCONCLUSIVE,
+                proof_basis=ProofBasis.UNPROVEN_SUBSET,
+                reason_code=ReasonCode.EXEC_DISABLED,
+                message=(
+                    f"Cannot run SPRT in safe SSA interpreter ({reason}); "
+                    "direct Python execution is disabled by default."
+                ),
+                location=loc,
+                hints=(
+                    Hint(
+                        code=ReasonCode.EXEC_DISABLED,
+                        message=reason,
+                        location=loc,
+                        suggestion="Re-run with `--allow-exec` to opt into traced direct Python SPRT sampling.",
+                    ),
+                ),
+            )
+        try:
+            compiled_ns = compile_module_for_exec(mod)
+        except InterpreterUnsupportedError as exc:
+            return _inconclusive(
+                fn,
+                loc,
+                ReasonCode.UNSUPPORTED_CONSTRUCT,
+                str(exc),
+                suggestion="Ensure the module imports cleanly without top-level errors when using `--allow-exec`.",
+            )
+        exceeding_c_lines, unknown_c_lines = collect_unobservable_c_lines(
+            fn, mod, size_map, target, callgraph, stubs, cfgs=cfgs
+        )
+        watched_lines = {**exceeding_c_lines, **unknown_c_lines}
+        use_direct_exec = True
+        return None
+
+    rng = random.Random(sprt_cfg.seed)
     llr = 0.0
     n_valid = 0
     n_ok = 0
     n_draws = 0
-    max_draws = max_samples * 5
-    use_direct_exec = False
-    compiled_ns: dict[str, Any] | None = None
-    tick_budget: int | None = None
     failing_sample: dict[str, Any] | None = None
 
-    while n_valid < max_samples and n_draws < max_draws:
+    while n_valid < sprt_cfg.max_samples and n_draws < max_draws:
         n_draws += 1
-        sample = joint.sample(rng)
+        try:
+            raw_sample = joint.sample(rng)
+        except InvalidSpecError as exc:
+            return _inconclusive(
+                fn,
+                loc,
+                ReasonCode.INVALID_SPEC,
+                f"Input distribution failed while sampling: {exc}",
+                suggestion="Ensure all distribution parameters (such as `ListDist` length) are valid.",
+            )
+        sample_snap = copy.deepcopy(raw_sample)
+        backend = "direct_exec" if use_direct_exec else "ssa_interpreter"
+
+        # Evaluate @requires on EVERY sample in both ssa_interpreter and direct_exec modes.
+        req_res = _eval_requires_sample(
+            req_lams,
+            sample_snap,
+            fn,
+            mod,
+            callgraph,
+            stubs,
+            compiled_ns=compiled_ns if use_direct_exec else None,
+            cfgs=cfgs,
+        )
+        if req_res.status == "reject":
+            continue
+        if req_res.status == "error":
+            return _inconclusive(
+                fn,
+                loc,
+                ReasonCode.INVALID_SPEC,
+                f"@requires predicate raised during evaluation: {req_res.detail}",
+                suggestion="Guard partial operations inside `@requires` (e.g. `n != 0 and 10 // n > 0`).",
+                details={"sample": sample_snap, "backend": backend},
+            )
+        if req_res.status == "step_limit":
+            return _inconclusive(
+                fn,
+                loc,
+                ReasonCode.SPRT_UNDECIDED,
+                f"@requires predicate exceeded step limit: {req_res.detail}",
+                suggestion="Simplify `@requires` or restrict sampled input sizes.",
+                details={"sample": sample_snap, "backend": backend},
+            )
+        if req_res.status == "unsupported":
+            if not use_direct_exec:
+                stop_res = _switch_to_direct_exec(req_res.detail)
+                if stop_res is not None:
+                    return stop_res
+                # Reset RNG and SPRT accumulators so Bernoulli streams are never mixed.
+                rng = random.Random(sprt_cfg.seed)
+                llr = 0.0
+                n_valid = 0
+                n_ok = 0
+                n_draws = 0
+                failing_sample = None
+                continue
+            return _inconclusive(
+                fn,
+                loc,
+                ReasonCode.UNSUPPORTED_CONSTRUCT,
+                f"Cannot evaluate @requires predicate under --allow-exec: {req_res.detail}",
+                suggestion="Use a standard lambda predicate referencing function parameters.",
+                details={"backend": "direct_exec"},
+            )
 
         if not use_direct_exec:
             try:
-                if any(
-                    not eval_predicate_safe(lam, sample, fn, mod, callgraph, stubs)
-                    for lam in req_lams
-                ):
-                    continue
                 trace = run_safe_sample(
-                    fn, mod, sample, size_map, callgraph, stubs, max_steps=max_steps
+                    fn,
+                    mod,
+                    sample_snap,
+                    size_map,
+                    callgraph,
+                    stubs,
+                    max_steps=max_steps,
+                    timeout_ms=timeout_ms,
+                    bmc_depth=bmc_depth,
+                    cfg=active_cfg,
+                    cfgs=cfgs,
+                    while_cache=while_cache,
                 )
-                within = trace.executed_complexity <= target
-            except StepLimitExceededError:
-                within = False
+            except StepLimitExceededError as exc:
+                return _inconclusive(
+                    fn,
+                    loc,
+                    ReasonCode.SPRT_UNDECIDED,
+                    f"Safe interpreter hit step/allocation limit ({exc}).",
+                    suggestion="Increase `max_steps` or narrow sampled input sizes.",
+                    details={"sample": sample_snap, "backend": "ssa_interpreter"},
+                )
             except InterpreterUnsupportedError as exc:
-                if not allow_exec:
-                    return CheckResult(
-                        function=fn.name,
-                        qualname=fn.qualname,
-                        guarantee="percentile_complexity",
-                        outcome=Outcome.INCONCLUSIVE,
-                        proof_basis=ProofBasis.UNPROVEN_SUBSET,
-                        reason_code=ReasonCode.EXEC_DISABLED,
-                        message=(
-                            f"Cannot run SPRT in safe IR interpreter ({exc}); "
-                            "direct Python execution is disabled by default."
-                        ),
-                        location=loc,
-                        hints=(
-                            Hint(
-                                code=ReasonCode.EXEC_DISABLED,
-                                message=str(exc),
-                                location=loc,
-                                suggestion="Re-run with `--allow-exec` to opt into traced direct Python SPRT sampling.",
-                            ),
-                        ),
-                    )
-                use_direct_exec = True
-                compiled_ns = compile_module_for_exec(mod)
-                # Compute concrete empirical step budget scaled to target BigO
-                tick_budget = _exec_tick_budget(sample, target)
-                trace = run_exec_sample(
-                    fn, mod, sample, compiled_ns=compiled_ns, max_steps=max_steps
+                stop_res = _switch_to_direct_exec(str(exc))
+                if stop_res is not None:
+                    return stop_res
+                # Reset RNG and all SPRT accumulators so incompatible streams are never mixed.
+                rng = random.Random(sprt_cfg.seed)
+                llr = 0.0
+                n_valid = 0
+                n_ok = 0
+                n_draws = 0
+                failing_sample = None
+                continue
+
+            if trace.raised is not None:
+                return _inconclusive(
+                    fn,
+                    loc,
+                    ReasonCode.UNHANDLED_RAISE,
+                    (
+                        f"`{fn.qualname}` raised unhandled `{trace.raised}` during SPRT sampling "
+                        f"on sample {sample_snap!r}."
+                    ),
+                    suggestion="Restrict inputs with `@requires(...)` or handle the exception in the function.",
+                    details={"raised": trace.raised, "sample": sample_snap, "backend": "ssa_interpreter"},
                 )
-                within = trace.ticks <= tick_budget
+            within = trace.executed_complexity <= target
         else:
             assert compiled_ns is not None
+            tick_budget = _exec_tick_budget(
+                sample_snap,
+                target,
+                size_map,
+                const_factor=stmt_const_factor,
+                cap=max_steps * 4,
+            )
             try:
-                tick_budget = _exec_tick_budget(sample, target)
                 trace = run_exec_sample(
-                    fn, mod, sample, compiled_ns=compiled_ns, max_steps=max_steps
+                    fn,
+                    mod,
+                    sample_snap,
+                    compiled_ns=compiled_ns,
+                    max_steps=max_steps,
+                    watched_lines=watched_lines,
                 )
-                within = trace.ticks <= tick_budget
-            except StepLimitExceededError:
-                within = False
+            except InterpreterUnsupportedError as exc:
+                return _inconclusive(
+                    fn,
+                    loc,
+                    ReasonCode.UNSUPPORTED_CONSTRUCT,
+                    str(exc),
+                    suggestion="Use a top-level function or `@staticmethod` when running with `--allow-exec`.",
+                    details={"backend": "direct_exec", "module_executed": True},
+                )
+            except StepLimitExceededError as exc:
+                if tick_budget < max_steps:
+                    within = False
+                    trace = None
+                else:
+                    return _inconclusive(
+                        fn,
+                        loc,
+                        ReasonCode.SPRT_UNDECIDED,
+                        f"Direct execution hit step limit before reaching budget {tick_budget} ({exc}).",
+                        suggestion="Increase `max_steps` or narrow sampled input sizes.",
+                        details=_base_details(n_valid, (n_ok / n_valid) if n_valid else 0.0, "direct_exec"),
+                    )
+            else:
+                if trace.raised is not None:
+                    return _inconclusive(
+                        fn,
+                        loc,
+                        ReasonCode.UNHANDLED_RAISE,
+                        (
+                            f"`{fn.qualname}` raised unhandled `{trace.raised}` during --allow-exec "
+                            f"sampling on sample {sample_snap!r}."
+                        ),
+                        suggestion="Restrict inputs with `@requires(...)` or handle the exception in the function.",
+                        details={
+                            "raised": trace.raised,
+                            "sample": sample_snap,
+                            "backend": "direct_exec",
+                            "module_executed": True,
+                        },
+                    )
+                hit_unknown = [unknown_c_lines[ln] for ln in trace.hit_lines if ln in unknown_c_lines]
+                if hit_unknown and _sample_has_nonzero_size(sample_snap):
+                    return _inconclusive(
+                        fn,
+                        loc,
+                        ReasonCode.COMPLEXITY_UNPROVEN,
+                        (
+                            "Direct line tracing cannot meter native C operation(s) with unbounded cost: "
+                            + ", ".join(hit_unknown[:4])
+                            + "."
+                        ),
+                        suggestion="Replace the unmodeled C operation or prove worst-case `@complexity` directly.",
+                        details=_base_details(n_valid, (n_ok / n_valid) if n_valid else 0.0, "direct_exec"),
+                    )
+                hit_exceeding = [ln for ln in trace.hit_lines if ln in exceeding_c_lines]
+                if hit_exceeding and _sample_has_nonzero_size(sample_snap):
+                    within = False
+                else:
+                    within = trace.ticks <= tick_budget
 
         n_valid += 1
         if within:
             n_ok += 1
-            llr += inc_success
+            if not is_strict_all:
+                llr += inc_success
         else:
             if failing_sample is None:
-                failing_sample = sample
+                failing_sample = sample_snap
+            if is_strict_all:
+                rate = n_ok / n_valid
+                return CheckResult(
+                    function=fn.name,
+                    qualname=fn.qualname,
+                    guarantee="percentile_complexity",
+                    outcome=Outcome.REFUTED,
+                    proof_basis=ProofBasis.COUNTEREXAMPLE_SPRT,
+                    reason_code=ReasonCode.PERCENTILE_VIOLATED,
+                    message=(
+                        f"Refuted @percentile_complexity(1, {target}): "
+                        f"observed failing sample after {n_valid} valid sample(s) (empirical={rate:.4f} < 1.0000)."
+                    ),
+                    location=loc,
+                    counterexample=Counterexample(
+                        inputs=failing_sample,
+                        violating_value={"empirical_rate": rate, "required": percentile, "samples": n_valid},
+                    ),
+                    details=_base_details(n_valid, rate, backend),
+                )
             llr += inc_fail
 
-        if llr >= upper_thr:
+        if not is_strict_all and llr >= upper_thr:
             rate = n_ok / n_valid
-            backend = "direct_exec" if use_direct_exec else "ssa_interpreter"
             return CheckResult(
                 function=fn.name,
                 qualname=fn.qualname,
@@ -451,23 +1322,15 @@ def _run_sprt(
                 proof_basis=ProofBasis.STATISTICAL_SPRT,
                 message=(
                     f"Statistically Verified @percentile_complexity({percentile:.4g}, {target}): "
-                    f"SPRT accepted H0 (p >= {p0:.4f}) after {n_valid} samples "
-                    f"(empirical={rate:.4f}, alpha={alpha}, beta={beta}, delta={delta}, seed={seed})."
+                    f"SPRT accepted H0 (p >= {p_high:.4g}) after {n_valid} samples "
+                    f"(empirical={rate:.4f}, alpha={sprt_cfg.alpha}, beta={sprt_cfg.beta}, "
+                    f"delta={eff_delta}, seed={sprt_cfg.seed})."
                 ),
                 location=loc,
-                details={
-                    "samples": n_valid,
-                    "empirical_rate": rate,
-                    "alpha": alpha,
-                    "beta": beta,
-                    "delta": delta,
-                    "seed": seed,
-                    "backend": backend,
-                },
+                details=_base_details(n_valid, rate, backend),
             )
-        if llr <= lower_thr:
+        if not is_strict_all and llr <= lower_thr:
             rate = n_ok / n_valid
-            backend = "direct_exec" if use_direct_exec else "ssa_interpreter"
             return CheckResult(
                 function=fn.name,
                 qualname=fn.qualname,
@@ -477,25 +1340,70 @@ def _run_sprt(
                 reason_code=ReasonCode.PERCENTILE_VIOLATED,
                 message=(
                     f"Refuted @percentile_complexity({percentile:.4g}, {target}): "
-                    f"SPRT rejected H0 after {n_valid} samples (empirical={rate:.4f} < {percentile:.4f})."
+                    f"SPRT rejected H0 (p <= {p_low:.4g}) after {n_valid} samples "
+                    f"(empirical={rate:.4f} < {percentile:.4g})."
                 ),
                 location=loc,
                 counterexample=Counterexample(
                     inputs=failing_sample or {},
                     violating_value={"empirical_rate": rate, "required": percentile, "samples": n_valid},
                 ),
-                details={
-                    "samples": n_valid,
-                    "empirical_rate": rate,
-                    "alpha": alpha,
-                    "beta": beta,
-                    "delta": delta,
-                    "seed": seed,
-                    "backend": backend,
-                },
+                details=_base_details(n_valid, rate, backend),
             )
 
-    rate = (n_ok / n_valid) if n_valid else 0.0
+    backend_final = "direct_exec" if use_direct_exec else "ssa_interpreter"
+    if n_valid == 0:
+        return CheckResult(
+            function=fn.name,
+            qualname=fn.qualname,
+            guarantee="percentile_complexity",
+            outcome=Outcome.INCONCLUSIVE,
+            proof_basis=ProofBasis.UNPROVEN_SUBSET,
+            reason_code=ReasonCode.SPRT_UNDECIDED,
+            message=(
+                f"Cannot verify @percentile_complexity({percentile:.4g}, {target}): "
+                f"no sampled inputs satisfied @requires after {n_draws} draws."
+            ),
+            location=loc,
+            hints=(
+                Hint(
+                    code=ReasonCode.SPRT_UNDECIDED,
+                    message="No sampled inputs satisfied the @requires precondition(s).",
+                    location=loc,
+                    suggestion=(
+                        "Ensure @input_dist assigns positive probability mass to inputs satisfying "
+                        "@requires, or increase `max_samples`."
+                    ),
+                ),
+            ),
+            details={**_base_details(0, 0.0, backend_final), "draws": n_draws},
+        )
+
+    rate = n_ok / n_valid
+    if is_strict_all:
+        return CheckResult(
+            function=fn.name,
+            qualname=fn.qualname,
+            guarantee="percentile_complexity",
+            outcome=Outcome.INCONCLUSIVE,
+            proof_basis=ProofBasis.UNPROVEN_SUBSET,
+            reason_code=ReasonCode.SPRT_UNDECIDED,
+            message=(
+                f"Cannot verify @percentile_complexity(1, {target}): "
+                f"all {n_valid} sampled inputs passed, but sampling alone cannot prove percentile=1.0."
+            ),
+            location=loc,
+            hints=(
+                Hint(
+                    code=ReasonCode.SPRT_UNDECIDED,
+                    message="Statistical sampling can refute percentile=1.0 via counterexample but cannot prove 100% coverage.",
+                    location=loc,
+                    suggestion="Use `@complexity(...)` for worst-case proof, or a finite discrete / 1-D Uniform distribution.",
+                ),
+            ),
+            details=_base_details(n_valid, rate, backend_final),
+        )
+
     return CheckResult(
         function=fn.name,
         qualname=fn.qualname,
@@ -516,37 +1424,154 @@ def _run_sprt(
                 suggestion="Increase `max_samples` or widen indifference margin `delta`.",
             ),
         ),
-        details={"samples": n_valid, "empirical_rate": rate, "seed": seed},
+        details=_base_details(n_valid, rate, backend_final),
     )
 
 
-def _exec_tick_budget(sample: dict[str, Any], target: BigO) -> int:
-    """Compute a concrete traced line-step envelope for ``--allow-exec`` mode."""
-    size = 1
-    for v in sample.values():
-        if isinstance(v, (list, tuple, dict, set, str)):
-            size = max(size, len(v))
-        elif isinstance(v, int) and not isinstance(v, bool):
-            size = max(size, abs(v))
-    c = 32.0
+def _count_function_stmts(fn: ParsedFunction, mod: ParsedModule, callgraph: CallGraph) -> int:
+    """Count AST statement nodes in ``fn`` and direct non-recursive same-module helpers."""
+    total = sum(1 for n in ast.walk(fn.node) if isinstance(n, ast.stmt))
+    fn_key = callgraph.key_for_function(fn)
+    visited = {fn_key}
+    for callee_key in callgraph.workspace_callees(fn_key):
+        if callee_key in visited:
+            continue
+        visited.add(callee_key)
+        pair = callgraph.functions.get(callee_key)
+        if pair is not None and pair[1].filename == mod.filename:
+            total += sum(1 for n in ast.walk(pair[0].node) if isinstance(n, ast.stmt))
+    return max(1, total)
+
+
+def _param_concrete_size(val: Any) -> int:
+    if isinstance(val, (list, tuple, dict, set, frozenset, str, bytes, bytearray)):
+        return max(1, len(val))
+    if isinstance(val, int) and not isinstance(val, bool):
+        return max(1, abs(val))
+    return 1
+
+
+def _exec_tick_budget(
+    sample: Mapping[str, Any],
+    target: BigO,
+    size_map: Mapping[str, str],
+    *,
+    const_factor: float = 32.0,
+    cap: int = 200_000,
+) -> int:
+    """Compute a concrete traced line-step envelope scaled to AST size and ``target``."""
+    var_sizes: dict[str, int] = {}
+    fallback_size = 1
+    for pname, val in sample.items():
+        sz = _param_concrete_size(val)
+        fallback_size = max(fallback_size, sz)
+        sym = size_map.get(pname, pname)
+        var_sizes[sym] = max(var_sizes.get(sym, 1), sz)
+        var_sizes[pname] = max(var_sizes.get(pname, 1), sz)
+
     best = 0.0
+    limit = float(cap)
     for term in target.terms:
         val = 1.0
-        for _, base in term.exp_bases:
-            val *= float(base) ** min(size, 30)
-        for _, p in term.poly_exps:
-            val *= float(max(size, 1)) ** float(p)
-        for _, q in term.log_exps:
-            val *= math.log2(max(size, 2)) ** float(q)
+        for vname, base in term.exp_bases:
+            sz = var_sizes.get(vname, fallback_size)
+            try:
+                fbase = float(base)
+                if fbase > 1.0 and sz * math.log2(fbase) > 60.0:
+                    return cap
+                val *= fbase**sz
+            except OverflowError:
+                return cap
+            if val > limit:
+                return cap
+        for vname, p in term.poly_exps:
+            sz = var_sizes.get(vname, fallback_size)
+            try:
+                fp = float(p)
+                if sz > 1 and fp * math.log2(sz) > 60.0:
+                    return cap
+                val *= float(sz) ** fp
+            except OverflowError:
+                return cap
+            if val > limit:
+                return cap
+        for vname, q in term.log_exps:
+            sz = max(2, var_sizes.get(vname, fallback_size))
+            try:
+                val *= math.log2(sz) ** float(q)
+            except OverflowError:
+                return cap
+            if val > limit:
+                return cap
         best += val
-    return max(32, int(c * best))
+        if best * const_factor >= limit:
+            return cap
+    base_min = max(32, int(const_factor))
+    return min(cap, max(base_min, int(const_factor * best)))
+
+
+def _expected_param_names(fn: ParsedFunction) -> list[str]:
+    nodes = fn.iter_arg_nodes()
+    if fn.has_implicit_receiver() and nodes:
+        nodes = nodes[1:]
+    return [a.arg for a in nodes]
+
+
+def _validate_dist_structure(dist: Distribution) -> str | None:
+    if isinstance(dist, ListDist):
+        ln = dist.length
+        if isinstance(ln, DiscreteUniform):
+            if ln.low < 0:
+                return "ListDist length cannot be negative."
+        elif isinstance(ln, Geometric):
+            pass
+        elif isinstance(ln, Categorical):
+            for k, _ in ln.entries:
+                if isinstance(k, bool) or not isinstance(k, int) or k < 0:
+                    return f"ListDist length Categorical key must be a non-negative int, got {k!r}."
+        else:
+            return f"ListDist length must produce non-negative integers, got {type(ln).__name__}."
+        return _validate_dist_structure(dist.element)
+    if isinstance(dist, JointDist):
+        for _, sub in dist.params:
+            err = _validate_dist_structure(sub)
+            if err is not None:
+                return err
+    return None
+
+
+def _validate_param_key_set(
+    expected: Sequence[str],
+    actual: Mapping[str, Distribution],
+    loc: SourceLocation,
+    source_desc: str,
+) -> Hint | None:
+    expected_set = set(expected)
+    actual_set = set(actual)
+    extra = sorted(actual_set - expected_set)
+    if extra:
+        return Hint(
+            code=ReasonCode.UNKNOWN_PARAM,
+            message=f"Unknown parameter(s) in {source_desc}: {', '.join(extra)}.",
+            location=loc,
+            suggestion=f"Expected parameter(s): {', '.join(expected) or '(none)'}.",
+        )
+    missing = [p for p in expected if p not in actual_set]
+    if missing:
+        return Hint(
+            code=ReasonCode.MISSING_DISTRIBUTION,
+            message=f"Missing input distribution for parameter(s): {', '.join(missing)}.",
+            location=loc,
+            suggestion=f"Add {', '.join(f'{m}=...' for m in missing)} to the input distribution.",
+        )
+    return None
 
 
 def _resolve_joint_distribution(
     fn: ParsedFunction, spec: ParsedGuarantee
-) -> tuple[JointDist | None, Hint | None]:
+) -> tuple[_ParsedDistBundle | None, Hint | None]:
     loc = spec.location
-    pnames = [p for p in fn.param_names() if not (fn.is_method and p in ("self", "cls"))]
+    pnames = _expected_param_names(fn)
     input_dists = fn.get_guarantees(GuaranteeKind.INPUT_DIST)
 
     if spec.dist_ast is not None and input_dists:
@@ -560,51 +1585,102 @@ def _resolve_joint_distribution(
             ),
         )
 
+    exact_cats: dict[int, tuple[tuple[Any, Fraction], ...]] = {}
+
     if input_dists:
         mapping: dict[str, Distribution] = {}
         for id_spec in input_dists:
             for pname, d_ast in id_spec.input_dist_asts:
-                d = _parse_dist_ast(d_ast)
-                if d is None:
+                if pname in mapping:
                     return (
                         None,
                         Hint(
-                            code=ReasonCode.UNSUPPORTED_DISTRIBUTION,
-                            message=f"Unsupported distribution expression `{ast.unparse(d_ast)}` for `{pname}`.",
+                            code=ReasonCode.INVALID_SPEC,
+                            message=f"Duplicate `@input_dist` declaration for parameter `{pname}`.",
+                            location=id_spec.location,
+                            suggestion=f"Declare `{pname}=...` only once across `@input_dist` decorators.",
+                        ),
+                    )
+                d, parse_err = _parse_dist_ast(d_ast, exact_cats)
+                if d is None:
+                    code = ReasonCode.INVALID_SPEC if parse_err else ReasonCode.UNSUPPORTED_DISTRIBUTION
+                    msg = (
+                        f"Invalid distribution `{ast.unparse(d_ast)}` for `{pname}`: {parse_err}"
+                        if parse_err
+                        else f"Unsupported distribution expression `{ast.unparse(d_ast)}` for `{pname}`."
+                    )
+                    return (
+                        None,
+                        Hint(
+                            code=code,
+                            message=msg,
                             location=id_spec.location,
                             suggestion="Use DiscreteUniform, Uniform, Bernoulli, Categorical, Normal, Geometric, or ListDist.",
                         ),
                     )
+                struct_err = _validate_dist_structure(d)
+                if struct_err is not None:
+                    return (
+                        None,
+                        Hint(
+                            code=ReasonCode.INVALID_SPEC,
+                            message=f"Invalid distribution for `{pname}`: {struct_err}",
+                            location=id_spec.location,
+                            suggestion="Use a non-negative integer distribution for `ListDist` length.",
+                        ),
+                    )
                 mapping[pname] = d
-        missing = [p for p in pnames if p not in mapping]
-        if missing:
+        key_err = _validate_param_key_set(pnames, mapping, loc, "`@input_dist`")
+        if key_err is not None:
+            return (None, key_err)
+        if not mapping:
             return (
                 None,
                 Hint(
-                    code=ReasonCode.MISSING_DISTRIBUTION,
-                    message=f"Missing input distribution for parameter(s): {', '.join(missing)}.",
+                    code=ReasonCode.INVALID_SPEC,
+                    message=f"Function `{fn.qualname}` has no explicit parameters for `@input_dist`.",
                     location=loc,
-                    suggestion=f"Add {', '.join(f'{m}=...' for m in missing)} to `@input_dist(...)`.",
+                    suggestion="Use `@complexity(...)` for zero-parameter functions.",
                 ),
             )
-        return (JointDist(mapping), None)
+        return (_ParsedDistBundle(JointDist(mapping), exact_cats), None)
 
     if spec.dist_ast is not None:
-        d = _parse_dist_ast(spec.dist_ast)
+        d, parse_err = _parse_dist_ast(spec.dist_ast, exact_cats)
         if d is None:
+            code = ReasonCode.INVALID_SPEC if parse_err else ReasonCode.UNSUPPORTED_DISTRIBUTION
+            msg = (
+                f"Invalid distribution `{ast.unparse(spec.dist_ast)}`: {parse_err}"
+                if parse_err
+                else f"Unsupported distribution `{ast.unparse(spec.dist_ast)}`."
+            )
             return (
                 None,
                 Hint(
-                    code=ReasonCode.UNSUPPORTED_DISTRIBUTION,
-                    message=f"Unsupported distribution `{ast.unparse(spec.dist_ast)}`.",
+                    code=code,
+                    message=msg,
                     location=loc,
                     suggestion="Use JointDist or a standard Distribution from `guarantees`.",
                 ),
             )
+        struct_err = _validate_dist_structure(d)
+        if struct_err is not None:
+            return (
+                None,
+                Hint(
+                    code=ReasonCode.INVALID_SPEC,
+                    message=f"Invalid distribution: {struct_err}",
+                    location=loc,
+                    suggestion="Use a non-negative integer distribution for `ListDist` length.",
+                ),
+            )
         if isinstance(d, JointDist):
-            return (d, None)
+            key_err = _validate_param_key_set(pnames, d.as_dict(), loc, "`JointDist`")
+            if key_err is not None:
+                return (None, key_err)
+            return (_ParsedDistBundle(d, exact_cats), None)
         if len(pnames) == 1:
-            return (JointDist({pnames[0]: d}), None)
+            return (_ParsedDistBundle(JointDist({pnames[0]: d}), exact_cats), None)
         return (
             None,
             Hint(
@@ -626,93 +1702,135 @@ def _resolve_joint_distribution(
     )
 
 
-def _parse_dist_ast(node: ast.expr) -> Distribution | None:
-    if not isinstance(node, ast.Call):
+def _strict_int_lit(node: ast.AST | None) -> int | None:
+    if node is None:
         return None
-    name = node.func.attr if isinstance(node.func, ast.Attribute) else (
-        node.func.id if isinstance(node.func, ast.Name) else ""
+    val = eval_numeric_literal(node)
+    if isinstance(val, int) and not isinstance(val, bool):
+        return val
+    return None
+
+
+def _strict_float_lit(node: ast.AST | None) -> float | None:
+    if node is None:
+        return None
+    val = eval_numeric_literal(node)
+    if val is None:
+        return None
+    try:
+        fv = float(val)
+    except OverflowError:
+        return None
+    return fv if math.isfinite(fv) else None
+
+
+def _eval_categorical_key(node: ast.AST | None) -> tuple[bool, Any]:
+    if node is None:
+        return (False, None)
+    num = eval_numeric_literal(node)
+    if num is not None:
+        return (True, num)
+    if isinstance(node, ast.Constant):
+        return (True, node.value)
+    return (False, None)
+
+
+def _parse_dist_ast(
+    node: ast.expr,
+    exact_cats: dict[int, tuple[tuple[Any, Fraction], ...]],
+) -> tuple[Distribution | None, str | None]:
+    """Parse a distribution constructor AST call into ``(Distribution, error_detail)``."""
+    if not isinstance(node, ast.Call):
+        return (None, None)
+    if any(isinstance(a, ast.Starred) for a in node.args) or any(kw.arg is None for kw in node.keywords):
+        return (None, None)
+    name = (
+        node.func.attr
+        if isinstance(node.func, ast.Attribute)
+        else (node.func.id if isinstance(node.func, ast.Name) else "")
     )
     kw = {k.arg: k.value for k in node.keywords if k.arg is not None}
     try:
         if name == "DiscreteUniform":
-            lo = _const_int(node.args[0] if len(node.args) >= 1 else kw.get("low"))
-            hi = _const_int(node.args[1] if len(node.args) >= 2 else kw.get("high"))
+            lo = _strict_int_lit(node.args[0] if len(node.args) >= 1 else kw.get("low"))
+            hi = _strict_int_lit(node.args[1] if len(node.args) >= 2 else kw.get("high"))
             if lo is not None and hi is not None:
-                return DiscreteUniform(lo, hi)
+                return (DiscreteUniform(lo, hi), None)
         elif name == "Uniform":
-            lo = _const_float(node.args[0] if len(node.args) >= 1 else kw.get("low"))
-            hi = _const_float(node.args[1] if len(node.args) >= 2 else kw.get("high"))
+            lo = _strict_float_lit(node.args[0] if len(node.args) >= 1 else kw.get("low"))
+            hi = _strict_float_lit(node.args[1] if len(node.args) >= 2 else kw.get("high"))
             if lo is not None and hi is not None:
-                return Uniform(lo, hi)
+                return (Uniform(lo, hi), None)
         elif name == "Bernoulli":
-            p = _const_float(node.args[0] if len(node.args) >= 1 else kw.get("p"))
+            p = _strict_float_lit(node.args[0] if len(node.args) >= 1 else kw.get("p"))
             if p is not None:
-                return Bernoulli(p)
+                return (Bernoulli(p), None)
         elif name == "Geometric":
-            p = _const_float(node.args[0] if len(node.args) >= 1 else kw.get("p"))
+            p = _strict_float_lit(node.args[0] if len(node.args) >= 1 else kw.get("p"))
             if p is not None:
-                return Geometric(p)
+                return (Geometric(p), None)
         elif name == "Normal":
-            mu = _const_float(node.args[0] if len(node.args) >= 1 else kw.get("mean"))
-            sd = _const_float(node.args[1] if len(node.args) >= 2 else kw.get("std"))
+            mu = _strict_float_lit(node.args[0] if len(node.args) >= 1 else kw.get("mean"))
+            sd = _strict_float_lit(node.args[1] if len(node.args) >= 2 else kw.get("std"))
             if mu is not None and sd is not None:
-                return Normal(mu, sd)
+                return (Normal(mu, sd), None)
         elif name == "Categorical":
-            wn = node.args[0] if node.args else kw.get("weights")
+            wn = node.args[0] if node.args else kw.get("entries", kw.get("weights"))
+            pairs: list[tuple[Any, float]] = []
+            exact_pairs: list[tuple[Any, Fraction]] = []
             if isinstance(wn, ast.Dict):
-                weights: dict[Any, float] = {}
-                for k, v in zip(wn.keys, wn.values):
-                    if k is None or not isinstance(k, ast.Constant):
-                        return None
-                    fv = _const_float(v)
-                    if fv is None:
-                        return None
-                    weights[k.value] = fv
-                return Categorical(weights)
+                for k_node, v_node in zip(wn.keys, wn.values):
+                    ok, kval = _eval_categorical_key(k_node)
+                    if not ok:
+                        return (None, None)
+                    fv = _strict_float_lit(v_node)
+                    wf = _eval_finite_fraction(v_node)
+                    if fv is None or wf is None:
+                        return (None, None)
+                    pairs.append((kval, fv))
+                    exact_pairs.append((kval, wf))
+                cat = Categorical(pairs)
+                exact_cats[id(cat)] = tuple(exact_pairs)
+                return (cat, None)
+            if isinstance(wn, (ast.List, ast.Tuple)):
+                for elt in wn.elts:
+                    if not isinstance(elt, ast.Tuple) or len(elt.elts) != 2:
+                        return (None, None)
+                    ok, kval = _eval_categorical_key(elt.elts[0])
+                    if not ok:
+                        return (None, None)
+                    fv = _strict_float_lit(elt.elts[1])
+                    wf = _eval_finite_fraction(elt.elts[1])
+                    if fv is None or wf is None:
+                        return (None, None)
+                    pairs.append((kval, fv))
+                    exact_pairs.append((kval, wf))
+                cat = Categorical(pairs)
+                exact_cats[id(cat)] = tuple(exact_pairs)
+                return (cat, None)
         elif name == "ListDist":
             el_n = node.args[0] if len(node.args) >= 1 else kw.get("element")
             ln_n = node.args[1] if len(node.args) >= 2 else kw.get("length")
             if el_n is not None and ln_n is not None:
-                el = _parse_dist_ast(el_n)
-                ln = _parse_dist_ast(ln_n)
-                if el is not None and ln is not None:
-                    return ListDist(el, ln)
+                el, el_err = _parse_dist_ast(el_n, exact_cats)
+                if el is None:
+                    return (None, el_err)
+                ln, ln_err = _parse_dist_ast(ln_n, exact_cats)
+                if ln is None:
+                    return (None, ln_err)
+                return (ListDist(el, ln), None)
         elif name == "JointDist":
             pn = node.args[0] if node.args else kw.get("params")
             if isinstance(pn, ast.Dict):
-                pmap: dict[str, Distribution] = {}
-                for k, v in zip(pn.keys, pn.values):
-                    if not isinstance(k, ast.Constant) or not isinstance(k.value, str):
-                        return None
-                    sub = _parse_dist_ast(v)
+                pmap: list[tuple[str, Distribution]] = []
+                for k_node, v_node in zip(pn.keys, pn.values):
+                    if not isinstance(k_node, ast.Constant) or not isinstance(k_node.value, str):
+                        return (None, None)
+                    sub, sub_err = _parse_dist_ast(v_node, exact_cats)
                     if sub is None:
-                        return None
-                    pmap[k.value] = sub
-                return JointDist(pmap)
-    except InvalidSpecError:
-        return None
-    return None
-
-
-def _const_int(node: ast.AST | None) -> int | None:
-    if node is None:
-        return None
-    if isinstance(node, ast.Constant) and isinstance(node.value, int) and not isinstance(node.value, bool):
-        return node.value
-    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
-        inner = _const_int(node.operand)
-        if inner is not None:
-            return inner if isinstance(node.op, ast.UAdd) else -inner
-    return None
-
-
-def _const_float(node: ast.AST | None) -> float | None:
-    if node is None:
-        return None
-    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
-        return float(node.value)
-    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
-        inner = _const_float(node.operand)
-        if inner is not None:
-            return inner if isinstance(node.op, ast.UAdd) else -inner
-    return None
+                        return (None, sub_err)
+                    pmap.append((k_node.value, sub))
+                return (JointDist(pmap), None)
+    except InvalidSpecError as exc:
+        return (None, str(exc))
+    return (None, None)

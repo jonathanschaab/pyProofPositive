@@ -13,7 +13,7 @@ _LOG = logging.getLogger(__name__)
 _BUILTINS_STUBS_DIR = Path(__file__).parent / "builtins_stubs"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class StubEntry:
     """Trusted external guarantee signature loaded from a ``.guarantees.pyi`` file."""
 
@@ -81,7 +81,13 @@ class StubRegistry:
                 if not root.exists():
                     _LOG.debug("Stub path does not exist (%s): %s", tier_name, root)
                     continue
-                files = [root] if root.is_file() else sorted(root.glob("*.guarantees.pyi"))
+                if root.is_file():
+                    files = [root]
+                else:
+                    # Sibling dirs scan non-recursively next to analyzed files;
+                    # explicit CLI/project/builtin roots scan recursively.
+                    globber = root.glob if tier_name == "sibling" else root.rglob
+                    files = sorted(f for f in globber("*.guarantees.pyi") if f.is_file())
                 for stub_file in files:
                     resolved = stub_file.resolve()
                     if resolved in seen_files:
@@ -96,24 +102,41 @@ class StubRegistry:
             msg = f"Stub diagnostic in {path.name}:{diag.location.line}: {diag.message}"
             _LOG.info(msg)
             self._diagnostics.append(msg)
+        seen_in_file: set[str] = set()
         for fn in parsed.functions:
-            canonical = f"{parsed.module_name}.{fn.qualname}"
-            if canonical not in self._entries:
-                self._entries[canonical] = StubEntry(
-                    canonical_name=canonical,
-                    function=fn,
-                    source_file=str(path),
-                    precedence_tier=tier,
+            for diag in fn.diagnostics:
+                msg = (
+                    f"Stub diagnostic in {path.name}:{diag.location.line} "
+                    f"({fn.qualname}): {diag.message}"
                 )
-            # Also allow looking up builtin container methods without "builtins." prefix
+                _LOG.info(msg)
+                self._diagnostics.append(msg)
+            canonical = f"{parsed.module_name}.{fn.qualname}"
+            if canonical in seen_in_file:
+                msg = (
+                    f"Duplicate stub definition for `{canonical}` in "
+                    f"{path.name}:{fn.location.line}; keeping first definition."
+                )
+                _LOG.info(msg)
+                self._diagnostics.append(msg)
+                continue
+            seen_in_file.add(canonical)
+            entry = StubEntry(
+                canonical_name=canonical,
+                function=fn,
+                source_file=str(path),
+                precedence_tier=tier,
+            )
+            if canonical not in self._entries:
+                self._entries[canonical] = entry
+            # Keep builtin container aliases consistent between `list.m` and `builtins.list.m`.
             if parsed.module_name == "builtins" and "." in fn.qualname:
                 if fn.qualname not in self._entries:
-                    self._entries[fn.qualname] = StubEntry(
-                        canonical_name=canonical,
-                        function=fn,
-                        source_file=str(path),
-                        precedence_tier=tier,
-                    )
+                    self._entries[fn.qualname] = entry
+            elif parsed.module_name in ("list", "dict", "set", "str", "tuple", "bytes"):
+                b_key = f"builtins.{canonical}"
+                if b_key not in self._entries:
+                    self._entries[b_key] = entry
 
     def lookup(self, canonical_name: str | None) -> StubEntry | None:
         if not canonical_name:
@@ -123,7 +146,8 @@ class StubRegistry:
             return direct
         if not canonical_name.startswith("builtins."):
             return self._entries.get(f"builtins.{canonical_name}")
-        return None
+        short = canonical_name[len("builtins.") :]
+        return self._entries.get(short)
 
     @property
     def diagnostics(self) -> tuple[str, ...]:
@@ -134,7 +158,7 @@ def format_stub_hint(callee: str) -> str:
     """Render an actionable ``.guarantees.pyi`` stub template for an unknown callee."""
     parts = callee.split(".")
     if len(parts) >= 2:
-        mod_file = f"{parts[0]}.guarantees.pyi"
+        mod_file = f"{'.'.join(parts[:-1])}.guarantees.pyi"
         fn_name = parts[-1]
         return (
             f"Add a stub declaration for `{callee}` in `{mod_file}`, e.g.:\n"

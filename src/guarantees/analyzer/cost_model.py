@@ -7,140 +7,191 @@ from dataclasses import dataclass
 from guarantees.complexity import BigO, O
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class MemoryModel:
-    """Conservative CPython 64-bit allocation estimates (in bytes).
+    """Conservative CPython 64-bit allocation upper bounds (in bytes).
 
-    Used to instrument the ``__bytes_allocated`` ghost counter for ``@max_memory``.
-    See ``docs/soundness.md`` for model assumptions (e.g. arbitrary-precision ``int`` growth).
+    Covers CPython 3.11–3.14 64-bit object headers, minimum hash table sizes,
+    and dynamic overallocation factors for incremental container growth.
+    See ``docs/soundness.md`` for full model assumptions.
     """
 
     base_frame_bytes: int = 64
-    int_bytes: int = 28
+    int_bytes: int = 32  # covers up to ~2**60 (small ints are 28 B)
     float_bytes: int = 24
     bool_bytes: int = 0
     none_bytes: int = 0
     ref_slot_bytes: int = 8
     list_header_bytes: int = 56
     list_slot_bytes: int = 8
-    tuple_header_bytes: int = 40
+    list_append_slot_bytes: int = 12  # accounts for ~12.5% growth overallocation
+    list_append_overhead_bytes: int = 48  # up to 6 spare slots for small lists
+    tuple_header_bytes: int = 48  # Python 3.14 64-bit tuple() == 48 B
     tuple_slot_bytes: int = 8
-    dict_header_bytes: int = 64
-    dict_entry_bytes: int = 24
+    dict_header_bytes: int = 224  # min 8-slot table on non-empty dict (e.g. {1: 1} == 224 B)
+    dict_empty_bytes: int = 64
+    dict_entry_bytes: int = 48  # covers 2/3 load factor resizing
     set_header_bytes: int = 216
-    set_entry_bytes: int = 16
-    str_header_bytes: int = 49
+    set_entry_bytes: int = 128  # conservative bound covering 8->32 slot resize at 5 items (728 B)
+    str_header_bytes: int = 76  # worst-case compact UCS-4 header across CPython 3.11-3.14
     str_char_bytes: int = 4  # worst-case UCS-4 code points
+    bytes_header_bytes: int = 33
 
 
 DEFAULT_MEMORY_MODEL = MemoryModel()
 
-# Asymptotic time cost table for primitive builtins and container methods.
-# Single variable `n` denotes primary collection/string length (or integer value for gcd).
-PRIMITIVE_TIME_COSTS: dict[str, BigO] = {
-    "builtins.len": O("1"),
-    "builtins.abs": O("1"),
-    "builtins.int": O("1"),
-    "builtins.float": O("1"),
-    "builtins.bool": O("1"),
-    "builtins.isinstance": O("1"),
-    "builtins.issubclass": O("1"),
-    "builtins.round": O("1"),
-    "builtins.pow": O("1"),
-    "builtins.divmod": O("1"),
-    "builtins.ord": O("1"),
-    "builtins.chr": O("1"),
-    "builtins.range": O("1"),
-    "builtins.enumerate": O("1"),
-    "builtins.zip": O("1"),
-    "builtins.reversed": O("1"),
-    "builtins.callable": O("1"),
-    "builtins.id": O("1"),
-    "builtins.hash": O("1"),
-    "builtins.min": O("n"),
-    "builtins.max": O("n"),
-    "builtins.sum": O("n"),
-    "builtins.all": O("n"),
-    "builtins.any": O("n"),
-    "builtins.list": O("n"),
-    "builtins.tuple": O("n"),
-    "builtins.dict": O("n"),
-    "builtins.set": O("n"),
-    "builtins.frozenset": O("n"),
-    "builtins.str": O("n"),
-    "builtins.repr": O("n"),
-    "builtins.sorted": O("n log n"),
+
+@dataclass(frozen=True, slots=True)
+class PrimitiveCostSpec:
+    """Arity- and receiver-aware asymptotic time cost descriptor.
+
+    ``size_source`` identifies which expression supplies variable ``n``:
+    - ``"const"``: constant independent of operand sizes
+    - ``"self"``: method receiver (``recv.method(...)``)
+    - ``"arg0"``: first positional argument (``fn(x, ...)``)
+    - ``"arg0_or_const"``: ``O(1)`` for 2+ scalar args (``min(a, b)``), ``arg0`` for 1-arg iterable
+    - ``"self_plus_arg0"``: sum of receiver and first arg sizes
+    - ``"self_times_arg1"``: product of receiver and second arg sizes (e.g. ``str.replace``)
+    - ``"pop_method"``: ``O(1)`` only for 0-arg ``pop()`` or literal ``pop(-1)``; ``O(n)`` on ``self`` otherwise
+    - ``"unknown"``: data/callback-dependent bound that cannot be bounded statically without special handling
+    """
+
+    bound: BigO | None
+    size_source: str = "arg0"
+    callback_kwargs: frozenset[str] = frozenset()
+
+
+PRIMITIVE_COST_SPECS: dict[str, PrimitiveCostSpec] = {
+    "builtins.len": PrimitiveCostSpec(O("1"), "const"),
+    "builtins.abs": PrimitiveCostSpec(O("1"), "const"),
+    "builtins.bool": PrimitiveCostSpec(O("1"), "const"),
+    "builtins.isinstance": PrimitiveCostSpec(O("1"), "const"),
+    "builtins.issubclass": PrimitiveCostSpec(O("1"), "const"),
+    "builtins.round": PrimitiveCostSpec(O("1"), "const"),
+    "builtins.divmod": PrimitiveCostSpec(O("1"), "const"),
+    "builtins.ord": PrimitiveCostSpec(O("1"), "const"),
+    "builtins.chr": PrimitiveCostSpec(O("1"), "const"),
+    "builtins.range": PrimitiveCostSpec(O("1"), "const"),
+    "builtins.enumerate": PrimitiveCostSpec(O("1"), "const"),
+    "builtins.zip": PrimitiveCostSpec(O("1"), "const"),
+    "builtins.reversed": PrimitiveCostSpec(O("1"), "const"),
+    "builtins.callable": PrimitiveCostSpec(O("1"), "const"),
+    "builtins.id": PrimitiveCostSpec(O("1"), "const"),
+    # String/bigint conversions & hashing depend on input size.
+    "builtins.int": PrimitiveCostSpec(O("n^2"), "arg0"),
+    "builtins.float": PrimitiveCostSpec(O("n"), "arg0"),
+    "builtins.hash": PrimitiveCostSpec(O("n"), "arg0"),
+    "builtins.pow": PrimitiveCostSpec(None, "unknown"),
+    "builtins.min": PrimitiveCostSpec(O("n"), "arg0_or_const", frozenset({"key"})),
+    "builtins.max": PrimitiveCostSpec(O("n"), "arg0_or_const", frozenset({"key"})),
+    "builtins.sum": PrimitiveCostSpec(O("n"), "arg0"),
+    "builtins.all": PrimitiveCostSpec(O("n"), "arg0"),
+    "builtins.any": PrimitiveCostSpec(O("n"), "arg0"),
+    "builtins.list": PrimitiveCostSpec(O("n"), "arg0"),
+    "builtins.tuple": PrimitiveCostSpec(O("n"), "arg0"),
+    "builtins.dict": PrimitiveCostSpec(O("n"), "arg0"),
+    "builtins.set": PrimitiveCostSpec(O("n"), "arg0"),
+    "builtins.frozenset": PrimitiveCostSpec(O("n"), "arg0"),
+    "builtins.str": PrimitiveCostSpec(O("n^2"), "arg0"),
+    "builtins.repr": PrimitiveCostSpec(O("n^2"), "arg0"),
+    "builtins.sorted": PrimitiveCostSpec(O("n log n"), "arg0", frozenset({"key"})),
     # list methods
-    "list.append": O("1"),
-    "list.pop": O("1"),
-    "list.clear": O("1"),
-    "list.copy": O("n"),
-    "list.extend": O("n"),
-    "list.insert": O("n"),
-    "list.remove": O("n"),
-    "list.reverse": O("n"),
-    "list.count": O("n"),
-    "list.index": O("n"),
-    "list.sort": O("n log n"),
-    # dict methods (expected O(1); see docs/soundness.md for hash-flooding caveat)
-    "dict.get": O("1"),
-    "dict.keys": O("1"),
-    "dict.values": O("1"),
-    "dict.items": O("1"),
-    "dict.pop": O("1"),
-    "dict.clear": O("1"),
-    "dict.setdefault": O("1"),
-    "dict.copy": O("n"),
-    "dict.update": O("n"),
+    "list.append": PrimitiveCostSpec(O("1"), "const"),
+    "list.pop": PrimitiveCostSpec(O("n"), "pop_method"),
+    "list.clear": PrimitiveCostSpec(O("n"), "self"),
+    "list.copy": PrimitiveCostSpec(O("n"), "self"),
+    "list.extend": PrimitiveCostSpec(O("n"), "arg0"),
+    "list.insert": PrimitiveCostSpec(O("n"), "self"),
+    "list.remove": PrimitiveCostSpec(O("n"), "self"),
+    "list.reverse": PrimitiveCostSpec(O("n"), "self"),
+    "list.count": PrimitiveCostSpec(O("n"), "self"),
+    "list.index": PrimitiveCostSpec(O("n"), "self"),
+    "list.sort": PrimitiveCostSpec(O("n log n"), "self", frozenset({"key"})),
+    # dict methods (expected O(1) lookup under randomized SipHash)
+    "dict.get": PrimitiveCostSpec(O("1"), "const"),
+    "dict.keys": PrimitiveCostSpec(O("1"), "const"),
+    "dict.values": PrimitiveCostSpec(O("1"), "const"),
+    "dict.items": PrimitiveCostSpec(O("1"), "const"),
+    "dict.pop": PrimitiveCostSpec(O("1"), "const"),
+    "dict.popitem": PrimitiveCostSpec(O("1"), "const"),
+    "dict.clear": PrimitiveCostSpec(O("n"), "self"),
+    "dict.setdefault": PrimitiveCostSpec(O("1"), "const"),
+    "dict.copy": PrimitiveCostSpec(O("n"), "self"),
+    "dict.update": PrimitiveCostSpec(O("n"), "arg0"),
     # set methods
-    "set.add": O("1"),
-    "set.discard": O("1"),
-    "set.remove": O("1"),
-    "set.clear": O("1"),
-    "set.copy": O("n"),
-    "set.update": O("n"),
+    "set.add": PrimitiveCostSpec(O("1"), "const"),
+    "set.discard": PrimitiveCostSpec(O("1"), "const"),
+    "set.remove": PrimitiveCostSpec(O("1"), "const"),
+    "set.pop": PrimitiveCostSpec(O("1"), "const"),
+    "set.clear": PrimitiveCostSpec(O("n"), "self"),
+    "set.copy": PrimitiveCostSpec(O("n"), "self"),
+    "set.update": PrimitiveCostSpec(O("n"), "arg0"),
+    "set.intersection_update": PrimitiveCostSpec(O("n"), "self_plus_arg0"),
+    "set.difference_update": PrimitiveCostSpec(O("n"), "arg0"),
+    "set.symmetric_difference_update": PrimitiveCostSpec(O("n"), "arg0"),
     # str methods
-    "str.lower": O("n"),
-    "str.upper": O("n"),
-    "str.strip": O("n"),
-    "str.replace": O("n"),
-    "str.split": O("n"),
-    "str.join": O("n"),
-    "str.format": O("n"),
-    "str.startswith": O("n"),
-    "str.endswith": O("n"),
-    "str.find": O("n"),
-    "str.isdigit": O("n"),
-    "str.isalpha": O("n"),
-    "str.encode": O("n"),
+    "str.lower": PrimitiveCostSpec(O("n"), "self"),
+    "str.upper": PrimitiveCostSpec(O("n"), "self"),
+    "str.strip": PrimitiveCostSpec(O("n"), "self"),
+    "str.replace": PrimitiveCostSpec(O("n"), "self_times_arg1"),
+    "str.split": PrimitiveCostSpec(O("n"), "self"),
+    "str.join": PrimitiveCostSpec(None, "unknown"),
+    "str.format": PrimitiveCostSpec(None, "unknown"),
+    "str.startswith": PrimitiveCostSpec(O("n"), "self"),
+    "str.endswith": PrimitiveCostSpec(O("n"), "self"),
+    "str.find": PrimitiveCostSpec(O("n"), "self_times_arg0"),
+    "str.isdigit": PrimitiveCostSpec(O("n"), "self"),
+    "str.isalpha": PrimitiveCostSpec(O("n"), "self"),
+    "str.encode": PrimitiveCostSpec(O("n"), "self"),
     # math
-    "math.sqrt": O("1"),
-    "math.isqrt": O("1"),
-    "math.floor": O("1"),
-    "math.ceil": O("1"),
-    "math.fabs": O("1"),
-    "math.log": O("1"),
-    "math.log2": O("1"),
-    "math.isnan": O("1"),
-    "math.isinf": O("1"),
-    "math.isfinite": O("1"),
-    "math.sin": O("1"),
-    "math.cos": O("1"),
-    "math.exp": O("1"),
-    "math.gcd": O("log n"),
+    "math.sqrt": PrimitiveCostSpec(O("1"), "const"),
+    "math.isqrt": PrimitiveCostSpec(None, "unknown"),
+    "math.floor": PrimitiveCostSpec(O("1"), "const"),
+    "math.ceil": PrimitiveCostSpec(O("1"), "const"),
+    "math.fabs": PrimitiveCostSpec(O("1"), "const"),
+    "math.log": PrimitiveCostSpec(O("1"), "const"),
+    "math.log2": PrimitiveCostSpec(O("1"), "const"),
+    "math.isnan": PrimitiveCostSpec(O("1"), "const"),
+    "math.isinf": PrimitiveCostSpec(O("1"), "const"),
+    "math.isfinite": PrimitiveCostSpec(O("1"), "const"),
+    "math.sin": PrimitiveCostSpec(O("1"), "const"),
+    "math.cos": PrimitiveCostSpec(O("1"), "const"),
+    "math.exp": PrimitiveCostSpec(O("1"), "const"),
+    "math.gcd": PrimitiveCostSpec(O("log n"), "arg0"),
+    # random / re / time
+    "random.random": PrimitiveCostSpec(O("1"), "const"),
+    "random.randint": PrimitiveCostSpec(O("1"), "const"),
+    "random.choice": PrimitiveCostSpec(O("1"), "const"),
+    "random.shuffle": PrimitiveCostSpec(O("n"), "arg0"),
+    "re.escape": PrimitiveCostSpec(O("n"), "arg0"),
+    "time.time": PrimitiveCostSpec(O("1"), "const"),
+    "time.monotonic": PrimitiveCostSpec(O("1"), "const"),
+    "time.perf_counter": PrimitiveCostSpec(O("1"), "const"),
     # html / shlex / json
-    "html.escape": O("n"),
-    "html.unescape": O("n"),
-    "shlex.quote": O("n"),
-    "json.dumps": O("n"),
-    "json.loads": O("n"),
+    "html.escape": PrimitiveCostSpec(O("n"), "arg0"),
+    "html.unescape": PrimitiveCostSpec(O("n"), "arg0"),
+    "shlex.quote": PrimitiveCostSpec(O("n"), "arg0"),
+    "json.dumps": PrimitiveCostSpec(None, "unknown", frozenset({"default"})),
+    "json.loads": PrimitiveCostSpec(
+        O("n"), "arg0", frozenset({"object_hook", "parse_float", "parse_int", "parse_constant", "object_pairs_hook"})
+    ),
+}
+
+# Derived legacy mapping for callers expecting canonical -> BigO when statically bounded.
+PRIMITIVE_TIME_COSTS: dict[str, BigO] = {
+    k: spec.bound for k, spec in PRIMITIVE_COST_SPECS.items() if spec.bound is not None
 }
 
 
-def lookup_primitive_cost(canonical_name: str | None) -> BigO | None:
+def lookup_primitive_cost_spec(canonical_name: str | None) -> PrimitiveCostSpec | None:
     if not canonical_name:
         return None
-    if canonical_name in PRIMITIVE_TIME_COSTS:
-        return PRIMITIVE_TIME_COSTS[canonical_name]
+    if canonical_name in PRIMITIVE_COST_SPECS:
+        return PRIMITIVE_COST_SPECS[canonical_name]
     short = canonical_name.removeprefix("builtins.")
-    return PRIMITIVE_TIME_COSTS.get(short)
+    return PRIMITIVE_COST_SPECS.get(short)
+
+
+def lookup_primitive_cost(canonical_name: str | None) -> BigO | None:
+    spec = lookup_primitive_cost_spec(canonical_name)
+    return spec.bound if spec is not None else None

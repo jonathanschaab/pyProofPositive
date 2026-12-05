@@ -1,19 +1,18 @@
-"""Bundled guarantees stubs for re and hashlib/hmac/secrets helpers."""
+"""Bundled guarantees stubs for re."""
 
 @pure
 @terminates
-@no_raise
+@no_raise(allowed=(TypeError,))
 @complexity(O("n"))
 def escape(pattern: str) -> str: ...
 
 @pure
-@no_raise(allowed=(ValueError,))
+@no_raise(allowed=(re.PatternError, TypeError))
 def match(pattern: str, string: str) -> object: ...
 
 @pure
-@no_raise(allowed=(ValueError,))
+@no_raise(allowed=(re.PatternError, TypeError))
 def search(pattern: str, string: str) -> object: ...
 
-@pure
-@no_raise(allowed=(ValueError,))
+@no_raise(allowed=(re.PatternError, TypeError))
 def sub(pattern: str, repl: str, string: str) -> str: ...

@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+import re
+
 from guarantees.analyzer.results import AnalysisReport, CheckResult
 
 
 def marker_line(source: str, marker: str) -> int:
-    """Return the 1-based line number containing ``# <marker>``."""
-    tag = f"# {marker}"
+    """Return the 1-based line number containing an exact ``# <marker>`` comment tag."""
+    pattern = re.compile(rf"#\s*{re.escape(marker)}(?:\s|$)")
     for lineno, line in enumerate(source.splitlines(), start=1):
-        if tag in line:
+        if pattern.search(line):
             return lineno
-    raise AssertionError(f"Marker {tag!r} not found in source fixture.")
+    raise AssertionError(f"Marker '# {marker}' not found in source fixture.")
 
 
 def find_check(

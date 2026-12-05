@@ -1,44 +1,110 @@
-"""Single-run Z3 SMT backend with inductive loop VCs and BMC-guarded refutation.
+"""Single-run Z3 SMT backend over Stage 3 SSA CFGs with inductive loops and BMC fallback.
 
 Verifies ``@requires`` (consistency), ``@ensures``, ``@returns``, ``@no_raise``,
-and ``@no_nan_or_inf``.
+and ``@no_nan_or_inf`` directly against :class:`guarantees.analyzer.ir.SSACFG`
+(including renamed CFGs produced by ``SSACFG.clone_renamed`` for self-composition).
 """
 
 from __future__ import annotations
 
 import ast
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from enum import Enum
+from types import MappingProxyType
 from typing import Any
 
+from guarantees.analyzer.backends._smt_try_loop import (
+    exec_loop_ir,
+    exec_try_ir,
+    resolve_exception_expr,
+    safe_solver_check,
+)
 from guarantees.analyzer.backends.smt_expr import (
     EncodeContext,
     FloatObligation,
     SafetyObligation,
     SymVal,
+    canon_dict_key,
+    check_mutation_aliasing,
+    collect_symval_origins,
+    conjoin,
+    container_kinds_in_type,
+    encode_binop_vals,
     encode_expr,
     encode_lambda_predicate,
     encode_returns_bounds,
     extract_inputs,
     extract_symval,
+    flatten_optional_type,
+    gate_path_after_obligations,
+    is_fatal_obligation,
+    is_known_non_nan_fp,
+    is_mutable_container_type,
+    make_elem_symval,
     make_solver,
+    materialize_empty_dict,
+    materialize_empty_list,
     merge_symvals,
+    read_subscript_vals,
     require_z3,
     truthy_bool,
+    unwrap_opt,
+    z3_sort_for_scalar,
 )
-from guarantees.analyzer.exceptions_hierarchy import exception_is_covered, is_exception_subclass
+from guarantees.analyzer.exceptions_hierarchy import exception_is_covered
 from guarantees.analyzer.ir import (
-    INT_T,
     NONE_T,
+    AssertInstr,
+    AssignInstr,
+    AttrSetInstr,
+    AugAssignInstr,
+    BoolType,
+    BranchInstr,
+    DeleteInstr,
     DictType,
+    EdgeKind,
+    EmptyDictType,
+    EmptyListType,
+    ExceptMatchInstr,
+    ExprInstr,
     FloatType,
+    ForIterStepInstr,
+    FuncOrClassDefInstr,
+    GhostAlloc,
+    GhostTaint,
+    GhostTick,
+    ImportInstr,
+    IndexSetInstr,
     IntType,
+    JumpInstr,
     ListType,
+    LoopIR,
+    MatchCaseInstr,
+    NoneType,
+    OptionalType,
+    PhiInstr,
+    RaiseInstr,
+    ReturnInstr,
+    SSACFG,
+    ScopeDeclInstr,
+    StaticType,
+    StrType,
+    TryPopInstr,
+    TryPushInstr,
     TupleType,
+    UnpackAssignInstr,
+    UnpackTarget,
+    UnsupportedStmtInstr,
+    WithEnterInstr,
+    WithExitInstr,
+    collect_free_reads,
     format_static_type,
+    make_optional,
     parse_type_annotation,
     strict_types_compatible,
 )
-from guarantees.analyzer.lowering import collect_modified_vars
+from guarantees.analyzer.lowering import lower_to_ssa
 from guarantees.analyzer.parser import ParsedFunction, ParsedGuarantee, ParsedModule
 from guarantees.analyzer.results import (
     CheckResult,
@@ -52,14 +118,39 @@ from guarantees.analyzer.results import (
 from guarantees.analyzer.stubs import StubRegistry
 from guarantees.specs import GuaranteeKind
 
+DEFAULT_MAX_PATHS = 256
+
+
+class RequiresStatus(str, Enum):
+    """Typed outcome for ``@requires`` precondition satisfiability checks."""
+
+    SAT = "sat"
+    UNSAT = "unsat"
+    UNKNOWN = "unknown"
+    TIMEOUT = "timeout"
+    UNSUPPORTED = "unsupported"
+
+
+@dataclass(frozen=True, slots=True)
+class RequiresConsistencyResult:
+    """Structured result returned by :func:`check_requires_consistency`."""
+
+    status: RequiresStatus
+    reason_code: ReasonCode | None = None
+    detail: str = ""
+    hints: tuple[Hint, ...] = ()
+
 
 @dataclass(frozen=True)
 class ReturnOutcome:
+    """Symbolic value produced on a single normal return path."""
+
     path_cond: Any
     val: SymVal
     location: SourceLocation
     branch_path: tuple[str, ...]
     from_inductive_loop: bool = False
+    end_env: Mapping[str, SymVal] | None = None
 
 
 @dataclass
@@ -67,7 +158,10 @@ class _PathState:
     path_cond: Any
     env: dict[str, SymVal]
     branch_path: tuple[str, ...] = ()
-    status: str = "normal"  # "normal" | "break" | "continue" | "returned" | "raised"
+    status: str = "normal"  # "normal" | "break" | "continue" | "returned" | "raised" | "unsupported"
+    exc_stack: tuple[str, ...] = ()
+    pending_exc: SafetyObligation | None = None
+    from_inductive_loop: bool = False
 
 
 @dataclass
@@ -83,6 +177,52 @@ class ExecutionSummary:
     hints: list[Hint]
     loop_used_induction: bool = False
     bmc_truncated: bool = False
+    raises: list[SafetyObligation] = field(default_factory=list)
+    unsupported: list[tuple[ReasonCode, str, SourceLocation, str]] = field(default_factory=list)
+
+    @property
+    def safety_obligations(self) -> list[SafetyObligation]:
+        """All uncaught exception obligations recorded during this execution."""
+        return self.obligations
+
+
+def _normalize_workspace_funcs(
+    workspace_funcs: Mapping[str, ParsedFunction | tuple[ParsedFunction, ParsedModule]] | None,
+    default_mod: ParsedModule,
+) -> dict[str, tuple[ParsedFunction, ParsedModule]] | None:
+    if workspace_funcs is None:
+        return None
+    out: dict[str, tuple[ParsedFunction, ParsedModule]] = {}
+    for key, val in workspace_funcs.items():
+        if isinstance(val, tuple):
+            fn_obj, mod_obj = val
+        else:
+            fn_obj, mod_obj = val, default_mod
+        out[key] = (fn_obj, mod_obj)
+        out.setdefault(fn_obj.canonical_name, (fn_obj, mod_obj))
+    return out
+
+
+def _lookup_cfg(
+    callee: ParsedFunction,
+    callee_mod: ParsedModule,
+    cfgs: Mapping[str, SSACFG] | None,
+) -> SSACFG:
+    if cfgs is not None:
+        unique_key = f"{callee.canonical_name}@{callee.filename}:{callee.location.line}:{id(callee.node)}"
+        if unique_key in cfgs:
+            return cfgs[unique_key]
+        direct = cfgs.get(callee.canonical_name)
+        if direct is not None and direct.function.node is callee.node:
+            return direct
+    return lower_to_ssa(callee, callee_mod)
+
+
+def _receiver_param_name(fn: ParsedFunction) -> str | None:
+    if not fn.has_implicit_receiver():
+        return None
+    all_args = fn.iter_arg_nodes()
+    return all_args[0].arg if all_args else None
 
 
 def execute_function_symbolic(
@@ -95,39 +235,111 @@ def execute_function_symbolic(
     timeout_ms: int = 5_000,
     var_suffix: str = "",
     initial_params: dict[str, SymVal] | None = None,
+    initial_env: dict[str, SymVal] | None = None,
     shared_ctx: EncodeContext | None = None,
+    cfg: SSACFG | None = None,
+    cfgs: Mapping[str, SSACFG] | None = None,
+    workspace_funcs: Mapping[str, ParsedFunction | tuple[ParsedFunction, ParsedModule]] | None = None,
+    max_paths: int = DEFAULT_MAX_PATHS,
 ) -> ExecutionSummary:
-    """Symbolically execute ``fn`` in either ``inductive`` or ``bmc`` mode."""
+    """Symbolically execute ``fn`` via its Stage 3 ``SSACFG`` in ``inductive`` or ``bmc`` mode.
+
+    Supports renamed CFGs (``cfg.clone_renamed("_1")``): when ``cfg.rename_suffix``
+    is non-empty, local execution uses the suffixed keys from ``cfg.param_types``,
+    accepting either suffixed or unsuffixed keys in ``initial_env`` / ``initial_params``,
+    while encoding ``@requires`` lambdas against unsuffixed decorator parameter names.
+    """
     z3 = require_z3()
+    if mod.scope is None:
+        h = Hint(
+            code=ReasonCode.SYNTAX_ERROR,
+            message=f"Module scope is unavailable for `{fn.qualname}`.",
+            location=fn.location,
+            suggestion="Ensure the module parses without syntax errors before SMT analysis.",
+        )
+        return ExecutionSummary(
+            param_syms={},
+            precondition=z3.BoolVal(True),
+            axioms=[],
+            returns=[],
+            obligations=[],
+            float_obligations=[],
+            hints=[h],
+            unsupported=[(h.code, h.message, h.location, h.suggestion)],
+        )
+
+    active_cfg = cfg if cfg is not None else lower_to_ssa(fn, mod)
+    suffix = active_cfg.rename_suffix
+    norm_ws = _normalize_workspace_funcs(workspace_funcs, mod)
+
     ctx = shared_ctx or EncodeContext(
         filename=fn.filename,
         module=mod,
         stubs=stubs,
         caller=fn,
+        rename_suffix=suffix,
+        workspace_funcs=norm_ws,
     )
+    prev_caller = ctx.caller
+    prev_mod = ctx.module
+    prev_file = ctx.filename
+    prev_suffix = ctx.rename_suffix
+    prev_ws = ctx.workspace_funcs
+    prev_pkinds = ctx.param_container_kinds
+
+    obs_start = len(ctx.obligations)
+    fp_start = len(ctx.float_obligations)
+    unsup_start = len(ctx.unsupported)
     hints: list[Hint] = []
 
+    recv_raw = _receiver_param_name(fn)
+    recv_cfg = f"{recv_raw}{suffix}" if recv_raw is not None else None
+    raw_arg_nodes = {a.arg: a for a in fn.iter_arg_nodes()}
+
+    seeded = initial_env if initial_env is not None else initial_params
     param_syms: dict[str, SymVal] = {}
-    if initial_params is not None:
-        param_syms = dict(initial_params)
-    else:
-        args = fn.node.args
-        all_args = [*args.posonlyargs, *args.args, *args.kwonlyargs]
-        for idx, arg in enumerate(all_args):
-            if fn.is_method and idx == 0 and arg.arg in ("self", "cls"):
+    req_env: dict[str, SymVal] = {}
+
+    if seeded is not None:
+        for pkey in active_cfg.param_types:
+            if pkey == recv_cfg:
                 continue
-            pt = parse_type_annotation(arg.annotation)
-            alias = arg.arg if isinstance(pt, (ListType, DictType)) else None
-            sv = ctx.fresh_sym(f"{arg.arg}{var_suffix}", pt, alias_origin=alias)
+            raw_name = (
+                pkey[: -len(suffix)] if suffix and pkey.endswith(suffix) else pkey
+            )
+            if pkey in seeded:
+                sv = seeded[pkey]
+            elif raw_name in seeded:
+                sv = seeded[raw_name]
+            else:
+                continue
+            param_syms[pkey] = sv
+            req_env[raw_name] = sv
+        # Preserve any extra caller-supplied entries (e.g. auxiliary symbols in initial_env).
+        for k, sv in seeded.items():
+            if suffix and f"{k}{suffix}" in param_syms:
+                continue
+            param_syms.setdefault(k, sv)
+            if not (suffix and k.endswith(suffix)):
+                req_env.setdefault(k, sv)
+    else:
+        for pkey, pt in active_cfg.param_types.items():
+            if pkey == recv_cfg:
+                continue
+            raw_name = (
+                pkey[: -len(suffix)] if suffix and pkey.endswith(suffix) else pkey
+            )
+            flat_pt = flatten_optional_type(pt)
+            origin_pref = f"param:{pkey}" if is_mutable_container_type(flat_pt) else None
+            sv = ctx.fresh_sym(
+                f"{pkey}{var_suffix}", flat_pt, origin_prefix=origin_pref
+            )
             if sv is None:
-                hints.append(
-                    Hint(
-                        code=ReasonCode.UNSUPPORTED_CONSTRUCT,
-                        message=f"Parameter `{arg.arg}: {format_static_type(pt)}` has no Z3 sort encoding.",
-                        location=SourceLocation.from_node(fn.filename, arg),
-                        suggestion="Use int, float, bool, str, Optional[T], list[T], dict[K, V], or fixed tuple types.",
-                    )
-                )
+                anode = raw_arg_nodes.get(raw_name, fn.node)
+                loc = SourceLocation.from_node(fn.filename, anode)
+                msg = f"Parameter `{raw_name}: {format_static_type(pt)}` has no Z3 sort encoding."
+                sugg = "Use int, float, bool, str, Optional[T], list[T], dict[K, V], or fixed tuple types."
+                hints.append(Hint(code=ReasonCode.UNSUPPORTED_CONSTRUCT, message=msg, location=loc, suggestion=sugg))
                 return ExecutionSummary(
                     param_syms={},
                     precondition=z3.BoolVal(True),
@@ -136,103 +348,225 @@ def execute_function_symbolic(
                     obligations=[],
                     float_obligations=[],
                     hints=hints,
+                    unsupported=[(ReasonCode.UNSUPPORTED_CONSTRUCT, msg, loc, sugg)],
                 )
-            param_syms[arg.arg] = sv
+            param_syms[pkey] = sv
+            req_env[raw_name] = sv
 
-    # Encode all @requires preconditions
-    req_clauses: list[Any] = []
-    for req in fn.get_guarantees(GuaranteeKind.REQUIRES):
-        if req.predicate_ast is None:
-            hints.append(
-                Hint(
-                    code=ReasonCode.UNSUPPORTED_CONSTRUCT,
-                    message="Non-lambda @requires predicate cannot be encoded into Z3.",
-                    location=req.location,
-                    suggestion="Write @requires using an inline lambda, e.g. `@requires(lambda x: x >= 0)`.",
+    pkinds = {
+        pkey: container_kinds_in_type(sv.typ)
+        for pkey, sv in param_syms.items()
+        if container_kinds_in_type(sv.typ)
+    }
+
+    ctx.caller = fn
+    ctx.module = mod
+    ctx.filename = fn.filename
+    ctx.rename_suffix = suffix
+    if norm_ws is not None:
+        ctx.workspace_funcs = norm_ws
+    ctx.param_container_kinds = MappingProxyType(pkinds)
+
+    try:
+        # Encode all @requires preconditions using unsuffixed lambda parameter names.
+        req_clauses: list[Any] = []
+        for req in fn.get_guarantees(GuaranteeKind.REQUIRES):
+            if req.predicate_ast is None:
+                hints.append(
+                    Hint(
+                        code=ReasonCode.UNSUPPORTED_CONSTRUCT,
+                        message="Non-lambda @requires predicate cannot be encoded into Z3.",
+                        location=req.location,
+                        suggestion="Write @requires using an inline lambda, e.g. `@requires(lambda x: x >= 0)`.",
+                    )
                 )
-            )
-            continue
-        pb = encode_lambda_predicate(req.predicate_ast, param_syms, ctx, z3.BoolVal(True))
-        if pb is not None:
-            req_clauses.append(pb)
+                continue
+            pb = encode_lambda_predicate(req.predicate_ast, req_env, ctx, z3.BoolVal(True))
+            if pb is not None:
+                req_clauses.append(pb)
 
-    pre = z3.And(*req_clauses) if req_clauses else z3.BoolVal(True)
-    runner = _SymRunner(
-        fn=fn,
-        mod=mod,
-        stubs=stubs,
-        ctx=ctx,
-        global_pre=pre,
-        mode=mode,
-        bmc_depth=bmc_depth,
-        timeout_ms=timeout_ms,
-        hints=hints,
-    )
-    init_state = _PathState(path_cond=pre, env=dict(param_syms), branch_path=(fn.qualname,))
-    out_states = runner.exec_stmts(fn.node.body, [init_state])
+        pre = z3.And(*req_clauses) if req_clauses else z3.BoolVal(True)
+        runner = _SymRunner(
+            fn=fn,
+            mod=mod,
+            stubs=stubs,
+            ctx=ctx,
+            global_pre=pre,
+            mode=mode,
+            bmc_depth=bmc_depth,
+            timeout_ms=timeout_ms,
+            hints=hints,
+            cfg=active_cfg,
+            cfgs=cfgs,
+            max_paths=max_paths,
+        )
+        init_state = _PathState(
+            path_cond=pre, env=dict(param_syms), branch_path=(fn.qualname,)
+        )
+        runner.exec_cfg(active_cfg, [init_state])
+    finally:
+        ctx.caller = prev_caller
+        ctx.module = prev_mod
+        ctx.filename = prev_file
+        ctx.rename_suffix = prev_suffix
+        ctx.workspace_funcs = prev_ws
+        ctx.param_container_kinds = prev_pkinds
 
-    # Implicit `return None` on any normal fall-through path
-    for st in out_states:
-        if st.status == "normal":
-            runner.returns.append(
-                ReturnOutcome(
-                    path_cond=st.path_cond,
-                    val=SymVal(typ=NONE_T, val=None, is_none=z3.BoolVal(True)),
-                    location=fn.location,
-                    branch_path=st.branch_path,
-                    from_inductive_loop=runner.used_induction,
-                )
-            )
-
-    for code, msg, loc, sugg in ctx.unsupported:
+    run_obs = list(ctx.obligations[obs_start:])
+    run_fps = list(ctx.float_obligations[fp_start:])
+    run_unsup = list(ctx.unsupported[unsup_start:])
+    for code, msg, loc, sugg in run_unsup:
         hints.append(Hint(code=code, message=msg, location=loc, suggestion=sugg))
+    deduped = _dedupe_hints(hints)
+    run_raises = [ob for ob in run_obs if ob.reason_code is ReasonCode.UNHANDLED_RAISE]
 
     return ExecutionSummary(
         param_syms=param_syms,
         precondition=pre,
         axioms=list(ctx.axioms),
         returns=runner.returns,
-        obligations=list(ctx.obligations),
-        float_obligations=list(ctx.float_obligations),
-        hints=_dedupe_hints(hints),
+        obligations=run_obs,
+        float_obligations=run_fps,
+        hints=deduped,
         loop_used_induction=runner.used_induction,
         bmc_truncated=runner.bmc_truncated,
+        raises=run_raises,
+        unsupported=run_unsup,
     )
 
 
 def check_requires_consistency(
-    fn: ParsedFunction, mod: ParsedModule, stubs: StubRegistry, *, timeout_ms: int = 5_000
-) -> str | None:
-    """Return a warning message if ``@requires`` preconditions are mutually contradictory."""
-    if not fn.get_guarantees(GuaranteeKind.REQUIRES):
-        return None
+    fn: ParsedFunction,
+    mod: ParsedModule,
+    stubs: StubRegistry,
+    *,
+    timeout_ms: int = 5_000,
+    cfg: SSACFG | None = None,
+) -> RequiresConsistencyResult:
+    """Check whether all ``@requires`` preconditions on ``fn`` are jointly satisfiable."""
+    req_specs = fn.get_guarantees(GuaranteeKind.REQUIRES)
+    if not req_specs:
+        return RequiresConsistencyResult(status=RequiresStatus.SAT)
     z3 = require_z3()
+    if mod.scope is None:
+        h = Hint(
+            code=ReasonCode.SYNTAX_ERROR,
+            message=f"Module scope is unavailable for `{fn.qualname}`.",
+            location=fn.location,
+            suggestion="Fix module syntax errors before checking `@requires`.",
+        )
+        return RequiresConsistencyResult(
+            status=RequiresStatus.UNSUPPORTED,
+            reason_code=ReasonCode.SYNTAX_ERROR,
+            detail=h.message,
+            hints=(h,),
+        )
+
+    active_cfg = cfg if cfg is not None else lower_to_ssa(fn, mod)
+    suffix = active_cfg.rename_suffix
+    recv_raw = _receiver_param_name(fn)
     ctx = EncodeContext(filename=fn.filename, module=mod, stubs=stubs, caller=fn)
-    params: dict[str, SymVal] = {}
-    for arg in (*fn.node.args.posonlyargs, *fn.node.args.args, *fn.node.args.kwonlyargs):
-        sv = ctx.fresh_sym(arg.arg, parse_type_annotation(arg.annotation))
-        if sv is None:
-            return None
-        params[arg.arg] = sv
-    clauses = []
-    for req in fn.get_guarantees(GuaranteeKind.REQUIRES):
+
+    needed_params: set[str] = set()
+    for req in req_specs:
         if req.predicate_ast is None:
-            return None
+            h = Hint(
+                code=ReasonCode.UNSUPPORTED_CONSTRUCT,
+                message="Non-lambda @requires predicate cannot be checked for satisfiability.",
+                location=req.location,
+                suggestion="Write @requires using an inline lambda.",
+            )
+            return RequiresConsistencyResult(
+                status=RequiresStatus.UNSUPPORTED,
+                reason_code=ReasonCode.UNSUPPORTED_CONSTRUCT,
+                detail=h.message,
+                hints=(h,),
+            )
+        lam = req.predicate_ast
+        for a in (*lam.args.posonlyargs, *lam.args.args, *lam.args.kwonlyargs):
+            needed_params.add(a.arg)
+        needed_params.update(collect_free_reads(lam.body))
+
+    params: dict[str, SymVal] = {}
+    for pkey, pt in active_cfg.param_types.items():
+        raw_name = pkey[: -len(suffix)] if suffix and pkey.endswith(suffix) else pkey
+        if raw_name == recv_raw:
+            continue
+        sv = ctx.fresh_sym(raw_name, pt)
+        if sv is None:
+            if raw_name in needed_params:
+                h = Hint(
+                    code=ReasonCode.UNSUPPORTED_CONSTRUCT,
+                    message=f"Parameter `{raw_name}: {format_static_type(pt)}` referenced by @requires has no Z3 encoding.",
+                    location=fn.location,
+                    suggestion="Restrict @requires predicates to SMT-encodable parameter types.",
+                )
+                return RequiresConsistencyResult(
+                    status=RequiresStatus.UNSUPPORTED,
+                    reason_code=ReasonCode.UNSUPPORTED_CONSTRUCT,
+                    detail=h.message,
+                    hints=(h,),
+                )
+            continue
+        params[raw_name] = sv
+
+    clauses: list[Any] = []
+    for req in req_specs:
+        assert req.predicate_ast is not None
         pb = encode_lambda_predicate(req.predicate_ast, params, ctx, z3.BoolVal(True))
         if pb is None:
-            return None
+            hint_objs = tuple(Hint(c, m, l, s) for c, m, l, s in ctx.unsupported)
+            rc = hint_objs[0].code if hint_objs else ReasonCode.UNSUPPORTED_CONSTRUCT
+            detail = hint_objs[0].message if hint_objs else f"Could not encode @requires on `{fn.qualname}`."
+            return RequiresConsistencyResult(
+                status=RequiresStatus.UNSUPPORTED,
+                reason_code=rc,
+                detail=detail,
+                hints=hint_objs,
+            )
         clauses.append(pb)
+
     solver = make_solver(timeout_ms)
     for ax in ctx.axioms:
         solver.add(ax)
     for c in clauses:
         solver.add(c)
-    if solver.check() == z3.unsat:
-        return (
-            f"Preconditions (@requires) on `{fn.qualname}` are unsatisfiable; "
-            "postcondition proofs hold vacuously."
+    verdict, unk_rc, unk_msg = safe_solver_check(solver, z3)
+    if verdict == z3.unsat:
+        return RequiresConsistencyResult(
+            status=RequiresStatus.UNSAT,
+            reason_code=ReasonCode.INVALID_SPEC,
+            detail=(
+                f"Preconditions (@requires) on `{fn.qualname}` are unsatisfiable; "
+                "postcondition proofs hold vacuously."
+            ),
         )
-    return None
+    if verdict == z3.unknown:
+        rc = unk_rc or ReasonCode.SOLVER_UNKNOWN
+        status = (
+            RequiresStatus.TIMEOUT
+            if rc is ReasonCode.SOLVER_TIMEOUT
+            else RequiresStatus.UNKNOWN
+        )
+        return RequiresConsistencyResult(
+            status=status,
+            reason_code=rc,
+            detail=unk_msg,
+            hints=(
+                Hint(
+                    code=rc,
+                    message=unk_msg,
+                    location=req_specs[0].location,
+                    suggestion="Increase `--timeout-ms` or simplify the `@requires` predicate.",
+                ),
+            ),
+        )
+    return RequiresConsistencyResult(status=RequiresStatus.SAT)
+
+
+# ---------------------------------------------------------------------------
+# Single-run guarantee checkers
+# ---------------------------------------------------------------------------
 
 
 def check_ensures(
@@ -243,8 +577,12 @@ def check_ensures(
     *,
     timeout_ms: int = 5_000,
     bmc_depth: int = 16,
+    cfg: SSACFG | None = None,
+    cfgs: Mapping[str, SSACFG] | None = None,
+    workspace_funcs: Mapping[str, ParsedFunction | tuple[ParsedFunction, ParsedModule]] | None = None,
+    max_paths: int = DEFAULT_MAX_PATHS,
 ) -> CheckResult:
-    z3 = require_z3()
+    require_z3()
     if spec.predicate_ast is None:
         return _inconclusive(
             fn,
@@ -255,10 +593,31 @@ def check_ensures(
             "Write `@ensures(lambda x, result: ...)` using an inline lambda.",
         )
 
+    active_cfg = cfg if cfg is not None else lower_to_ssa(fn, mod)
     summary = execute_function_symbolic(
-        fn, mod, stubs, mode="inductive", bmc_depth=bmc_depth, timeout_ms=timeout_ms
+        fn,
+        mod,
+        stubs,
+        mode="inductive",
+        bmc_depth=bmc_depth,
+        timeout_ms=timeout_ms,
+        cfg=active_cfg,
+        cfgs=cfgs,
+        workspace_funcs=workspace_funcs,
+        max_paths=max_paths,
     )
-    return _check_ensures_with_bmc_fallback(fn, mod, spec, stubs, summary, timeout_ms, bmc_depth)
+    return _check_ensures_with_bmc_fallback(
+        fn, mod, spec, stubs, summary, active_cfg, cfgs, workspace_funcs, timeout_ms, bmc_depth, max_paths
+    )
+
+
+def _eval_ensures_param_map(summary: ExecutionSummary, suffix: str) -> dict[str, SymVal]:
+    if not suffix:
+        return dict(summary.param_syms)
+    return {
+        (k[: -len(suffix)] if k.endswith(suffix) else k): v
+        for k, v in summary.param_syms.items()
+    }
 
 
 def _check_ensures_with_bmc_fallback(
@@ -267,23 +626,26 @@ def _check_ensures_with_bmc_fallback(
     spec: ParsedGuarantee,
     stubs: StubRegistry,
     summary: ExecutionSummary,
+    active_cfg: SSACFG,
+    cfgs: Mapping[str, SSACFG] | None,
+    workspace_funcs: Mapping[str, ParsedFunction | tuple[ParsedFunction, ParsedModule]] | None,
     timeout_ms: int,
     bmc_depth: int,
+    max_paths: int,
 ) -> CheckResult:
     z3 = require_z3()
     assert spec.predicate_ast is not None
-
     need_bmc = False
     unknown_reason: tuple[ReasonCode, str] | None = None
+    base_env = _eval_ensures_param_map(summary, active_cfg.rename_suffix)
 
     for ret in summary.returns:
         ctx = EncodeContext(filename=fn.filename, module=mod, stubs=stubs, caller=fn)
-        env = {**summary.param_syms, "result": ret.val}
-        pred = encode_lambda_predicate(spec.predicate_ast, env, ctx, ret.path_cond)
+        pred = encode_lambda_predicate(
+            spec.predicate_ast, {**base_env, "result": ret.val}, ctx, ret.path_cond
+        )
         if pred is None:
-            h = tuple(
-                Hint(c, m, l, s) for c, m, l, s in ctx.unsupported
-            ) or summary.hints
+            h = tuple(Hint(c, m, l, s) for c, m, l, s in ctx.unsupported) or tuple(summary.hints)
             return CheckResult(
                 function=fn.name,
                 qualname=fn.qualname,
@@ -293,20 +655,20 @@ def _check_ensures_with_bmc_fallback(
                 reason_code=h[0].code if h else ReasonCode.UNSUPPORTED_CONSTRUCT,
                 message=f"Cannot verify @ensures: failed to encode postcondition for `{fn.qualname}`.",
                 location=spec.location,
-                hints=tuple(h),
+                hints=h,
             )
         solver = make_solver(timeout_ms)
         for ax in (*summary.axioms, *ctx.axioms):
             solver.add(ax)
         solver.add(ret.path_cond)
         solver.add(z3.Not(pred))
-        verdict = solver.check()
+        verdict, unk_rc, unk_msg = safe_solver_check(solver, z3)
         if verdict == z3.sat:
-            if ret.from_inductive_loop or summary.loop_used_induction:
+            if ret.from_inductive_loop:
                 need_bmc = True
             else:
                 model = solver.model()
-                inputs = extract_inputs(model, summary.param_syms)
+                inputs = extract_inputs(model, base_env)
                 rval = extract_symval(model, ret.val)
                 return CheckResult(
                     function=fn.name,
@@ -325,16 +687,26 @@ def _check_ensures_with_bmc_fallback(
                     ),
                 )
         elif verdict == z3.unknown:
-            unknown_reason = _solver_unknown_reason(solver)
+            unknown_reason = (unk_rc or ReasonCode.SOLVER_UNKNOWN, unk_msg)
 
-    if need_bmc or (summary.hints and _has_loop_hint(summary.hints)):
+    if need_bmc or _should_run_bmc(summary):
         bmc = execute_function_symbolic(
-            fn, mod, stubs, mode="bmc", bmc_depth=bmc_depth, timeout_ms=timeout_ms
+            fn,
+            mod,
+            stubs,
+            mode="bmc",
+            bmc_depth=bmc_depth,
+            timeout_ms=timeout_ms,
+            cfg=active_cfg,
+            cfgs=cfgs,
+            workspace_funcs=workspace_funcs,
+            max_paths=max_paths,
         )
+        bmc_env = _eval_ensures_param_map(bmc, active_cfg.rename_suffix)
         for ret in bmc.returns:
             ctx = EncodeContext(filename=fn.filename, module=mod, stubs=stubs, caller=fn)
             pred = encode_lambda_predicate(
-                spec.predicate_ast, {**bmc.param_syms, "result": ret.val}, ctx, ret.path_cond
+                spec.predicate_ast, {**bmc_env, "result": ret.val}, ctx, ret.path_cond
             )
             if pred is None:
                 continue
@@ -343,9 +715,10 @@ def _check_ensures_with_bmc_fallback(
                 solver.add(ax)
             solver.add(ret.path_cond)
             solver.add(z3.Not(pred))
-            if solver.check() == z3.sat:
+            verdict, _, _ = safe_solver_check(solver, z3)
+            if verdict == z3.sat:
                 model = solver.model()
-                inputs = extract_inputs(model, bmc.param_syms)
+                inputs = extract_inputs(model, bmc_env)
                 rval = extract_symval(model, ret.val)
                 return CheckResult(
                     function=fn.name,
@@ -395,6 +768,292 @@ def _check_ensures_with_bmc_fallback(
     )
 
 
+def _verify_returns_summary(
+    fn: ParsedFunction,
+    mod: ParsedModule,
+    spec: ParsedGuarantee,
+    stubs: StubRegistry,
+    summary: ExecutionSummary,
+    expected_t: StaticType | None,
+    timeout_ms: int,
+    suffix: str,
+    *,
+    allow_bmc_defer: bool,
+) -> tuple[CheckResult | None, bool, tuple[ReasonCode, str] | None]:
+    """Shared verification pass over ``summary.returns`` for inductive and BMC runs."""
+    z3 = require_z3()
+    need_bmc = False
+    unknown_reason: tuple[ReasonCode, str] | None = None
+    param_map = _eval_ensures_param_map(summary, suffix)
+
+    for ret in summary.returns:
+        actual_sv = ret.val
+        actual_t = flatten_optional_type(actual_sv.typ)
+        check_path = ret.path_cond
+
+        # 1. Strict return type check (including flow-sensitive Optional narrowing!)
+        if expected_t is not None:
+            exp_flat = flatten_optional_type(expected_t)
+            compat = strict_types_compatible(actual_t, exp_flat)
+            if (
+                compat is False
+                and isinstance(actual_t, OptionalType)
+                and not isinstance(exp_flat, OptionalType)
+                and strict_types_compatible(actual_t.inner, exp_flat) is True
+            ):
+                solver = make_solver(timeout_ms)
+                for ax in summary.axioms:
+                    solver.add(ax)
+                solver.add(check_path)
+                solver.add(actual_sv.is_none)
+                v, unk_rc, unk_msg = safe_solver_check(solver, z3)
+                if v == z3.sat:
+                    if allow_bmc_defer and ret.from_inductive_loop:
+                        need_bmc = True
+                    else:
+                        inputs = extract_inputs(solver.model(), param_map)
+                        return (
+                            CheckResult(
+                                function=fn.name,
+                                qualname=fn.qualname,
+                                guarantee="returns",
+                                outcome=Outcome.REFUTED,
+                                proof_basis=ProofBasis.COUNTEREXAMPLE_SMT,
+                                reason_code=ReasonCode.RETURN_TYPE_MISMATCH,
+                                message=(
+                                    f"Refuted @returns: expected `{format_static_type(exp_flat)}` "
+                                    f"but returned `None` on line {ret.location.line} "
+                                    f"when {_fmt_inputs(inputs)}."
+                                ),
+                                location=ret.location,
+                                counterexample=Counterexample(
+                                    inputs=inputs, violating_value=None, branch_path=ret.branch_path
+                                ),
+                            ),
+                            need_bmc,
+                            unknown_reason,
+                        )
+                elif v == z3.unknown:
+                    unknown_reason = (unk_rc or ReasonCode.SOLVER_UNKNOWN, unk_msg)
+                else:
+                    # Proven non-None on this return path; narrow for subsequent bound checks.
+                    actual_sv = unwrap_opt(actual_sv)
+                    actual_t = actual_sv.typ
+            elif compat is False:
+                solver = make_solver(timeout_ms)
+                for ax in summary.axioms:
+                    solver.add(ax)
+                solver.add(check_path)
+                v, unk_rc, unk_msg = safe_solver_check(solver, z3)
+                if v == z3.sat:
+                    if allow_bmc_defer and ret.from_inductive_loop:
+                        need_bmc = True
+                    else:
+                        inputs = extract_inputs(solver.model(), param_map)
+                        rval = extract_symval(solver.model(), actual_sv)
+                        return (
+                            CheckResult(
+                                function=fn.name,
+                                qualname=fn.qualname,
+                                guarantee="returns",
+                                outcome=Outcome.REFUTED,
+                                proof_basis=ProofBasis.COUNTEREXAMPLE_SMT,
+                                reason_code=ReasonCode.RETURN_TYPE_MISMATCH,
+                                message=(
+                                    f"Refuted @returns: expected `{format_static_type(exp_flat)}` "
+                                    f"but returned `{format_static_type(actual_t)}` on line "
+                                    f"{ret.location.line} when {_fmt_inputs(inputs)}."
+                                ),
+                                location=ret.location,
+                                counterexample=Counterexample(
+                                    inputs=inputs, violating_value=rval, branch_path=ret.branch_path
+                                ),
+                            ),
+                            need_bmc,
+                            unknown_reason,
+                        )
+                elif v == z3.unknown:
+                    unknown_reason = (unk_rc or ReasonCode.SOLVER_UNKNOWN, unk_msg)
+            elif compat is None and allow_bmc_defer:
+                summary.hints.append(
+                    Hint(
+                        code=ReasonCode.UNSUPPORTED_CONSTRUCT,
+                        message=(
+                            f"Cannot prove return type `{format_static_type(actual_t)}` "
+                            f"matches `{format_static_type(exp_flat)}`."
+                        ),
+                        location=ret.location,
+                        suggestion="Add explicit type annotations to expressions and callees.",
+                    )
+                )
+
+        # 2. Numeric bounds & `in_set` checks
+        if spec.returns_bounds:
+            bound_sv = actual_sv
+            bound_path = check_path
+            if isinstance(actual_t, OptionalType) and isinstance(
+                actual_t.inner, (IntType, FloatType)
+            ):
+                solver = make_solver(timeout_ms)
+                for ax in summary.axioms:
+                    solver.add(ax)
+                solver.add(check_path)
+                solver.add(actual_sv.is_none)
+                v, unk_rc, unk_msg = safe_solver_check(solver, z3)
+                if v == z3.sat:
+                    if allow_bmc_defer and ret.from_inductive_loop:
+                        need_bmc = True
+                    else:
+                        inputs = extract_inputs(solver.model(), param_map)
+                        return (
+                            CheckResult(
+                                function=fn.name,
+                                qualname=fn.qualname,
+                                guarantee="returns",
+                                outcome=Outcome.REFUTED,
+                                proof_basis=ProofBasis.COUNTEREXAMPLE_SMT,
+                                reason_code=ReasonCode.RETURN_TYPE_MISMATCH,
+                                message=(
+                                    f"Refuted @returns: returned `None` which cannot satisfy "
+                                    f"numeric bounds on line {ret.location.line}."
+                                ),
+                                location=ret.location,
+                                counterexample=Counterexample(
+                                    inputs=inputs, violating_value=None, branch_path=ret.branch_path
+                                ),
+                            ),
+                            need_bmc,
+                            unknown_reason,
+                        )
+                elif v == z3.unknown:
+                    unknown_reason = (unk_rc or ReasonCode.SOLVER_UNKNOWN, unk_msg)
+                bound_sv = unwrap_opt(actual_sv)
+                bound_path = conjoin(check_path, z3.Not(actual_sv.is_none))
+            elif not isinstance(actual_t, (IntType, FloatType)):
+                solver = make_solver(timeout_ms)
+                for ax in summary.axioms:
+                    solver.add(ax)
+                solver.add(check_path)
+                v, unk_rc, unk_msg = safe_solver_check(solver, z3)
+                if v == z3.sat:
+                    if allow_bmc_defer and ret.from_inductive_loop:
+                        need_bmc = True
+                    else:
+                        inputs = extract_inputs(solver.model(), param_map)
+                        rval = extract_symval(solver.model(), actual_sv)
+                        return (
+                            CheckResult(
+                                function=fn.name,
+                                qualname=fn.qualname,
+                                guarantee="returns",
+                                outcome=Outcome.REFUTED,
+                                proof_basis=ProofBasis.COUNTEREXAMPLE_SMT,
+                                reason_code=ReasonCode.RETURN_TYPE_MISMATCH,
+                                message=(
+                                    f"Refuted @returns: non-numeric return `{format_static_type(actual_t)}` "
+                                    f"cannot satisfy numeric bounds on line {ret.location.line}."
+                                ),
+                                location=ret.location,
+                                counterexample=Counterexample(
+                                    inputs=inputs, violating_value=rval, branch_path=ret.branch_path
+                                ),
+                            ),
+                            need_bmc,
+                            unknown_reason,
+                        )
+                elif v == z3.unknown:
+                    unknown_reason = (unk_rc or ReasonCode.SOLVER_UNKNOWN, unk_msg)
+                bound_sv = None  # type: ignore[assignment]
+
+            if bound_sv is not None:
+                bctx = EncodeContext(filename=fn.filename, module=mod, stubs=stubs, caller=fn)
+                bconds = encode_returns_bounds(bound_sv, spec.returns_bounds, None, bctx)
+                if allow_bmc_defer:
+                    for c, m, l, s in bctx.unsupported:
+                        summary.hints.append(Hint(c, m, l, s))
+                for bcond in bconds:
+                    solver = make_solver(timeout_ms)
+                    for ax in (*summary.axioms, *bctx.axioms):
+                        solver.add(ax)
+                    solver.add(bound_path)
+                    solver.add(z3.Not(bcond))
+                    v, unk_rc, unk_msg = safe_solver_check(solver, z3)
+                    if v == z3.sat:
+                        if allow_bmc_defer and ret.from_inductive_loop:
+                            need_bmc = True
+                        else:
+                            model = solver.model()
+                            inputs = extract_inputs(model, param_map)
+                            rval = extract_symval(model, bound_sv)
+                            return (
+                                CheckResult(
+                                    function=fn.name,
+                                    qualname=fn.qualname,
+                                    guarantee="returns",
+                                    outcome=Outcome.REFUTED,
+                                    proof_basis=ProofBasis.COUNTEREXAMPLE_SMT,
+                                    reason_code=ReasonCode.RETURN_BOUND_VIOLATED,
+                                    message=(
+                                        f"Refuted @returns: returned {rval!r} on line {ret.location.line} "
+                                        f"violating numeric bound when {_fmt_inputs(inputs)}."
+                                    ),
+                                    location=ret.location,
+                                    counterexample=Counterexample(
+                                        inputs=inputs, violating_value=rval, branch_path=ret.branch_path
+                                    ),
+                                ),
+                                need_bmc,
+                                unknown_reason,
+                            )
+                    elif v == z3.unknown:
+                        unknown_reason = (unk_rc or ReasonCode.SOLVER_UNKNOWN, unk_msg)
+
+        if spec.returns_in_set is not None:
+            sctx = EncodeContext(filename=fn.filename, module=mod, stubs=stubs, caller=fn)
+            sconds = encode_returns_bounds(actual_sv, {}, spec.returns_in_set, sctx)
+            if allow_bmc_defer:
+                for c, m, l, s in sctx.unsupported:
+                    summary.hints.append(Hint(c, m, l, s))
+            for scond in sconds:
+                solver = make_solver(timeout_ms)
+                for ax in (*summary.axioms, *sctx.axioms):
+                    solver.add(ax)
+                solver.add(check_path)
+                solver.add(z3.Not(scond))
+                v, unk_rc, unk_msg = safe_solver_check(solver, z3)
+                if v == z3.sat:
+                    if allow_bmc_defer and ret.from_inductive_loop:
+                        need_bmc = True
+                    else:
+                        model = solver.model()
+                        inputs = extract_inputs(model, param_map)
+                        rval = extract_symval(model, actual_sv)
+                        return (
+                            CheckResult(
+                                function=fn.name,
+                                qualname=fn.qualname,
+                                guarantee="returns",
+                                outcome=Outcome.REFUTED,
+                                proof_basis=ProofBasis.COUNTEREXAMPLE_SMT,
+                                reason_code=ReasonCode.RETURN_SET_VIOLATED,
+                                message=(
+                                    f"Refuted @returns: returned {rval!r} on line {ret.location.line} "
+                                    f"not in allowed `in_set` when {_fmt_inputs(inputs)}."
+                                ),
+                                location=ret.location,
+                                counterexample=Counterexample(
+                                    inputs=inputs, violating_value=rval, branch_path=ret.branch_path
+                                ),
+                            ),
+                            need_bmc,
+                            unknown_reason,
+                        )
+                elif v == z3.unknown:
+                    unknown_reason = (unk_rc or ReasonCode.SOLVER_UNKNOWN, unk_msg)
+
+    return (None, need_bmc, unknown_reason)
+
+
 def check_returns(
     fn: ParsedFunction,
     mod: ParsedModule,
@@ -403,195 +1062,77 @@ def check_returns(
     *,
     timeout_ms: int = 5_000,
     bmc_depth: int = 16,
+    cfg: SSACFG | None = None,
+    cfgs: Mapping[str, SSACFG] | None = None,
+    workspace_funcs: Mapping[str, ParsedFunction | tuple[ParsedFunction, ParsedModule]] | None = None,
+    max_paths: int = DEFAULT_MAX_PATHS,
 ) -> CheckResult:
-    z3 = require_z3()
+    require_z3()
     expected_t = (
         parse_type_annotation(spec.returns_type_ast)
         if spec.returns_type_ast is not None
         else None
     )
+    active_cfg = cfg if cfg is not None else lower_to_ssa(fn, mod)
     summary = execute_function_symbolic(
-        fn, mod, stubs, mode="inductive", bmc_depth=bmc_depth, timeout_ms=timeout_ms
+        fn,
+        mod,
+        stubs,
+        mode="inductive",
+        bmc_depth=bmc_depth,
+        timeout_ms=timeout_ms,
+        cfg=active_cfg,
+        cfgs=cfgs,
+        workspace_funcs=workspace_funcs,
+        max_paths=max_paths,
     )
 
-    need_bmc = False
-    unknown_reason: tuple[ReasonCode, str] | None = None
+    refuted, need_bmc, unknown_reason = _verify_returns_summary(
+        fn,
+        mod,
+        spec,
+        stubs,
+        summary,
+        expected_t,
+        timeout_ms,
+        active_cfg.rename_suffix,
+        allow_bmc_defer=True,
+    )
+    if refuted is not None:
+        return refuted
 
-    for ret in summary.returns:
-        # 1. Strict return type check (only on satisfiable return paths!)
-        if expected_t is not None:
-            compat = strict_types_compatible(ret.val.typ, expected_t)
-            if compat is False:
-                solver = make_solver(timeout_ms)
-                for ax in summary.axioms:
-                    solver.add(ax)
-                solver.add(ret.path_cond)
-                v = solver.check()
-                if v == z3.sat:
-                    if ret.from_inductive_loop:
-                        need_bmc = True
-                    else:
-                        inputs = extract_inputs(solver.model(), summary.param_syms)
-                        rval = extract_symval(solver.model(), ret.val)
-                        return CheckResult(
-                            function=fn.name,
-                            qualname=fn.qualname,
-                            guarantee="returns",
-                            outcome=Outcome.REFUTED,
-                            proof_basis=ProofBasis.COUNTEREXAMPLE_SMT,
-                            reason_code=ReasonCode.RETURN_TYPE_MISMATCH,
-                            message=(
-                                f"Refuted @returns: expected `{format_static_type(expected_t)}` "
-                                f"but returned `{format_static_type(ret.val.typ)}` on line "
-                                f"{ret.location.line} when {_fmt_inputs(inputs)}."
-                            ),
-                            location=ret.location,
-                            counterexample=Counterexample(
-                                inputs=inputs, violating_value=rval, branch_path=ret.branch_path
-                            ),
-                        )
-            elif compat is None:
-                summary.hints.append(
-                    Hint(
-                        code=ReasonCode.UNSUPPORTED_CONSTRUCT,
-                        message=f"Cannot prove return type `{format_static_type(ret.val.typ)}` matches `{format_static_type(expected_t)}`.",
-                        location=ret.location,
-                        suggestion="Add explicit type annotations to expressions and callees.",
-                    )
-                )
-
-        # 2. Numeric bounds & in_set checks
-        if spec.returns_bounds or spec.returns_in_set is not None:
-            if spec.returns_bounds and not isinstance(ret.val.typ, (IntType, FloatType)):
-                # Only fail if path reachable
-                solver = make_solver(timeout_ms)
-                for ax in summary.axioms:
-                    solver.add(ax)
-                solver.add(ret.path_cond)
-                if solver.check() == z3.sat and not ret.from_inductive_loop:
-                    inputs = extract_inputs(solver.model(), summary.param_syms)
-                    return CheckResult(
-                        function=fn.name,
-                        qualname=fn.qualname,
-                        guarantee="returns",
-                        outcome=Outcome.REFUTED,
-                        proof_basis=ProofBasis.COUNTEREXAMPLE_SMT,
-                        reason_code=ReasonCode.RETURN_TYPE_MISMATCH,
-                        message=(
-                            f"Refuted @returns: non-numeric return `{format_static_type(ret.val.typ)}` "
-                            f"cannot satisfy numeric bounds on line {ret.location.line}."
-                        ),
-                        location=ret.location,
-                        counterexample=Counterexample(inputs=inputs, branch_path=ret.branch_path),
-                    )
-                continue
-
-            bctx = EncodeContext(filename=fn.filename, module=mod, stubs=stubs, caller=fn)
-            bconds = encode_returns_bounds(ret.val, spec.returns_bounds, spec.returns_in_set, bctx)
-            for idx_b, bcond in enumerate(bconds):
-                is_set_check = spec.returns_in_set is not None and idx_b == len(bconds) - 1
-                solver = make_solver(timeout_ms)
-                for ax in (*summary.axioms, *bctx.axioms):
-                    solver.add(ax)
-                solver.add(ret.path_cond)
-                solver.add(z3.Not(bcond))
-                verdict = solver.check()
-                if verdict == z3.sat:
-                    if ret.from_inductive_loop or summary.loop_used_induction:
-                        need_bmc = True
-                    else:
-                        model = solver.model()
-                        inputs = extract_inputs(model, summary.param_syms)
-                        rval = extract_symval(model, ret.val)
-                        rc = (
-                            ReasonCode.RETURN_SET_VIOLATED
-                            if is_set_check
-                            else ReasonCode.RETURN_BOUND_VIOLATED
-                        )
-                        return CheckResult(
-                            function=fn.name,
-                            qualname=fn.qualname,
-                            guarantee="returns",
-                            outcome=Outcome.REFUTED,
-                            proof_basis=ProofBasis.COUNTEREXAMPLE_SMT,
-                            reason_code=rc,
-                            message=(
-                                f"Refuted @returns: returned {rval!r} on line {ret.location.line} "
-                                f"violating constraint when {_fmt_inputs(inputs)}."
-                            ),
-                            location=ret.location,
-                            counterexample=Counterexample(
-                                inputs=inputs, violating_value=rval, branch_path=ret.branch_path
-                            ),
-                        )
-                elif verdict == z3.unknown:
-                    unknown_reason = _solver_unknown_reason(solver)
-
-    if need_bmc or (summary.hints and _has_loop_hint(summary.hints)):
+    if need_bmc or _should_run_bmc(summary):
         bmc = execute_function_symbolic(
-            fn, mod, stubs, mode="bmc", bmc_depth=bmc_depth, timeout_ms=timeout_ms
+            fn,
+            mod,
+            stubs,
+            mode="bmc",
+            bmc_depth=bmc_depth,
+            timeout_ms=timeout_ms,
+            cfg=active_cfg,
+            cfgs=cfgs,
+            workspace_funcs=workspace_funcs,
+            max_paths=max_paths,
         )
-        for ret in bmc.returns:
-            if expected_t is not None and strict_types_compatible(ret.val.typ, expected_t) is False:
-                solver = make_solver(timeout_ms)
-                for ax in bmc.axioms:
-                    solver.add(ax)
-                solver.add(ret.path_cond)
-                if solver.check() == z3.sat:
-                    inputs = extract_inputs(solver.model(), bmc.param_syms)
-                    rval = extract_symval(solver.model(), ret.val)
-                    return CheckResult(
-                        function=fn.name,
-                        qualname=fn.qualname,
-                        guarantee="returns",
-                        outcome=Outcome.REFUTED,
-                        proof_basis=ProofBasis.COUNTEREXAMPLE_SMT,
-                        reason_code=ReasonCode.RETURN_TYPE_MISMATCH,
-                        message=(
-                            f"Refuted @returns: expected `{format_static_type(expected_t)}` "
-                            f"but got `{format_static_type(ret.val.typ)}` on line {ret.location.line} "
-                            f"when {_fmt_inputs(inputs)}."
-                        ),
-                        location=ret.location,
-                        counterexample=Counterexample(
-                            inputs=inputs, violating_value=rval, branch_path=ret.branch_path
-                        ),
-                    )
-            bctx = EncodeContext(filename=fn.filename, module=mod, stubs=stubs, caller=fn)
-            for idx_b, bcond in enumerate(
-                encode_returns_bounds(ret.val, spec.returns_bounds, spec.returns_in_set, bctx)
-            ):
-                solver = make_solver(timeout_ms)
-                for ax in (*bmc.axioms, *bctx.axioms):
-                    solver.add(ax)
-                solver.add(ret.path_cond)
-                solver.add(z3.Not(bcond))
-                if solver.check() == z3.sat:
-                    model = solver.model()
-                    inputs = extract_inputs(model, bmc.param_syms)
-                    rval = extract_symval(model, ret.val)
-                    return CheckResult(
-                        function=fn.name,
-                        qualname=fn.qualname,
-                        guarantee="returns",
-                        outcome=Outcome.REFUTED,
-                        proof_basis=ProofBasis.COUNTEREXAMPLE_SMT,
-                        reason_code=ReasonCode.RETURN_BOUND_VIOLATED,
-                        message=(
-                            f"Refuted @returns: returned {rval!r} on line {ret.location.line} "
-                            f"violating constraint when {_fmt_inputs(inputs)}."
-                        ),
-                        location=ret.location,
-                        counterexample=Counterexample(
-                            inputs=inputs, violating_value=rval, branch_path=ret.branch_path
-                        ),
-                    )
+        bmc_ref, _, _ = _verify_returns_summary(
+            fn,
+            mod,
+            spec,
+            stubs,
+            bmc,
+            expected_t,
+            timeout_ms,
+            active_cfg.rename_suffix,
+            allow_bmc_defer=False,
+        )
+        if bmc_ref is not None:
+            return bmc_ref
         if need_bmc:
             return _inconclusive_from_hints(
                 fn,
                 "returns",
                 spec.location,
-                summary.hints
+                _dedupe_hints(summary.hints)
                 or [
                     Hint(
                         code=ReasonCode.WEAK_INVARIANT,
@@ -603,7 +1144,7 @@ def check_returns(
             )
 
     if summary.hints:
-        return _inconclusive_from_hints(fn, "returns", spec.location, summary.hints)
+        return _inconclusive_from_hints(fn, "returns", spec.location, _dedupe_hints(summary.hints))
     if unknown_reason is not None:
         return _solver_unknown_result(fn, "returns", spec.location, unknown_reason)
 
@@ -626,30 +1167,46 @@ def check_no_raise(
     *,
     timeout_ms: int = 5_000,
     bmc_depth: int = 16,
+    cfg: SSACFG | None = None,
+    cfgs: Mapping[str, SSACFG] | None = None,
+    workspace_funcs: Mapping[str, ParsedFunction | tuple[ParsedFunction, ParsedModule]] | None = None,
+    max_paths: int = DEFAULT_MAX_PATHS,
 ) -> CheckResult:
     z3 = require_z3()
     allowed = spec.allowed_exceptions
+    class_bases = mod.scope.class_bases if mod.scope is not None else None
+    active_cfg = cfg if cfg is not None else lower_to_ssa(fn, mod)
     summary = execute_function_symbolic(
-        fn, mod, stubs, mode="inductive", bmc_depth=bmc_depth, timeout_ms=timeout_ms
+        fn,
+        mod,
+        stubs,
+        mode="inductive",
+        bmc_depth=bmc_depth,
+        timeout_ms=timeout_ms,
+        cfg=active_cfg,
+        cfgs=cfgs,
+        workspace_funcs=workspace_funcs,
+        max_paths=max_paths,
     )
+    param_map = _eval_ensures_param_map(summary, active_cfg.rename_suffix)
 
     need_bmc = False
     unknown_reason: tuple[ReasonCode, str] | None = None
 
     for ob in summary.obligations:
-        if exception_is_covered(ob.exc_type, allowed):
+        if exception_is_covered(ob.exc_type, allowed, class_bases=class_bases):
             continue
         solver = make_solver(timeout_ms)
         for ax in summary.axioms:
             solver.add(ax)
         solver.add(ob.path_cond)
         solver.add(ob.trigger_cond)
-        verdict = solver.check()
+        verdict, unk_rc, unk_msg = safe_solver_check(solver, z3)
         if verdict == z3.sat:
             if ob.from_inductive_loop:
                 need_bmc = True
             else:
-                inputs = extract_inputs(solver.model(), summary.param_syms)
+                inputs = extract_inputs(solver.model(), param_map)
                 return CheckResult(
                     function=fn.name,
                     qualname=fn.qualname,
@@ -669,22 +1226,33 @@ def check_no_raise(
                     ),
                 )
         elif verdict == z3.unknown:
-            unknown_reason = _solver_unknown_reason(solver)
+            unknown_reason = (unk_rc or ReasonCode.SOLVER_UNKNOWN, unk_msg)
 
-    if need_bmc or (summary.hints and _has_loop_hint(summary.hints)):
+    if need_bmc or _should_run_bmc(summary):
         bmc = execute_function_symbolic(
-            fn, mod, stubs, mode="bmc", bmc_depth=bmc_depth, timeout_ms=timeout_ms
+            fn,
+            mod,
+            stubs,
+            mode="bmc",
+            bmc_depth=bmc_depth,
+            timeout_ms=timeout_ms,
+            cfg=active_cfg,
+            cfgs=cfgs,
+            workspace_funcs=workspace_funcs,
+            max_paths=max_paths,
         )
+        bmc_map = _eval_ensures_param_map(bmc, active_cfg.rename_suffix)
         for ob in bmc.obligations:
-            if exception_is_covered(ob.exc_type, allowed):
+            if exception_is_covered(ob.exc_type, allowed, class_bases=class_bases):
                 continue
             solver = make_solver(timeout_ms)
             for ax in bmc.axioms:
                 solver.add(ax)
             solver.add(ob.path_cond)
             solver.add(ob.trigger_cond)
-            if solver.check() == z3.sat:
-                inputs = extract_inputs(solver.model(), bmc.param_syms)
+            verdict, _, _ = safe_solver_check(solver, z3)
+            if verdict == z3.sat:
+                inputs = extract_inputs(solver.model(), bmc_map)
                 return CheckResult(
                     function=fn.name,
                     qualname=fn.qualname,
@@ -735,6 +1303,167 @@ def check_no_raise(
     )
 
 
+def _collect_value_float_checks(
+    sv: SymVal,
+    path_cond: Any,
+    loc: SourceLocation,
+    label: str,
+    branch_path: tuple[str, ...],
+    from_ind: bool,
+    counter: list[int],
+    out: list[FloatObligation],
+) -> None:
+    """Recursively collect finiteness obligations across float, Optional, tuple, list, and dict values."""
+    z3 = require_z3()
+    typ = flatten_optional_type(sv.typ)
+    if isinstance(typ, FloatType):
+        out.append(
+            FloatObligation(
+                path_cond=path_cond,
+                fp_val=sv.val,
+                location=loc,
+                expr_text=label,
+                branch_path=branch_path,
+                from_inductive_loop=from_ind,
+            )
+        )
+    elif isinstance(typ, OptionalType):
+        _collect_value_float_checks(
+            unwrap_opt(sv),
+            conjoin(path_cond, z3.Not(sv.is_none)),
+            loc,
+            label,
+            branch_path,
+            from_ind,
+            counter,
+            out,
+        )
+    elif isinstance(typ, TupleType) and not typ.homogeneous:
+        for i, elem in enumerate(sv.tuple_elems):
+            _collect_value_float_checks(
+                elem, path_cond, loc, f"{label}[{i}]", branch_path, from_ind, counter, out
+            )
+    elif isinstance(typ, ListType) and isinstance(typ.elem, FloatType):
+        counter[0] += 1
+        idx = z3.Int(f"__ret_fidx_{counter[0]}")
+        out.append(
+            FloatObligation(
+                path_cond=conjoin(path_cond, z3.And(idx >= 0, idx < sv.length)),
+                fp_val=z3.Select(sv.val, idx),
+                location=loc,
+                expr_text=f"{label}[*]",
+                branch_path=branch_path,
+                from_inductive_loop=from_ind,
+            )
+        )
+    elif isinstance(typ, DictType) and sv.has_key is not None:
+        ksort = z3_sort_for_scalar(typ.key)
+        if ksort is not None and isinstance(typ.val, FloatType):
+            counter[0] += 1
+            dk = z3.Const(f"__ret_fdk_{counter[0]}", ksort)
+            out.append(
+                FloatObligation(
+                    path_cond=conjoin(path_cond, z3.Select(sv.has_key, dk)),
+                    fp_val=z3.Select(sv.val, dk),
+                    location=loc,
+                    expr_text=f"{label}[*]",
+                    branch_path=branch_path,
+                    from_inductive_loop=from_ind,
+                )
+            )
+        if ksort is not None and isinstance(typ.key, FloatType):
+            counter[0] += 1
+            dk = z3.Const(f"__ret_fdk_{counter[0]}", ksort)
+            out.append(
+                FloatObligation(
+                    path_cond=conjoin(path_cond, z3.Select(sv.has_key, dk)),
+                    fp_val=dk,
+                    location=loc,
+                    expr_text=f"key of {label}",
+                    branch_path=branch_path,
+                    from_inductive_loop=from_ind,
+                )
+            )
+
+
+def _all_float_checks(summary: ExecutionSummary) -> list[FloatObligation]:
+    checks = list(summary.float_obligations)
+    counter = [0]
+    for ret in summary.returns:
+        _collect_value_float_checks(
+            ret.val,
+            ret.path_cond,
+            ret.location,
+            "return value",
+            ret.branch_path,
+            ret.from_inductive_loop,
+            counter,
+            checks,
+        )
+    return checks
+
+
+def _check_float_obligations(
+    fn: ParsedFunction,
+    summary: ExecutionSummary,
+    timeout_ms: int,
+    suffix: str,
+    *,
+    allow_bmc_defer: bool,
+) -> tuple[CheckResult | None, bool, tuple[ReasonCode, str] | None]:
+    z3 = require_z3()
+    need_bmc = False
+    unknown_reason: tuple[ReasonCode, str] | None = None
+    param_map = _eval_ensures_param_map(summary, suffix)
+
+    for fcheck in _all_float_checks(summary):
+        solver = make_solver(timeout_ms)
+        for ax in summary.axioms:
+            solver.add(ax)
+        solver.add(fcheck.path_cond)
+        bad_cond = (
+            fcheck.trigger_cond
+            if fcheck.trigger_cond is not None
+            else z3.Or(z3.fpIsNaN(fcheck.fp_val), z3.fpIsInf(fcheck.fp_val))
+        )
+        solver.add(bad_cond)
+        verdict, unk_rc, unk_msg = safe_solver_check(solver, z3)
+        if verdict == z3.sat:
+            if allow_bmc_defer and fcheck.from_inductive_loop:
+                need_bmc = True
+            else:
+                model = solver.model()
+                inputs = extract_inputs(model, param_map)
+                bad = (
+                    extract_symval(model, SymVal(typ=FloatType(), val=fcheck.fp_val))
+                    if fcheck.fp_val is not None
+                    else "NaN/Inf"
+                )
+                return (
+                    CheckResult(
+                        function=fn.name,
+                        qualname=fn.qualname,
+                        guarantee="no_nan_or_inf",
+                        outcome=Outcome.REFUTED,
+                        proof_basis=ProofBasis.COUNTEREXAMPLE_SMT,
+                        reason_code=ReasonCode.NAN_OR_INF,
+                        message=(
+                            f"Refuted @no_nan_or_inf: `{fcheck.expr_text}` evaluates to {bad!r} "
+                            f"on line {fcheck.location.line} when {_fmt_inputs(inputs)}."
+                        ),
+                        location=fcheck.location,
+                        counterexample=Counterexample(
+                            inputs=inputs, violating_value=bad, branch_path=fcheck.branch_path
+                        ),
+                    ),
+                    need_bmc,
+                    unknown_reason,
+                )
+        elif verdict == z3.unknown:
+            unknown_reason = (unk_rc or ReasonCode.SOLVER_UNKNOWN, unk_msg)
+    return (None, need_bmc, unknown_reason)
+
+
 def check_no_nan_or_inf(
     fn: ParsedFunction,
     mod: ParsedModule,
@@ -743,106 +1472,65 @@ def check_no_nan_or_inf(
     *,
     timeout_ms: int = 5_000,
     bmc_depth: int = 16,
+    cfg: SSACFG | None = None,
+    cfgs: Mapping[str, SSACFG] | None = None,
+    workspace_funcs: Mapping[str, ParsedFunction | tuple[ParsedFunction, ParsedModule]] | None = None,
+    max_paths: int = DEFAULT_MAX_PATHS,
 ) -> CheckResult:
-    z3 = require_z3()
+    require_z3()
+    active_cfg = cfg if cfg is not None else lower_to_ssa(fn, mod)
     summary = execute_function_symbolic(
-        fn, mod, stubs, mode="inductive", bmc_depth=bmc_depth, timeout_ms=timeout_ms
+        fn,
+        mod,
+        stubs,
+        mode="inductive",
+        bmc_depth=bmc_depth,
+        timeout_ms=timeout_ms,
+        cfg=active_cfg,
+        cfgs=cfgs,
+        workspace_funcs=workspace_funcs,
+        max_paths=max_paths,
     )
 
-    all_checks = list(summary.float_obligations)
-    for ret in summary.returns:
-        if isinstance(ret.val.typ, FloatType):
-            all_checks.append(
-                FloatObligation(
-                    path_cond=ret.path_cond,
-                    fp_val=ret.val.val,
-                    location=ret.location,
-                    expr_text="return value",
-                    branch_path=ret.branch_path,
-                    from_inductive_loop=ret.from_inductive_loop,
-                )
-            )
+    refuted, need_bmc, unknown_reason = _check_float_obligations(
+        fn, summary, timeout_ms, active_cfg.rename_suffix, allow_bmc_defer=True
+    )
+    if refuted is not None:
+        return refuted
 
-    need_bmc = False
-    unknown_reason: tuple[ReasonCode, str] | None = None
-
-    for fcheck in all_checks:
-        solver = make_solver(timeout_ms)
-        for ax in summary.axioms:
-            solver.add(ax)
-        solver.add(fcheck.path_cond)
-        solver.add(z3.Or(z3.fpIsNaN(fcheck.fp_val), z3.fpIsInf(fcheck.fp_val)))
-        verdict = solver.check()
-        if verdict == z3.sat:
-            if fcheck.from_inductive_loop:
-                need_bmc = True
-            else:
-                model = solver.model()
-                inputs = extract_inputs(model, summary.param_syms)
-                bad = extract_symval(model, SymVal(typ=FloatType(), val=fcheck.fp_val))
-                return CheckResult(
-                    function=fn.name,
-                    qualname=fn.qualname,
-                    guarantee="no_nan_or_inf",
-                    outcome=Outcome.REFUTED,
-                    proof_basis=ProofBasis.COUNTEREXAMPLE_SMT,
-                    reason_code=ReasonCode.NAN_OR_INF,
-                    message=(
-                        f"Refuted @no_nan_or_inf: `{fcheck.expr_text}` evaluates to {bad!r} "
-                        f"on line {fcheck.location.line} when {_fmt_inputs(inputs)}."
-                    ),
-                    location=fcheck.location,
-                    counterexample=Counterexample(
-                        inputs=inputs, violating_value=bad, branch_path=fcheck.branch_path
-                    ),
-                )
-        elif verdict == z3.unknown:
-            unknown_reason = _solver_unknown_reason(solver)
-
-    if need_bmc:
+    if need_bmc or _should_run_bmc(summary):
         bmc = execute_function_symbolic(
-            fn, mod, stubs, mode="bmc", bmc_depth=bmc_depth, timeout_ms=timeout_ms
-        )
-        for fcheck in bmc.float_obligations:
-            solver = make_solver(timeout_ms)
-            for ax in bmc.axioms:
-                solver.add(ax)
-            solver.add(fcheck.path_cond)
-            solver.add(z3.Or(z3.fpIsNaN(fcheck.fp_val), z3.fpIsInf(fcheck.fp_val)))
-            if solver.check() == z3.sat:
-                model = solver.model()
-                inputs = extract_inputs(model, bmc.param_syms)
-                bad = extract_symval(model, SymVal(typ=FloatType(), val=fcheck.fp_val))
-                return CheckResult(
-                    function=fn.name,
-                    qualname=fn.qualname,
-                    guarantee="no_nan_or_inf",
-                    outcome=Outcome.REFUTED,
-                    proof_basis=ProofBasis.COUNTEREXAMPLE_SMT,
-                    reason_code=ReasonCode.NAN_OR_INF,
-                    message=(
-                        f"Refuted @no_nan_or_inf: `{fcheck.expr_text}` evaluates to {bad!r} "
-                        f"on line {fcheck.location.line} when {_fmt_inputs(inputs)}."
-                    ),
-                    location=fcheck.location,
-                    counterexample=Counterexample(
-                        inputs=inputs, violating_value=bad, branch_path=fcheck.branch_path
-                    ),
-                )
-        return _inconclusive_from_hints(
             fn,
-            "no_nan_or_inf",
-            spec.location,
-            summary.hints
-            or [
-                Hint(
-                    code=ReasonCode.WEAK_INVARIANT,
-                    message="Loop invariant is too weak to prove float finiteness.",
-                    location=spec.location,
-                    suggestion="Strengthen `# invariant:` with finite range bounds on float loop variables.",
-                )
-            ],
+            mod,
+            stubs,
+            mode="bmc",
+            bmc_depth=bmc_depth,
+            timeout_ms=timeout_ms,
+            cfg=active_cfg,
+            cfgs=cfgs,
+            workspace_funcs=workspace_funcs,
+            max_paths=max_paths,
         )
+        bmc_ref, _, _ = _check_float_obligations(
+            fn, bmc, timeout_ms, active_cfg.rename_suffix, allow_bmc_defer=False
+        )
+        if bmc_ref is not None:
+            return bmc_ref
+        if need_bmc:
+            return _inconclusive_from_hints(
+                fn,
+                "no_nan_or_inf",
+                spec.location,
+                summary.hints
+                or [
+                    Hint(
+                        code=ReasonCode.WEAK_INVARIANT,
+                        message="Loop invariant is too weak to prove float finiteness.",
+                        location=spec.location,
+                        suggestion="Strengthen `# invariant:` with finite range bounds on float loop variables.",
+                    )
+                ],
+            )
 
     if summary.hints:
         return _inconclusive_from_hints(fn, "no_nan_or_inf", spec.location, summary.hints)
@@ -861,7 +1549,7 @@ def check_no_nan_or_inf(
 
 
 # ---------------------------------------------------------------------------
-# Internal symbolic path runner (inductive loops + BMC + try/except/finally)
+# Internal SSA CFG symbolic runner
 # ---------------------------------------------------------------------------
 
 
@@ -878,6 +1566,10 @@ class _SymRunner:
         bmc_depth: int,
         timeout_ms: int,
         hints: list[Hint],
+        cfg: SSACFG | None = None,
+        cfgs: Mapping[str, SSACFG] | None = None,
+        max_paths: int = DEFAULT_MAX_PATHS,
+        active_inline_ids: frozenset[int] = frozenset(),
     ) -> None:
         self.fn = fn
         self.mod = mod
@@ -888,31 +1580,123 @@ class _SymRunner:
         self.bmc_depth = bmc_depth
         self.timeout_ms = timeout_ms
         self.hints = hints
+        self.cfg = cfg
+        self.cfgs = cfgs
+        self.max_paths = max(1, int(max_paths))
+        self.active_inline_ids = active_inline_ids | {id(fn.node)}
         self.returns: list[ReturnOutcome] = []
         self.used_induction = False
         self.bmc_truncated = False
+        self.path_limit_exceeded = False
+        self.pending_try_pops: list[tuple[_PathState, int, int]] = []
 
-    def _loc(self, node: ast.AST) -> SourceLocation:
-        return SourceLocation.from_node(self.fn.filename, node)
+    def check_path_budget(self, count: int, loc: SourceLocation) -> bool:
+        if self.path_limit_exceeded:
+            return False
+        if count > self.max_paths:
+            self.path_limit_exceeded = True
+            self.hints.append(
+                Hint(
+                    code=ReasonCode.UNSUPPORTED_CONSTRUCT,
+                    message=(
+                        f"Symbolic execution exceeded the maximum path limit "
+                        f"({self.max_paths}) near line {loc.line}."
+                    ),
+                    location=loc,
+                    suggestion="Reduce branching inside loops, add loop invariants, or factor helpers with contracts.",
+                )
+            )
+            return False
+        return True
 
-    def _inline_private(
+    def _emit_finally_suppression_if_reachable(
+        self, st: _PathState, kind: str, loc: SourceLocation
+    ) -> None:
+        if st.pending_exc is None:
+            return
+        z3 = require_z3()
+        if z3.is_false(st.path_cond):
+            return
+        solver = make_solver(self.timeout_ms)
+        for ax in self.ctx.axioms:
+            solver.add(ax)
+        solver.add(st.path_cond)
+        verdict, _, _ = safe_solver_check(solver, z3)
+        if verdict != z3.unsat:
+            self.hints.append(
+                Hint(
+                    code=ReasonCode.UNSUPPORTED_CONSTRUCT,
+                    message=(
+                        f"`finally` block contains `{kind}` on line {loc.line}, "
+                        "silently suppressing active exceptions."
+                    ),
+                    location=loc,
+                    suggestion="Avoid `return`/`break`/`continue` inside `finally`; handle exceptions explicitly in `except`.",
+                )
+            )
+
+    def inline_private(
         self,
         callee: ParsedFunction,
+        callee_mod: ParsedModule,
         bound: dict[str, SymVal],
+        arg_node_map: Mapping[str, ast.expr],
+        caller_env: dict[str, SymVal],
+        call_node: ast.Call,
         path_cond: Any,
         branch_path: tuple[str, ...],
         record_checks: bool,
     ) -> SymVal | None:
+        """Inline an unannotated private helper via its ``SSACFG`` and propagate mutations."""
         z3 = require_z3()
+        loc = SourceLocation.from_node(self.fn.filename, call_node)
+        if id(callee.node) in self.active_inline_ids:
+            self.ctx.add_unsupported(
+                ReasonCode.UNSUPPORTED_CONSTRUCT,
+                f"Recursive private helper call `{callee.qualname}` cannot be inlined in SMT.",
+                call_node,
+                f"Annotate `{callee.qualname}` with explicit `@requires`/`@ensures`/`@returns`/`@no_raise`.",
+            )
+            return None
+        if callee_mod.scope is None:
+            self.ctx.add_unsupported(
+                ReasonCode.UNSUPPORTED_CONSTRUCT,
+                f"Module scope unavailable for helper `{callee.qualname}`.",
+                call_node,
+                "Ensure the callee module parses without errors.",
+            )
+            return None
+
+        callee_cfg = _lookup_cfg(callee, callee_mod, self.cfgs)
+        # Check for two callee parameters receiving aliased mutable containers.
+        mut_params = [p for p, sv in bound.items() if is_mutable_container_type(sv.typ)]
+
         prev_caller = self.ctx.caller
+        prev_mod = self.ctx.module
+        prev_file = self.ctx.filename
         prev_depth = self.ctx.inline_depth
-        self.ctx.caller = callee
-        self.ctx.inline_depth += 1
+        prev_suffix = self.ctx.rename_suffix
+        prev_pkinds = self.ctx.param_container_kinds
         saved_obs = len(self.ctx.obligations)
         saved_fps = len(self.ctx.float_obligations)
+        saved_unsup = len(self.ctx.unsupported)
+        saved_hints = len(self.hints)
+
+        callee_pkinds = {
+            p: container_kinds_in_type(sv.typ)
+            for p, sv in bound.items()
+            if container_kinds_in_type(sv.typ)
+        }
+        self.ctx.caller = callee
+        self.ctx.module = callee_mod
+        self.ctx.filename = callee.filename
+        self.ctx.inline_depth += 1
+        self.ctx.rename_suffix = callee_cfg.rename_suffix
+        self.ctx.param_container_kinds = MappingProxyType(callee_pkinds)
+
         sub_runner = _SymRunner(
             fn=callee,
-            mod=self.mod,
+            mod=callee_mod,
             stubs=self.stubs,
             ctx=self.ctx,
             global_pre=path_cond,
@@ -920,920 +1704,1744 @@ class _SymRunner:
             bmc_depth=self.bmc_depth,
             timeout_ms=self.timeout_ms,
             hints=self.hints,
+            cfg=callee_cfg,
+            cfgs=self.cfgs,
+            max_paths=self.max_paths,
+            active_inline_ids=self.active_inline_ids,
         )
-        init = _PathState(
-            path_cond=path_cond, env=dict(bound), branch_path=(*branch_path, callee.qualname)
-        )
-        end_states = sub_runner.exec_stmts(callee.node.body, [init])
-        for st in end_states:
-            if st.status == "normal":
-                sub_runner.returns.append(
-                    ReturnOutcome(
-                        path_cond=st.path_cond,
-                        val=SymVal(typ=NONE_T, val=None, is_none=z3.BoolVal(True)),
-                        location=callee.location,
-                        branch_path=st.branch_path,
-                        from_inductive_loop=sub_runner.used_induction,
-                    )
-                )
+        try:
+            init = _PathState(
+                path_cond=path_cond,
+                env=dict(bound),
+                branch_path=(*branch_path, callee.qualname),
+                from_inductive_loop=self.ctx.from_inductive_loop,
+            )
+            sub_runner.exec_cfg(callee_cfg, [init])
+        finally:
+            self.ctx.caller = prev_caller
+            self.ctx.module = prev_mod
+            self.ctx.filename = prev_file
+            self.ctx.inline_depth = prev_depth
+            self.ctx.rename_suffix = prev_suffix
+            self.ctx.param_container_kinds = prev_pkinds
+
+        self.used_induction = self.used_induction or sub_runner.used_induction
+        self.bmc_truncated = self.bmc_truncated or sub_runner.bmc_truncated
+        self.path_limit_exceeded = self.path_limit_exceeded or sub_runner.path_limit_exceeded
+        if sub_runner.used_induction:
+            self.ctx.from_inductive_loop = True
+
+        new_obs = self.ctx.obligations[saved_obs:]
         if not record_checks:
             del self.ctx.obligations[saved_obs:]
             del self.ctx.float_obligations[saved_fps:]
-        self.ctx.caller = prev_caller
-        self.ctx.inline_depth = prev_depth
-        self.used_induction = self.used_induction or sub_runner.used_induction
+        else:
+            # Map callee obligation snapshots back onto caller_env (havocing mutated args if raised mid-call).
+            remapped: list[SafetyObligation] = []
+            for ob in new_obs:
+                c_snap = dict(caller_env)
+                if ob.env_snapshot is not None:
+                    for mp in mut_params:
+                        arg_expr = arg_node_map.get(mp)
+                        if isinstance(arg_expr, ast.Name) and arg_expr.id in c_snap and mp in ob.env_snapshot:
+                            if ob.env_snapshot[mp] is not bound[mp]:
+                                c_snap[arg_expr.id] = ob.env_snapshot[mp]
+                remapped.append(
+                    SafetyObligation(
+                        exc_type=ob.exc_type,
+                        reason_code=ob.reason_code,
+                        path_cond=ob.path_cond,
+                        trigger_cond=ob.trigger_cond,
+                        location=ob.location,
+                        message=ob.message,
+                        branch_path=ob.branch_path,
+                        from_inductive_loop=ob.from_inductive_loop,
+                        env_snapshot=MappingProxyType(c_snap),
+                        is_may_raise=ob.is_may_raise,
+                    )
+                )
+            self.ctx.obligations[saved_obs:] = remapped
 
         if not sub_runner.returns:
+            has_fatal = record_checks and any(is_fatal_obligation(o) for o in new_obs)
+            has_diag = len(self.ctx.unsupported) > saved_unsup or len(self.hints) > saved_hints
+            if not has_fatal and not has_diag:
+                self.ctx.add_unsupported(
+                    ReasonCode.UNSUPPORTED_CONSTRUCT,
+                    f"Inlined helper `{callee.qualname}` produced no normal return path.",
+                    call_node,
+                    f"Add explicit guarantees to `{callee.qualname}`.",
+                )
             return None
+
+        # Propagate any in-place container mutations back to caller_env!
+        for mp in mut_params:
+            orig_sv = bound[mp]
+            mutated_vals: list[tuple[Any, SymVal]] = []
+            any_changed = False
+            for ro in sub_runner.returns:
+                if ro.end_env is not None and mp in ro.end_env:
+                    end_sv = ro.end_env[mp]
+                    if end_sv is not orig_sv and (
+                        collect_symval_origins(end_sv) & collect_symval_origins(orig_sv)
+                    ):
+                        any_changed = True
+                        mutated_vals.append((ro.path_cond, end_sv))
+                    else:
+                        mutated_vals.append((ro.path_cond, orig_sv))
+                else:
+                    mutated_vals.append((ro.path_cond, orig_sv))
+            if not any_changed:
+                continue
+            arg_expr = arg_node_map.get(mp)
+            if (
+                not self.ctx.allow_side_effects
+                or not isinstance(arg_expr, ast.Name)
+                or arg_expr.id not in caller_env
+            ):
+                self.ctx.add_unsupported(
+                    ReasonCode.UNSUPPORTED_CONSTRUCT,
+                    f"Helper `{callee.qualname}` mutates argument `{mp}` in a non-trackable expression context.",
+                    call_node,
+                    "Pass a named local container variable in a standalone statement.",
+                )
+                return None
+            cname = arg_expr.id
+            alias_hint = check_mutation_aliasing(cname, caller_env[cname], caller_env, loc, self.ctx)
+            if alias_hint is not None:
+                self.ctx.add_unsupported_loc(
+                    alias_hint.code, alias_hint.message, alias_hint.location, alias_hint.suggestion
+                )
+                return None
+            merged_arg = mutated_vals[-1][1]
+            for pc_i, sv_i in reversed(mutated_vals[:-1]):
+                m = merge_symvals(pc_i, sv_i, merged_arg)
+                if m is None:
+                    self.ctx.add_unsupported(
+                        ReasonCode.UNSUPPORTED_CONSTRUCT,
+                        f"Helper `{callee.qualname}` changes container type of `{mp}` across branches.",
+                        call_node,
+                        f"Keep `{mp}` at a consistent type inside `{callee.qualname}`.",
+                    )
+                    return None
+                merged_arg = m
+            caller_env[cname] = merged_arg
+
+        # Merge disjoint ReturnOutcome values right-to-left (never drop mismatched types silently!).
         acc = sub_runner.returns[-1].val
         for ro in reversed(sub_runner.returns[:-1]):
             merged = merge_symvals(ro.path_cond, ro.val, acc)
             if merged is None:
+                self.ctx.add_unsupported(
+                    ReasonCode.UNSUPPORTED_CONSTRUCT,
+                    f"Private helper `{callee.qualname}` returns incompatible types across branches.",
+                    call_node,
+                    f"Ensure all return paths of `{callee.qualname}` share a single static type.",
+                )
                 return None
             acc = merged
         return acc
 
+    def exec_cfg(self, cfg: SSACFG, init_states: list[_PathState]) -> list[_PathState]:
+        """Execute ``cfg`` from ``cfg.entry_id`` to completion."""
+        out, _ = self.exec_block_region(cfg, cfg.entry_id, frozenset(), init_states)
+        return out
+
     def exec_stmts(self, stmts: list[ast.stmt], states: list[_PathState]) -> list[_PathState]:
-        cur = list(states)
-        for stmt in stmts:
-            active = [s for s in cur if s.status == "normal"]
-            inactive = [s for s in cur if s.status != "normal"]
-            if not active:
-                break
-            next_active: list[_PathState] = []
-            for st in active:
-                next_active.extend(self._exec_one(stmt, st))
-            cur = inactive + next_active
-        return cur
-
-    def _exec_one(self, stmt: ast.stmt, st: _PathState) -> list[_PathState]:
-        z3 = require_z3()
-        loc = self._loc(stmt)
-
-        if isinstance(stmt, ast.Pass):
-            return [st]
-
-        if isinstance(stmt, ast.Expr):
-            # Ignore standalone docstring literal
-            if isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str):
-                return [st]
-            # Handle mutating container calls (`arr.append(v)`)
-            if isinstance(stmt.value, ast.Call) and isinstance(stmt.value.func, ast.Attribute):
-                mutated = self._try_mutating_method(stmt.value, st)
-                if mutated is not None:
-                    return [mutated]
-            encode_expr(
-                stmt.value,
-                st.env,
-                self.ctx,
-                st.path_cond,
-                branch_path=st.branch_path,
-                inline_fn_cb=self._inline_private,
-            )
-            return [st]
-
-        if isinstance(stmt, ast.Assign):
-            rhs = encode_expr(
-                stmt.value,
-                st.env,
-                self.ctx,
-                st.path_cond,
-                branch_path=st.branch_path,
-                inline_fn_cb=self._inline_private,
-            )
-            if rhs is None:
-                return [st]
-            new_env = dict(st.env)
-            for tgt in stmt.targets:
-                self._assign_target(tgt, rhs, new_env, st.path_cond, st.branch_path)
-            return [_PathState(st.path_cond, new_env, st.branch_path)]
-
-        if isinstance(stmt, ast.AnnAssign):
-            if stmt.value is None:
-                return [st]
-            rhs = encode_expr(
-                stmt.value,
-                st.env,
-                self.ctx,
-                st.path_cond,
-                branch_path=st.branch_path,
-                inline_fn_cb=self._inline_private,
-            )
-            if rhs is None:
-                return [st]
-            new_env = dict(st.env)
-            self._assign_target(stmt.target, rhs, new_env, st.path_cond, st.branch_path)
-            return [_PathState(st.path_cond, new_env, st.branch_path)]
-
-        if isinstance(stmt, ast.AugAssign):
-            if isinstance(stmt.target, ast.Name):
-                synth = ast.BinOp(
-                    left=ast.Name(id=stmt.target.id, ctx=ast.Load()),
-                    op=stmt.op,
-                    right=stmt.value,
+        """Execute an AST statement slice via Stage 3 ``SSACFG`` lowering."""
+        if not stmts:
+            return list(states)
+        base_cfg = self.cfg if self.cfg is not None else lower_to_ssa(self.fn, self.mod)
+        if stmts is self.fn.node.body:
+            return self.exec_cfg(base_cfg, states)
+        for lp in base_cfg.loops:
+            if lp.stmt.body is stmts:
+                stops = {lp.header_id}
+                if lp.exit_id is not None:
+                    stops.add(lp.exit_id)
+                if lp.orelse_entry_id is not None:
+                    stops.add(lp.orelse_entry_id)
+                out, _ = self.exec_block_region(
+                    base_cfg,
+                    lp.body_entry_id,
+                    frozenset(stops),
+                    states,
+                    active_loop=lp,
+                    skip_for_step_id=lp.node_id if lp.kind == "for" else None,
                 )
-                ast.copy_location(synth, stmt)
-                rhs = encode_expr(
-                    synth,
-                    st.env,
-                    self.ctx,
-                    st.path_cond,
-                    branch_path=st.branch_path,
-                    inline_fn_cb=self._inline_private,
-                )
-                if rhs is not None:
-                    new_env = {**st.env, stmt.target.id: rhs}
-                    return [_PathState(st.path_cond, new_env, st.branch_path)]
-            elif isinstance(stmt.target, ast.Subscript):
-                read_node = ast.Subscript(
-                    value=stmt.target.value, slice=stmt.target.slice, ctx=ast.Load()
-                )
-                synth = ast.BinOp(left=read_node, op=stmt.op, right=stmt.value)
-                ast.copy_location(synth, stmt)
-                rhs = encode_expr(
-                    synth,
-                    st.env,
-                    self.ctx,
-                    st.path_cond,
-                    branch_path=st.branch_path,
-                    inline_fn_cb=self._inline_private,
-                )
-                if rhs is not None:
-                    new_env = dict(st.env)
-                    self._assign_target(stmt.target, rhs, new_env, st.path_cond, st.branch_path)
-                    return [_PathState(st.path_cond, new_env, st.branch_path)]
-            return [st]
-
-        if isinstance(stmt, ast.Return):
-            if stmt.value is None:
-                val = SymVal(typ=NONE_T, val=None, is_none=z3.BoolVal(True))
-            else:
-                val = encode_expr(
-                    stmt.value,
-                    st.env,
-                    self.ctx,
-                    st.path_cond,
-                    branch_path=st.branch_path,
-                    inline_fn_cb=self._inline_private,
-                )
-                if val is None:
-                    return [_PathState(st.path_cond, st.env, st.branch_path, status="returned")]
-            self.returns.append(
-                ReturnOutcome(
-                    path_cond=st.path_cond,
-                    val=val,
-                    location=loc,
-                    branch_path=st.branch_path,
-                    from_inductive_loop=self.ctx.from_inductive_loop,
-                )
-            )
-            return [_PathState(st.path_cond, st.env, st.branch_path, status="returned")]
-
-        if isinstance(stmt, ast.Raise):
-            exc_name = _extract_raised_exc_name(stmt.exc)
-            if stmt.exc is not None and isinstance(stmt.exc, ast.Call):
-                for a in stmt.exc.args:
-                    encode_expr(a, st.env, self.ctx, st.path_cond, branch_path=st.branch_path, inline_fn_cb=self._inline_private)
-            self.ctx.obligations.append(
-                SafetyObligation(
-                    exc_type=exc_name,
-                    reason_code=ReasonCode.UNHANDLED_RAISE,
-                    path_cond=st.path_cond,
-                    trigger_cond=z3.BoolVal(True),
-                    location=loc,
-                    message=f"raises {exc_name} on line {loc.line}",
-                    branch_path=st.branch_path,
-                    from_inductive_loop=self.ctx.from_inductive_loop,
-                )
-            )
-            return [_PathState(st.path_cond, st.env, st.branch_path, status="raised")]
-
-        if isinstance(stmt, ast.Assert):
-            tsv = encode_expr(
-                stmt.test,
-                st.env,
-                self.ctx,
-                st.path_cond,
-                branch_path=st.branch_path,
-                inline_fn_cb=self._inline_private,
-            )
-            if tsv is None:
-                return [st]
-            tb = truthy_bool(tsv)
-            if tb is None:
-                return [st]
-            self.ctx.obligations.append(
-                SafetyObligation(
-                    exc_type="AssertionError",
-                    reason_code=ReasonCode.UNHANDLED_RAISE,
-                    path_cond=st.path_cond,
-                    trigger_cond=z3.Not(tb),
-                    location=loc,
-                    message=f"AssertionError on line {loc.line}",
-                    branch_path=st.branch_path,
-                    from_inductive_loop=self.ctx.from_inductive_loop,
-                )
-            )
-            return [_PathState(z3.And(st.path_cond, tb), st.env, st.branch_path)]
-
-        if isinstance(stmt, ast.Break):
-            return [_PathState(st.path_cond, st.env, st.branch_path, status="break")]
-
-        if isinstance(stmt, ast.Continue):
-            return [_PathState(st.path_cond, st.env, st.branch_path, status="continue")]
-
-        if isinstance(stmt, ast.If):
-            tsv = encode_expr(
-                stmt.test,
-                st.env,
-                self.ctx,
-                st.path_cond,
-                branch_path=st.branch_path,
-                inline_fn_cb=self._inline_private,
-            )
-            if tsv is None:
-                return [st]
-            tb = truthy_bool(tsv)
-            if tb is None:
-                return [st]
-            cond_txt = ast.unparse(stmt.test)
-            t_in = _PathState(
-                z3.And(st.path_cond, tb),
-                dict(st.env),
-                (*st.branch_path, f"if {cond_txt} [T]"),
-            )
-            f_in = _PathState(
-                z3.And(st.path_cond, z3.Not(tb)),
-                dict(st.env),
-                (*st.branch_path, f"if {cond_txt} [F]"),
-            )
-            out: list[_PathState] = []
-            out.extend(self.exec_stmts(stmt.body, [t_in]))
-            if stmt.orelse:
-                out.extend(self.exec_stmts(stmt.orelse, [f_in]))
-            else:
-                out.append(f_in)
-            return out
-
-        if isinstance(stmt, ast.While):
-            return self._exec_while(stmt, st)
-
-        if isinstance(stmt, ast.For):
-            return self._exec_for(stmt, st)
-
-        if isinstance(stmt, ast.Try):
-            return self._exec_try(stmt, st)
-
-        if isinstance(stmt, (ast.With, ast.AsyncWith)):
-            return self.exec_stmts(stmt.body, [st])
-
-        self.hints.append(
-            Hint(
-                code=ReasonCode.UNSUPPORTED_CONSTRUCT,
-                message=f"Statement `{type(stmt).__name__}` on line {loc.line} is outside SMT encoding.",
-                location=loc,
-                suggestion="Simplify control flow to if/else, while/for, try/except, and assignments.",
-            )
+                return out
+        # Detached statement slice (e.g. prefix before a loop): lower cleanly inside a
+        # synthetic wrapper loop so `break` and `continue` edges are faithfully preserved.
+        wrap_while = ast.While(test=ast.Constant(value=True), body=list(stmts), orelse=[])
+        ast.copy_location(wrap_while, stmts[0])
+        synth_node = ast.FunctionDef(
+            name=self.fn.name,
+            args=self.fn.node.args,
+            body=[wrap_while],
+            decorator_list=[],
+            returns=self.fn.node.returns,
         )
-        return [st]
+        ast.copy_location(synth_node, self.fn.node)
+        synth_fn = ParsedFunction(
+            name=self.fn.name,
+            qualname=self.fn.qualname,
+            module_name=self.fn.module_name,
+            filename=self.fn.filename,
+            node=synth_node,
+            is_async=self.fn.is_async,
+            is_method=self.fn.is_method,
+            enclosing_class=self.fn.enclosing_class,
+            is_private=self.fn.is_private,
+            is_stub=self.fn.is_stub,
+            guarantees=self.fn.guarantees,
+            loop_annotations=self.fn.loop_annotations,
+            fn_decreases=self.fn.fn_decreases,
+            diagnostics=(),
+            location=self.fn.location,
+            is_staticmethod=self.fn.is_staticmethod,
+            is_classmethod=self.fn.is_classmethod,
+        )
+        synth_mod = ParsedModule(
+            filename=self.mod.filename,
+            module_name=self.mod.module_name,
+            source=self.mod.source,
+            source_lines=self.mod.source_lines,
+            tree=self.mod.tree,
+            scope=None,
+            functions=(synth_fn,),
+            functions_by_id={id(synth_node): synth_fn},
+            functions_by_qualname={synth_fn.qualname: synth_fn},
+            diagnostics=(),
+        )
+        synth_cfg = lower_to_ssa(synth_fn, synth_mod)
+        outer_lp = synth_cfg.loop_by_node_id(id(wrap_while))
+        assert outer_lp is not None
+        stops = {outer_lp.header_id}
+        if outer_lp.exit_id is not None:
+            stops.add(outer_lp.exit_id)
+        out, _ = self.exec_block_region(
+            synth_cfg,
+            outer_lp.body_entry_id,
+            frozenset(stops),
+            states,
+            active_loop=outer_lp,
+        )
+        return out
 
-    def _exec_try(self, stmt: ast.Try, st: _PathState) -> list[_PathState]:
+    def exec_block_region(
+        self,
+        cfg: SSACFG,
+        start_bb_id: int,
+        stop_bbs: frozenset[int],
+        init_states: list[_PathState],
+        *,
+        start_instr_idx: int = 0,
+        active_loop: LoopIR | None = None,
+        skip_for_step_id: int | None = None,
+        capture_try_id: int | None = None,
+    ) -> tuple[list[_PathState], list[tuple[_PathState, int, int]]]:
+        """Execute SSA basic blocks starting at ``start_bb_id`` until hitting ``stop_bbs`` or terminators."""
         z3 = require_z3()
-        # Remember obligations before `try` body
-        before_obs = len(self.ctx.obligations)
-        before_rets = len(self.returns)
-        body_out = self.exec_stmts(stmt.body, [st])
-        try_obs = self.ctx.obligations[before_obs:]
-        del self.ctx.obligations[before_obs:]
+        finished: list[_PathState] = []
+        popped: list[tuple[_PathState, int, int]] = []
+        # Worklist items: (bb_id, instr_idx, state, skip_for_id_once)
+        work: list[tuple[int, int, _PathState, int | None]] = [
+            (start_bb_id, start_instr_idx, st, skip_for_step_id)
+            for st in init_states
+            if st.status == "normal" and not z3.is_false(st.path_cond)
+        ]
+        for st in init_states:
+            if st.status != "normal":
+                finished.append(st)
 
-        # Partition try_obs by matching except handlers
-        uncaught: list[SafetyObligation] = []
-        handler_entries: dict[int, list[Any]] = {i: [] for i in range(len(stmt.handlers))}
-        for ob in try_obs:
-            matched_idx: int | None = None
-            ambiguous = False
-            for idx, h in enumerate(stmt.handlers):
-                h_names = _handler_exc_names(h)
-                if h_names is None:
-                    matched_idx = idx
-                    break
-                for hn in h_names:
-                    sub = is_exception_subclass(ob.exc_type, hn)
-                    if sub is True:
-                        matched_idx = idx
+        while work:
+            if self.path_limit_exceeded:
+                break
+            bb_id, idx, st, cur_skip_for = work.pop(0)
+            if bb_id not in cfg.blocks:
+                continue
+            bb = cfg.blocks[bb_id]
+            if not self.check_path_budget(len(work) + len(finished) + 1, self.fn.location):
+                break
+
+            # Structured LoopIR dispatch when entering a loop header from outside.
+            if idx == 0:
+                lp = cfg.loop_by_header(bb_id)
+                if lp is not None and (active_loop is None or lp.node_id != active_loop.node_id):
+                    saved_pops_len = len(self.pending_try_pops)
+                    lp_exits = exec_loop_ir(
+                        self,
+                        cfg,
+                        lp,
+                        st,
+                        outer_loop=active_loop,
+                        outer_stop_bbs=stop_bbs,
+                        capture_try_id=capture_try_id,
+                    )
+                    if len(self.pending_try_pops) > saved_pops_len:
+                        popped.extend(self.pending_try_pops[saved_pops_len:])
+                        del self.pending_try_pops[saved_pops_len:]
+                    for ex in lp_exits:
+                        if ex.status == "normal":
+                            if lp.exit_id is None or lp.exit_id in stop_bbs:
+                                finished.append(ex)
+                            else:
+                                work.append((lp.exit_id, 0, ex, None))
+                        else:
+                            finished.append(ex)
+                    continue
+
+            cur_st = st
+            i = idx
+            advanced = False
+            while i < len(bb.instrs):
+                ins = bb.instrs[i]
+                if isinstance(ins, (PhiInstr, GhostTick, GhostAlloc, GhostTaint)):
+                    i += 1
+                    continue
+
+                if isinstance(ins, TryPopInstr):
+                    if capture_try_id is not None and ins.try_id == capture_try_id:
+                        popped.append((cur_st, bb_id, i + 1))
+                        advanced = True
                         break
-                    if sub is None:
-                        ambiguous = True
-                if matched_idx is not None:
+                    i += 1
+                    continue
+
+                if isinstance(ins, TryPushInstr):
+                    tr = cfg.try_by_id(ins.try_id)
+                    if tr is None:
+                        self.hints.append(
+                            Hint(
+                                code=ReasonCode.UNSUPPORTED_CONSTRUCT,
+                                message=f"Missing TryIR metadata for try block on line {ins.location.line}.",
+                                location=ins.location,
+                                suggestion="Report an internal lowering defect.",
+                            )
+                        )
+                        cur_st = _PathState(
+                            cur_st.path_cond, cur_st.env, cur_st.branch_path, status="unsupported"
+                        )
+                        finished.append(cur_st)
+                        advanced = True
+                        break
+                    t_states, join_bb, outer_p = exec_try_ir(
+                        self,
+                        cfg,
+                        tr,
+                        cur_st,
+                        active_loop=active_loop,
+                        outer_stop_bbs=stop_bbs,
+                        outer_capture_try_id=capture_try_id,
+                    )
+                    popped.extend(outer_p)
+                    for ts in t_states:
+                        if ts.status == "normal":
+                            if join_bb is None or join_bb in stop_bbs:
+                                finished.append(ts)
+                            else:
+                                work.append((join_bb, 0, ts, None))
+                        else:
+                            finished.append(ts)
+                    advanced = True
                     break
-            if matched_idx is not None:
-                handler_entries[matched_idx].append(z3.And(ob.path_cond, ob.trigger_cond))
-            else:
-                if ambiguous:
+
+                if isinstance(ins, ForIterStepInstr):
+                    if cur_skip_for is not None and ins.loop_node_id == cur_skip_for:
+                        cur_skip_for = None
+                        i += 1
+                        continue
                     self.hints.append(
                         Hint(
                             code=ReasonCode.UNSUPPORTED_CONSTRUCT,
-                            message=f"Cannot determine exception subclass relation for `{ob.exc_type}`.",
-                            location=ob.location,
-                            suggestion="Use standard builtin exception classes in `except` clauses.",
+                            message=f"Unexpected iterator step instruction on line {ins.location.line}.",
+                            location=ins.location,
+                            suggestion="Use structured `for` loops.",
                         )
                     )
-                uncaught.append(ob)
-
-        # Check whether `finally:` unconditionally executes `return` (suppresses active exceptions in Python!)
-        finally_suppresses = _stmts_always_return_or_raise(stmt.finalbody)
-        if not finally_suppresses:
-            self.ctx.obligations.extend(uncaught)
-        elif stmt.finalbody and uncaught:
-            # `finally: return` suppresses uncaught exceptions; run finalbody for return value!
-            self.hints.append(
-                Hint(
-                    code=ReasonCode.UNSUPPORTED_CONSTRUCT,
-                    message="`finally` block contains an unconditional `return`/`break`, silently suppressing active exceptions.",
-                    location=self._loc(stmt.finalbody[0]),
-                    suggestion="Avoid `return` inside `finally`; handle exceptions explicitly in `except`.",
-                )
-            )
-
-        # Compute condition under which try body succeeded without raising any exception
-        no_exc_guards = [z3.Not(ob.trigger_cond) for ob in try_obs if ob.path_cond is not None]
-        normal_after_try = [s for s in body_out if s.status == "normal"]
-        if no_exc_guards and normal_after_try:
-            guard = z3.And(*no_exc_guards)
-            normal_after_try = [
-                _PathState(z3.And(s.path_cond, guard), s.env, s.branch_path)
-                for s in normal_after_try
-            ]
-
-        if stmt.orelse and normal_after_try:
-            normal_after_try = self.exec_stmts(stmt.orelse, normal_after_try)
-
-        handler_out: list[_PathState] = []
-        for idx, h in enumerate(stmt.handlers):
-            trig_list = handler_entries[idx]
-            if not trig_list:
-                continue
-            h_cond = trig_list[0] if len(trig_list) == 1 else z3.Or(*trig_list)
-            h_in = _PathState(
-                path_cond=h_cond,
-                env=dict(st.env),
-                branch_path=(*st.branch_path, f"except@L{h.lineno}"),
-            )
-            handler_out.extend(self.exec_stmts(h.body, [h_in]))
-
-        combined = [s for s in normal_after_try + handler_out if s.status == "normal"]
-        if stmt.finalbody:
-            # Also execute finalbody for any early returns inside try if it emits side obligations
-            if combined:
-                combined = self.exec_stmts(stmt.finalbody, combined)
-            elif len(self.returns) > before_rets and finally_suppresses:
-                del self.returns[before_rets:]
-                self.exec_stmts(stmt.finalbody, [st])
-        return combined
-
-    def _exec_while(self, stmt: ast.While, st: _PathState) -> list[_PathState]:
-        z3 = require_z3()
-        loc = self._loc(stmt)
-
-        if self.mode == "bmc":
-            cur_states = [st]
-            exits: list[_PathState] = []
-            for _step in range(self.bmc_depth):
-                next_iter: list[_PathState] = []
-                for cs in cur_states:
-                    tsv = encode_expr(
-                        stmt.test, cs.env, self.ctx, cs.path_cond, branch_path=cs.branch_path, inline_fn_cb=self._inline_private
-                    )
-                    if tsv is None:
-                        continue
-                    tb = truthy_bool(tsv)
-                    if tb is None:
-                        continue
-                    exits.append(_PathState(z3.And(cs.path_cond, z3.Not(tb)), dict(cs.env), cs.branch_path))
-                    body_in = _PathState(
-                        z3.And(cs.path_cond, tb),
-                        dict(cs.env),
-                        (*cs.branch_path, f"while@L{stmt.lineno}[{_step}]"),
-                    )
-                    for bs in self.exec_stmts(stmt.body, [body_in]):
-                        if bs.status in ("normal", "continue"):
-                            next_iter.append(_PathState(bs.path_cond, bs.env, bs.branch_path))
-                        elif bs.status == "break":
-                            exits.append(_PathState(bs.path_cond, bs.env, bs.branch_path))
-                cur_states = next_iter
-                if not cur_states:
+                    advanced = True
                     break
-            if cur_states:
-                self.bmc_truncated = True
-            return exits
 
-        # Inductive verification mode
-        anns = self.fn.loop_annotations.get(id(stmt))
-        if anns is None or not anns.invariants:
-            self.hints.append(
-                Hint(
-                    code=ReasonCode.MISSING_INVARIANT,
-                    message=f"`while` loop on line {loc.line} lacks a `# invariant: <bool_expr>` annotation.",
-                    location=loc,
-                    suggestion="Add `# invariant: <bool_expr>` inside or directly above the loop header.",
-                )
-            )
-            return []
+                if isinstance(ins, ExceptMatchInstr):
+                    i += 1
+                    continue
 
-        self.used_induction = True
-        inv_exprs = [c.expr for c in anns.invariants]
-
-        # 1. Initiation: path_cond => invariant(env_before)
-        for inv_c in anns.invariants:
-            inv_sv = encode_expr(inv_c.expr, st.env, self.ctx, st.path_cond, record_checks=False)
-            if inv_sv is None or (ib := truthy_bool(inv_sv)) is None:
-                return []
-            solver = make_solver(self.timeout_ms)
-            for ax in self.ctx.axioms:
-                solver.add(ax)
-            solver.add(st.path_cond)
-            solver.add(z3.Not(ib))
-            verdict = solver.check()
-            if verdict == z3.sat:
-                self.hints.append(
-                    Hint(
-                        code=ReasonCode.INVALID_INVARIANT,
-                        message=(
-                            f"Loop invariant `# invariant: {inv_c.raw_expr}` on line "
-                            f"{inv_c.location.line} does not hold on loop entry."
-                        ),
-                        location=inv_c.location,
-                        suggestion="Adjust the invariant so it holds immediately before the first iteration (including empty inputs).",
-                    )
-                )
-            elif verdict == z3.unknown:
-                self.hints.append(
-                    Hint(
-                        code=ReasonCode.SOLVER_UNKNOWN,
-                        message=f"Solver could not verify initiation of `# invariant: {inv_c.raw_expr}`.",
-                        location=inv_c.location,
-                        suggestion="Simplify the invariant expression.",
-                    )
-                )
-
-        # 2. Havoc loop-modified variables (keeping unmodified variables exact!)
-        mod_vars = collect_modified_vars(stmt.body)
-        havoc_env = dict(st.env)
-        for vname in sorted(mod_vars):
-            if vname in st.env:
-                fresh = self.ctx.fresh_sym(
-                    self.ctx.fresh_name(f"loop_{vname}"),
-                    st.env[vname].typ,
-                    alias_origin=st.env[vname].alias_origin,
-                )
-                if fresh is not None:
-                    havoc_env[vname] = fresh
-
-        inv_k_clauses = []
-        for ie in inv_exprs:
-            sv = encode_expr(ie, havoc_env, self.ctx, self.global_pre, record_checks=False)
-            if sv is None or (ib := truthy_bool(sv)) is None:
-                return []
-            inv_k_clauses.append(ib)
-        inv_k = z3.And(*inv_k_clauses) if inv_k_clauses else z3.BoolVal(True)
-
-        # Preserve entry guards that mention only unmodified variables.
-        base_cond = z3.And(self.global_pre, inv_k)
-        tsv = encode_expr(stmt.test, havoc_env, self.ctx, base_cond, record_checks=True)
-        if tsv is None or (cond_k := truthy_bool(tsv)) is None:
-            return []
-
-        # 3. Consecution: execute body once under global_pre AND I(vars_k) AND cond(vars_k)
-        prev_ind = self.ctx.from_inductive_loop
-        self.ctx.from_inductive_loop = True
-        body_in = _PathState(
-            path_cond=z3.And(base_cond, cond_k),
-            env=dict(havoc_env),
-            branch_path=(*st.branch_path, f"while@L{stmt.lineno}[ind]"),
-        )
-        body_out = self.exec_stmts(stmt.body, [body_in])
-        self.ctx.from_inductive_loop = prev_ind
-
-        exit_states: list[_PathState] = [
-            _PathState(
-                path_cond=z3.And(base_cond, z3.Not(cond_k)),
-                env=dict(havoc_env),
-                branch_path=(*st.branch_path, f"while@L{stmt.lineno}[exit]"),
-            )
-        ]
-
-        for bs in body_out:
-            if bs.status == "break":
-                exit_states.append(_PathState(bs.path_cond, bs.env, bs.branch_path))
-                continue
-            if bs.status in ("normal", "continue"):
-                for inv_c in anns.invariants:
-                    inv_next = encode_expr(inv_c.expr, bs.env, self.ctx, bs.path_cond, record_checks=False)
-                    if inv_next is None or (inb := truthy_bool(inv_next)) is None:
-                        continue
-                    solver = make_solver(self.timeout_ms)
-                    for ax in self.ctx.axioms:
-                        solver.add(ax)
-                    solver.add(bs.path_cond)
-                    solver.add(z3.Not(inb))
-                    v = solver.check()
-                    if v == z3.sat:
-                        self.hints.append(
-                            Hint(
-                                code=ReasonCode.WEAK_INVARIANT,
-                                message=(
-                                    f"Loop invariant `# invariant: {inv_c.raw_expr}` on line "
-                                    f"{inv_c.location.line} is not preserved across all loop iterations."
-                                ),
-                                location=inv_c.location,
-                                suggestion="Strengthen `# invariant:` so it is self-inductive across every branch.",
-                            )
-                        )
-                    elif v == z3.unknown:
-                        self.hints.append(
-                            Hint(
-                                code=ReasonCode.SOLVER_UNKNOWN,
-                                message=f"Solver could not verify preservation of `# invariant: {inv_c.raw_expr}`.",
-                                location=inv_c.location,
-                                suggestion="Simplify the loop invariant.",
-                            )
-                        )
-        return exit_states
-
-    def _exec_for(self, stmt: ast.For, st: _PathState) -> list[_PathState]:
-        z3 = require_z3()
-        loc = self._loc(stmt)
-        if not isinstance(stmt.target, ast.Name):
-            self.hints.append(
-                Hint(
-                    code=ReasonCode.UNSUPPORTED_CONSTRUCT,
-                    message=f"Tuple unpacking `for` target on line {loc.line} is unsupported in SMT.",
-                    location=loc,
-                    suggestion="Iterate with an integer index `for i in range(len(seq)):`.",
-                )
-            )
-            return []
-
-        tname = stmt.target.id
-        # `for i in range(...)`
-        if (
-            isinstance(stmt.iter, ast.Call)
-            and isinstance(stmt.iter.func, ast.Name)
-            and stmt.iter.func.id == "range"
-        ):
-            rargs = stmt.iter.args
-            lo, hi, step = z3.IntVal(0), None, z3.IntVal(1)
-            const_range: range | None = None
-            if len(rargs) == 1:
-                hsv = encode_expr(rargs[0], st.env, self.ctx, st.path_cond, branch_path=st.branch_path)
-                if hsv is None or not isinstance(hsv.typ, IntType):
-                    return []
-                hi = hsv.val
-                if isinstance(rargs[0], ast.Constant) and isinstance(rargs[0].value, int):
-                    const_range = range(rargs[0].value)
-            elif len(rargs) == 2:
-                lsv = encode_expr(rargs[0], st.env, self.ctx, st.path_cond, branch_path=st.branch_path)
-                hsv = encode_expr(rargs[1], st.env, self.ctx, st.path_cond, branch_path=st.branch_path)
-                if lsv is None or hsv is None or not isinstance(lsv.typ, IntType) or not isinstance(hsv.typ, IntType):
-                    return []
-                lo, hi = lsv.val, hsv.val
-                if (
-                    isinstance(rargs[0], ast.Constant)
-                    and isinstance(rargs[1], ast.Constant)
-                    and isinstance(rargs[0].value, int)
-                    and isinstance(rargs[1].value, int)
-                ):
-                    const_range = range(rargs[0].value, rargs[1].value)
-            elif len(rargs) == 3:
-                lsv = encode_expr(rargs[0], st.env, self.ctx, st.path_cond, branch_path=st.branch_path)
-                hsv = encode_expr(rargs[1], st.env, self.ctx, st.path_cond, branch_path=st.branch_path)
-                ssv = encode_expr(rargs[2], st.env, self.ctx, st.path_cond, branch_path=st.branch_path)
-                if lsv is None or hsv is None or ssv is None:
-                    return []
-                self.ctx.obligations.append(
-                    SafetyObligation(
-                        exc_type="ValueError",
-                        reason_code=ReasonCode.DOMAIN_ERROR,
-                        path_cond=st.path_cond,
-                        trigger_cond=(ssv.val == 0),
-                        location=loc,
-                        message=f"ValueError: range() arg 3 must not be zero on line {loc.line}",
-                        branch_path=st.branch_path,
-                        from_inductive_loop=self.ctx.from_inductive_loop,
-                    )
-                )
-                lo, hi, step = lsv.val, hsv.val, ssv.val
-            else:
-                return []
-
-            # Exact unrolling for tiny constant ranges (sound AND complete!)
-            if const_range is not None and len(const_range) <= min(self.bmc_depth, 16):
-                cur = [st]
-                exits: list[_PathState] = []
-                for idx_val in const_range:
-                    nxt: list[_PathState] = []
-                    for cs in cur:
-                        b_env = {**cs.env, tname: SymVal(INT_T, z3.IntVal(idx_val))}
-                        for bs in self.exec_stmts(stmt.body, [_PathState(cs.path_cond, b_env, cs.branch_path)]):
-                            if bs.status in ("normal", "continue"):
-                                nxt.append(_PathState(bs.path_cond, bs.env, bs.branch_path))
-                            elif bs.status == "break":
-                                exits.append(_PathState(bs.path_cond, bs.env, bs.branch_path))
-                    cur = nxt
-                return exits + cur
-
-            if self.mode == "bmc":
-                cur = [st]
-                exits = []
-                for k in range(self.bmc_depth):
-                    iv = lo + step * k
-                    in_bounds = z3.If(step > 0, iv < hi, z3.And(step < 0, iv > hi))
-                    nxt = []
-                    for cs in cur:
-                        exits.append(_PathState(z3.And(cs.path_cond, z3.Not(in_bounds)), dict(cs.env), cs.branch_path))
-                        b_env = {**cs.env, tname: SymVal(INT_T, iv)}
-                        for bs in self.exec_stmts(
-                            stmt.body,
-                            [_PathState(z3.And(cs.path_cond, in_bounds), b_env, (*cs.branch_path, f"for@L{stmt.lineno}[{k}]"))],
+                # Terminators
+                if isinstance(ins, JumpInstr):
+                    if ins.edge_kind is EdgeKind.BREAK:
+                        self._emit_finally_suppression_if_reachable(cur_st, "break", ins.location)
+                        if (active_loop is not None and ins.target_bb == active_loop.exit_id) or (
+                            ins.target_bb in stop_bbs
                         ):
-                            if bs.status in ("normal", "continue"):
-                                nxt.append(_PathState(bs.path_cond, bs.env, bs.branch_path))
-                            elif bs.status == "break":
-                                exits.append(_PathState(bs.path_cond, bs.env, bs.branch_path))
-                    cur = nxt
-                if cur:
-                    self.bmc_truncated = True
-                return exits
-
-            # Inductive mode with grammar-guaranteed range bounds + optional user `# invariant:`
-            self.used_induction = True
-            mod_vars = collect_modified_vars(stmt.body)
-            anns = self.fn.loop_annotations.get(id(stmt))
-            havoc_env = dict(st.env)
-            for vname in sorted(mod_vars):
-                if vname in st.env:
-                    fresh = self.ctx.fresh_sym(self.ctx.fresh_name(f"for_{vname}"), st.env[vname].typ)
-                    if fresh is not None:
-                        havoc_env[vname] = fresh
-            ivar = z3.Int(self.ctx.fresh_name(f"iter_{tname}"))
-            havoc_env[tname] = SymVal(INT_T, ivar)
-            in_bounds = z3.If(step > 0, z3.And(ivar >= lo, ivar < hi), z3.And(step < 0, ivar <= lo, ivar > hi))
-
-            inv_k = z3.BoolVal(True)
-            if anns and anns.invariants:
-                # Verify initiation
-                init_env = {**st.env, tname: SymVal(INT_T, lo)}
-                for ic in anns.invariants:
-                    sv_init = encode_expr(ic.expr, init_env, self.ctx, st.path_cond, record_checks=False)
-                    if sv_init is not None and (bi := truthy_bool(sv_init)) is not None:
-                        s0 = make_solver(self.timeout_ms)
-                        for ax in self.ctx.axioms:
-                            s0.add(ax)
-                        s0.add(st.path_cond)
-                        s0.add(z3.Not(bi))
-                        if s0.check() == z3.sat:
-                            self.hints.append(
-                                Hint(
-                                    code=ReasonCode.INVALID_INVARIANT,
-                                    message=f"For-loop invariant `{ic.raw_expr}` fails on entry.",
-                                    location=ic.location,
-                                    suggestion="Adjust `# invariant:` so it holds before the first iteration.",
+                            finished.append(
+                                _PathState(
+                                    cur_st.path_cond, cur_st.env, cur_st.branch_path,
+                                    status="break", exc_stack=cur_st.exc_stack,
+                                    pending_exc=cur_st.pending_exc,
+                                    from_inductive_loop=cur_st.from_inductive_loop,
                                 )
                             )
-                k_parts = []
-                for ic in anns.invariants:
-                    sv_k = encode_expr(ic.expr, havoc_env, self.ctx, self.global_pre, record_checks=False)
-                    if sv_k is not None and (bk := truthy_bool(sv_k)) is not None:
-                        k_parts.append(bk)
-                if k_parts:
-                    inv_k = z3.And(*k_parts)
+                            advanced = True
+                            break
+                    elif ins.edge_kind is EdgeKind.CONTINUE:
+                        self._emit_finally_suppression_if_reachable(cur_st, "continue", ins.location)
+                        if (active_loop is not None and ins.target_bb == active_loop.header_id) or (
+                            ins.target_bb in stop_bbs
+                        ):
+                            finished.append(
+                                _PathState(
+                                    cur_st.path_cond, cur_st.env, cur_st.branch_path,
+                                    status="continue", exc_stack=cur_st.exc_stack,
+                                    pending_exc=cur_st.pending_exc,
+                                    from_inductive_loop=cur_st.from_inductive_loop,
+                                )
+                            )
+                            advanced = True
+                            break
+                    elif ins.edge_kind is EdgeKind.LOOP_BACK:
+                        if active_loop is not None and ins.target_bb == active_loop.header_id:
+                            finished.append(cur_st)
+                            advanced = True
+                            break
+                    if ins.target_bb in stop_bbs:
+                        finished.append(cur_st)
+                    else:
+                        work.append((ins.target_bb, 0, cur_st, None))
+                    advanced = True
+                    break
 
-            prev_ind = self.ctx.from_inductive_loop
-            self.ctx.from_inductive_loop = True
-            b_in = _PathState(
-                path_cond=z3.And(self.global_pre, in_bounds, inv_k),
-                env=dict(havoc_env),
-                branch_path=(*st.branch_path, f"for@L{stmt.lineno}[ind]"),
+                if isinstance(ins, BranchInstr):
+                    work_env = dict(cur_st.env)
+                    tsv, post_pc, term_status = self._eval_stmt_expr(ins.cond, work_env, cur_st)
+                    if tsv is None:
+                        finished.append(
+                            _PathState(post_pc, work_env, cur_st.branch_path, status=term_status)
+                        )
+                        advanced = True
+                        break
+                    tb = truthy_bool(tsv)
+                    if tb is None:
+                        self.ctx.add_unsupported(
+                            ReasonCode.UNSUPPORTED_CONSTRUCT,
+                            f"Cannot encode truthiness of branch condition `{ast.unparse(ins.cond)}`.",
+                            ins.cond,
+                            "Use an explicit boolean comparison in `if`.",
+                        )
+                        finished.append(
+                            _PathState(post_pc, work_env, cur_st.branch_path, status="unsupported")
+                        )
+                        advanced = True
+                        break
+                    cond_txt = ast.unparse(ins.cond)
+                    t_pc = conjoin(post_pc, tb)
+                    f_pc = conjoin(post_pc, z3.Not(tb))
+                    if not z3.is_false(t_pc):
+                        t_st = _PathState(
+                            t_pc, dict(work_env), (*cur_st.branch_path, f"if {cond_txt} [T]"),
+                            exc_stack=cur_st.exc_stack, pending_exc=cur_st.pending_exc,
+                            from_inductive_loop=(cur_st.from_inductive_loop or self.ctx.from_inductive_loop),
+                        )
+                        if ins.true_bb in stop_bbs:
+                            finished.append(t_st)
+                        else:
+                            work.append((ins.true_bb, 0, t_st, None))
+                    if not z3.is_false(f_pc):
+                        f_st = _PathState(
+                            f_pc, dict(work_env), (*cur_st.branch_path, f"if {cond_txt} [F]"),
+                            exc_stack=cur_st.exc_stack, pending_exc=cur_st.pending_exc,
+                            from_inductive_loop=(cur_st.from_inductive_loop or self.ctx.from_inductive_loop),
+                        )
+                        if ins.false_bb in stop_bbs:
+                            finished.append(f_st)
+                        else:
+                            work.append((ins.false_bb, 0, f_st, None))
+                    advanced = True
+                    break
+
+                if isinstance(ins, MatchCaseInstr):
+                    self.hints.append(
+                        Hint(
+                            code=ReasonCode.UNSUPPORTED_CONSTRUCT,
+                            message=f"`match` / `case` statement on line {ins.location.line} is outside SMT encoding.",
+                            location=ins.location,
+                            suggestion="Rewrite structural pattern matching using `if` / `elif` / `else`.",
+                        )
+                    )
+                    finished.append(
+                        _PathState(cur_st.path_cond, cur_st.env, cur_st.branch_path, status="unsupported")
+                    )
+                    advanced = True
+                    break
+
+                if isinstance(ins, ReturnInstr):
+                    work_env = dict(cur_st.env)
+                    post_pc = cur_st.path_cond
+                    if ins.value is None:
+                        val = SymVal(typ=NONE_T, val=None, is_none=z3.BoolVal(True))
+                    else:
+                        val_opt, post_pc, term_status = self._eval_stmt_expr(ins.value, work_env, cur_st)
+                        if val_opt is None:
+                            finished.append(
+                                _PathState(post_pc, work_env, cur_st.branch_path, status=term_status)
+                            )
+                            advanced = True
+                            break
+                        val = val_opt
+                    self._emit_finally_suppression_if_reachable(cur_st, "return", ins.location)
+                    if not z3.is_false(post_pc):
+                        self.returns.append(
+                            ReturnOutcome(
+                                path_cond=post_pc,
+                                val=val,
+                                location=ins.location,
+                                branch_path=cur_st.branch_path,
+                                from_inductive_loop=(cur_st.from_inductive_loop or self.ctx.from_inductive_loop),
+                                end_env=MappingProxyType(dict(work_env)),
+                            )
+                        )
+                    finished.append(
+                        _PathState(post_pc, work_env, cur_st.branch_path, status="returned")
+                    )
+                    advanced = True
+                    break
+
+                if isinstance(ins, RaiseInstr):
+                    self._exec_raise_instr(ins, cur_st)
+                    finished.append(
+                        _PathState(cur_st.path_cond, cur_st.env, cur_st.branch_path, status="raised")
+                    )
+                    advanced = True
+                    break
+
+                # Non-terminator instruction
+                next_st = self._exec_non_term(ins, cur_st)
+                if next_st.status != "normal" or z3.is_false(next_st.path_cond):
+                    finished.append(next_st)
+                    advanced = True
+                    break
+                cur_st = next_st
+                i += 1
+
+            if not advanced:
+                finished.append(cur_st)
+
+        return (finished, popped)
+
+    def _eval_stmt_expr(
+        self,
+        expr: ast.expr,
+        work_env: dict[str, SymVal],
+        st: _PathState,
+        *,
+        path_override: Any = None,
+        allow_side_effects: bool = True,
+    ) -> tuple[SymVal | None, Any, str]:
+        pc = st.path_cond if path_override is None else path_override
+        before_obs = len(self.ctx.obligations)
+        before_unsup = len(self.ctx.unsupported)
+        prev_ind = self.ctx.from_inductive_loop
+        prev_se = self.ctx.allow_side_effects
+        self.ctx.from_inductive_loop = st.from_inductive_loop or prev_ind
+        self.ctx.allow_side_effects = allow_side_effects
+        try:
+            sv = encode_expr(
+                expr,
+                work_env,
+                self.ctx,
+                pc,
+                branch_path=st.branch_path,
+                inline_fn_cb=self.inline_private,
             )
-            b_out = self.exec_stmts(stmt.body, [b_in])
+            induced_loop = self.ctx.from_inductive_loop
+        finally:
+            self.ctx.from_inductive_loop = prev_ind
+            self.ctx.allow_side_effects = prev_se
+        if induced_loop and not st.from_inductive_loop:
+            st.from_inductive_loop = True
+        new_obs = self.ctx.obligations[before_obs:]
+        post_pc = gate_path_after_obligations(pc, new_obs)
+        if sv is None:
+            has_new_unsup = len(self.ctx.unsupported) > before_unsup
+            has_fatal = any(is_fatal_obligation(o) for o in new_obs)
+            if has_fatal and not has_new_unsup:
+                return (None, post_pc, "raised")
+            return (None, post_pc, "unsupported")
+        return (sv, post_pc, "normal")
+
+    def _exec_raise_instr(self, ins: RaiseInstr, st: _PathState) -> None:
+        z3 = require_z3()
+        prev_ind = self.ctx.from_inductive_loop
+        self.ctx.from_inductive_loop = st.from_inductive_loop or prev_ind
+        try:
+            if ins.is_finally_reraise and st.pending_exc is not None:
+                orig = st.pending_exc
+                self.ctx.record_obligation(
+                    exc_type=orig.exc_type,
+                    reason_code=orig.reason_code,
+                    path_cond=st.path_cond,
+                    trigger_cond=z3.BoolVal(True),
+                    location=orig.location,
+                    message=orig.message,
+                    branch_path=st.branch_path,
+                    env=st.env,
+                    is_may_raise=orig.is_may_raise,
+                )
+                return
+
+            work_env = dict(st.env)
+            cur_path = st.path_cond
+
+            if ins.exc is None:
+                exc_name = st.exc_stack[-1] if st.exc_stack else "RuntimeError"
+                self.ctx.record_obligation(
+                    exc_type=exc_name,
+                    reason_code=ReasonCode.UNHANDLED_RAISE,
+                    path_cond=cur_path,
+                    trigger_cond=z3.BoolVal(True),
+                    location=ins.location,
+                    message=f"raises {exc_name} on line {ins.location.line}",
+                    branch_path=st.branch_path,
+                    env=work_env,
+                )
+                return
+
+            if isinstance(ins.exc, ast.Call):
+                for a in ins.exc.args:
+                    if isinstance(a, ast.Starred):
+                        self.hints.append(
+                            Hint(
+                                code=ReasonCode.STAR_ARGS,
+                                message=f"Starred arg in `raise` on line {ins.location.line} is unsupported.",
+                                location=ins.location,
+                                suggestion="Pass explicit exception arguments.",
+                            )
+                        )
+                        return
+                    sv, cur_path, _ = self._eval_stmt_expr(a, work_env, st, path_override=cur_path)
+                    if sv is None:
+                        return
+                for kw in ins.exc.keywords:
+                    if kw.arg is None:
+                        self.hints.append(
+                            Hint(
+                                code=ReasonCode.STAR_ARGS,
+                                message=f"Keyword unpacking in `raise` on line {ins.location.line} is unsupported.",
+                                location=ins.location,
+                                suggestion="Pass explicit exception keyword arguments.",
+                            )
+                        )
+                        return
+                    sv, cur_path, _ = self._eval_stmt_expr(kw.value, work_env, st, path_override=cur_path)
+                    if sv is None:
+                        return
+
+            if ins.cause is not None:
+                c_sv, cur_path, _ = self._eval_stmt_expr(
+                    ins.cause, work_env, st, path_override=cur_path
+                )
+                if c_sv is None:
+                    return
+
+            exc_name = resolve_exception_expr(ins.exc, work_env, self.mod, self.fn)
+            if exc_name is None:
+                self.hints.append(
+                    Hint(
+                        code=ReasonCode.UNSUPPORTED_CONSTRUCT,
+                        message=f"Cannot statically resolve raised exception `{ast.unparse(ins.exc)}` on line {ins.location.line}.",
+                        location=ins.location,
+                        suggestion="Raise a statically named builtin or imported exception class.",
+                    )
+                )
+                return
+
+            self.ctx.record_obligation(
+                exc_type=exc_name,
+                reason_code=ReasonCode.UNHANDLED_RAISE,
+                path_cond=cur_path,
+                trigger_cond=z3.BoolVal(True),
+                location=ins.location,
+                message=f"raises {exc_name} on line {ins.location.line}",
+                branch_path=st.branch_path,
+                env=work_env,
+            )
+        finally:
             self.ctx.from_inductive_loop = prev_ind
 
-            if anns and anns.invariants:
-                for bs in b_out:
-                    if bs.status in ("normal", "continue"):
-                        nxt_env = {**bs.env, tname: SymVal(INT_T, ivar + step)}
-                        for ic in anns.invariants:
-                            svn = encode_expr(ic.expr, nxt_env, self.ctx, bs.path_cond, record_checks=False)
-                            if svn is not None and (bn := truthy_bool(svn)) is not None:
-                                s1 = make_solver(self.timeout_ms)
-                                for ax in self.ctx.axioms:
-                                    s1.add(ax)
-                                s1.add(bs.path_cond)
-                                s1.add(z3.Not(bn))
-                                if s1.check() == z3.sat:
-                                    self.hints.append(
-                                        Hint(
-                                            code=ReasonCode.WEAK_INVARIANT,
-                                            message=f"For-loop invariant `{ic.raw_expr}` is not preserved.",
-                                            location=ic.location,
-                                            suggestion="Strengthen `# invariant:` across loop iterations.",
-                                        )
-                                    )
+    def _exec_non_term(self, ins: Any, st: _PathState) -> _PathState:
+        z3 = require_z3()
 
-            exit_env = dict(havoc_env)
-            exit_env.pop(tname, None)
-            exits = [_PathState(z3.And(self.global_pre, inv_k), exit_env, st.branch_path)]
-            for bs in b_out:
-                if bs.status == "break":
-                    exits.append(_PathState(bs.path_cond, bs.env, bs.branch_path))
-            return exits
-
-        # `for x in seq:` over list[T]
-        seq_sv = encode_expr(stmt.iter, st.env, self.ctx, st.path_cond, branch_path=st.branch_path)
-        if seq_sv is not None and isinstance(seq_sv.typ, ListType):
-            self.used_induction = True
-            mod_vars = collect_modified_vars(stmt.body)
-            havoc_env = dict(st.env)
-            for vname in sorted(mod_vars):
-                if vname in st.env:
-                    fresh = self.ctx.fresh_sym(self.ctx.fresh_name(f"for_{vname}"), st.env[vname].typ)
-                    if fresh is not None:
-                        havoc_env[vname] = fresh
-            idx = z3.Int(self.ctx.fresh_name("seq_idx"))
-            havoc_env[tname] = SymVal(seq_sv.typ.elem, z3.Select(seq_sv.val, idx))
-            prev_ind = self.ctx.from_inductive_loop
-            self.ctx.from_inductive_loop = True
-            self.exec_stmts(
-                stmt.body,
-                [_PathState(z3.And(self.global_pre, idx >= 0, idx < seq_sv.length), havoc_env, st.branch_path)],
+        if isinstance(ins, ExprInstr):
+            if isinstance(ins.expr, ast.Constant) and isinstance(ins.expr.value, str):
+                return st
+            work_env = dict(st.env)
+            sv, post_pc, term_status = self._eval_stmt_expr(ins.expr, work_env, st)
+            if sv is None:
+                return _PathState(post_pc, work_env, st.branch_path, status=term_status)
+            return _PathState(
+                post_pc, work_env, st.branch_path,
+                exc_stack=st.exc_stack, pending_exc=st.pending_exc,
+                from_inductive_loop=st.from_inductive_loop,
             )
-            self.ctx.from_inductive_loop = prev_ind
-            exit_env = dict(havoc_env)
-            exit_env.pop(tname, None)
-            return [_PathState(self.global_pre, exit_env, st.branch_path)]
+
+        if isinstance(ins, AssignInstr):
+            if ins.is_ann_only or ins.expr is None:
+                return st
+            work_env = dict(st.env)
+            rhs, post_pc, term_status = self._eval_stmt_expr(ins.expr, work_env, st)
+            if rhs is None:
+                return _PathState(post_pc, work_env, st.branch_path, status=term_status)
+            if ins.annotation is not None:
+                ann = flatten_optional_type(ins.annotation)
+                inner_ann = ann.inner if isinstance(ann, OptionalType) else ann
+                if isinstance(rhs.typ, EmptyListType) and isinstance(inner_ann, ListType):
+                    mat = materialize_empty_list(rhs, inner_ann.elem)
+                    if mat is not None:
+                        rhs = mat
+                elif isinstance(rhs.typ, EmptyDictType) and isinstance(inner_ann, DictType):
+                    mat = materialize_empty_dict(rhs, inner_ann.key, inner_ann.val)
+                    if mat is not None:
+                        rhs = mat
+            work_env[ins.target.name] = rhs
+            return _PathState(
+                post_pc, work_env, st.branch_path,
+                exc_stack=st.exc_stack, pending_exc=st.pending_exc,
+                from_inductive_loop=st.from_inductive_loop,
+            )
+
+        if isinstance(ins, UnpackAssignInstr):
+            work_env = dict(st.env)
+            rhs, post_pc, term_status = self._eval_stmt_expr(ins.expr, work_env, st)
+            if rhs is None:
+                return _PathState(post_pc, work_env, st.branch_path, status=term_status)
+            prev_ind = self.ctx.from_inductive_loop
+            self.ctx.from_inductive_loop = st.from_inductive_loop or prev_ind
+            try:
+                ok_pc, ok_status = self._assign_unpack_target(
+                    ins.target, rhs, work_env, post_pc, st.branch_path, ins.location
+                )
+            finally:
+                self.ctx.from_inductive_loop = prev_ind
+            return _PathState(
+                ok_pc, work_env, st.branch_path, status=ok_status,
+                exc_stack=st.exc_stack, pending_exc=st.pending_exc,
+                from_inductive_loop=st.from_inductive_loop,
+            )
+
+        if isinstance(ins, IndexSetInstr):
+            work_env = dict(st.env)
+            rhs, post_pc, term_status = self._eval_stmt_expr(ins.value, work_env, st)
+            if rhs is None:
+                return _PathState(post_pc, work_env, st.branch_path, status=term_status)
+            if len(ins.index_chain) != 1 or not isinstance(ins.target_ast.value, ast.Name):
+                self.hints.append(
+                    Hint(
+                        code=ReasonCode.UNSUPPORTED_CONSTRUCT,
+                        message=f"Chained or non-variable subscript assignment `{ast.unparse(ins.target_ast)}` is unsupported in SMT.",
+                        location=ins.location,
+                        suggestion="Assign into a single-level named `list` or `dict` variable.",
+                    )
+                )
+                return _PathState(post_pc, work_env, st.branch_path, status="unsupported")
+            if isinstance(ins.target_ast.slice, ast.Slice):
+                self.hints.append(
+                    Hint(
+                        code=ReasonCode.UNSUPPORTED_CONSTRUCT,
+                        message=f"Slice assignment `{ast.unparse(ins.target_ast)}` is unsupported in SMT.",
+                        location=ins.location,
+                        suggestion="Assign individual indices inside a loop.",
+                    )
+                )
+                return _PathState(post_pc, work_env, st.branch_path, status="unsupported")
+            idx_sv, post_pc, idx_status = self._eval_stmt_expr(
+                ins.target_ast.slice, work_env, st, path_override=post_pc
+            )
+            if idx_sv is None:
+                return _PathState(post_pc, work_env, st.branch_path, status=idx_status)
+            prev_ind = self.ctx.from_inductive_loop
+            self.ctx.from_inductive_loop = st.from_inductive_loop or prev_ind
+            try:
+                ok_pc, ok_status = self._store_subscript_val(
+                    ins.target_ast.value.id,
+                    ins.target_ast,
+                    ins.target_ast.slice,
+                    idx_sv,
+                    rhs,
+                    work_env,
+                    post_pc,
+                    st.branch_path,
+                    ins.location,
+                )
+            finally:
+                self.ctx.from_inductive_loop = prev_ind
+            return _PathState(
+                ok_pc, work_env, st.branch_path, status=ok_status,
+                exc_stack=st.exc_stack, pending_exc=st.pending_exc,
+                from_inductive_loop=st.from_inductive_loop,
+            )
+
+        if isinstance(ins, AugAssignInstr):
+            return self._exec_aug_assign(ins, st)
+
+        if isinstance(ins, AttrSetInstr):
+            work_env = dict(st.env)
+            rhs, post_pc, term_status = self._eval_stmt_expr(ins.value, work_env, st)
+            if rhs is None:
+                return _PathState(post_pc, work_env, st.branch_path, status=term_status)
+            if isinstance(ins.target_ast.value, ast.Name) and ins.target_ast.value.id in work_env:
+                rsv = work_env[ins.target_ast.value.id]
+                rt = flatten_optional_type(rsv.typ)
+                if isinstance(rt, (NoneType, OptionalType)):
+                    trig = z3.BoolVal(True) if isinstance(rt, NoneType) else rsv.is_none
+                    self.ctx.record_obligation(
+                        exc_type="AttributeError",
+                        reason_code=ReasonCode.NONE_DEREFERENCE,
+                        path_cond=post_pc,
+                        trigger_cond=trig,
+                        location=ins.location,
+                        message=f"AttributeError assigning `{ast.unparse(ins.target_ast)}` on None",
+                        branch_path=st.branch_path,
+                        env=work_env,
+                    )
+                    if isinstance(rt, NoneType):
+                        return _PathState(post_pc, work_env, st.branch_path, status="raised")
+            self.hints.append(
+                Hint(
+                    code=ReasonCode.UNSUPPORTED_CONSTRUCT,
+                    message=f"Attribute assignment `{ast.unparse(ins.target_ast)}` is outside SMT encoding.",
+                    location=ins.location,
+                    suggestion="Use local variables, lists, dicts, or tuples for SMT proofs.",
+                )
+            )
+            return _PathState(post_pc, work_env, st.branch_path, status="unsupported")
+
+        if isinstance(ins, DeleteInstr):
+            return self._exec_delete(ins, st)
+
+        if isinstance(ins, AssertInstr):
+            work_env = dict(st.env)
+            tsv, cur_pc, term_status = self._eval_stmt_expr(ins.test, work_env, st)
+            if tsv is None:
+                return _PathState(cur_pc, work_env, st.branch_path, status=term_status)
+            tb = truthy_bool(tsv)
+            if tb is None:
+                self.ctx.add_unsupported(
+                    ReasonCode.UNSUPPORTED_CONSTRUCT,
+                    f"Cannot encode truthiness of `assert` test `{ast.unparse(ins.test)}`.",
+                    ins.test,
+                    "Use an explicit boolean expression in `assert`.",
+                )
+                return _PathState(cur_pc, work_env, st.branch_path, status="unsupported")
+            fail_pc = conjoin(cur_pc, z3.Not(tb))
+            msg_ok_guard = z3.BoolVal(True)
+            if ins.msg is not None and not z3.is_false(fail_pc):
+                before_m = len(self.ctx.obligations)
+                msg_sv, _, msg_status = self._eval_stmt_expr(
+                    ins.msg,
+                    dict(work_env),
+                    st,
+                    path_override=fail_pc,
+                    allow_side_effects=False,
+                )
+                msg_obs = self.ctx.obligations[before_m:]
+                for mob in msg_obs:
+                    msg_ok_guard = conjoin(
+                        msg_ok_guard,
+                        z3.Implies(mob.path_cond, z3.Not(mob.trigger_cond)),
+                    )
+                if msg_sv is None and msg_status == "unsupported":
+                    return _PathState(cur_pc, work_env, st.branch_path, status="unsupported")
+            prev_ind = self.ctx.from_inductive_loop
+            self.ctx.from_inductive_loop = st.from_inductive_loop or prev_ind
+            try:
+                self.ctx.record_obligation(
+                    exc_type="AssertionError",
+                    reason_code=ReasonCode.UNHANDLED_RAISE,
+                    path_cond=cur_pc,
+                    trigger_cond=conjoin(z3.Not(tb), msg_ok_guard),
+                    location=ins.location,
+                    message=f"AssertionError on line {ins.location.line}",
+                    branch_path=st.branch_path,
+                    env=work_env,
+                )
+            finally:
+                self.ctx.from_inductive_loop = prev_ind
+            return _PathState(
+                conjoin(cur_pc, tb),
+                work_env,
+                st.branch_path,
+                exc_stack=st.exc_stack,
+                pending_exc=st.pending_exc,
+                from_inductive_loop=st.from_inductive_loop,
+            )
+
+        if isinstance(ins, WithEnterInstr):
+            work_env = dict(st.env)
+            self._eval_stmt_expr(ins.context_expr, work_env, st, allow_side_effects=False)
+            self.hints.append(
+                Hint(
+                    code=ReasonCode.UNSUPPORTED_CONSTRUCT,
+                    message=f"Context manager (`{'async with' if ins.is_async else 'with'}`) on line {ins.location.line} is outside SMT encoding.",
+                    location=ins.location,
+                    suggestion="Extract pure computation out of the `with` block into an annotated helper.",
+                )
+            )
+            return _PathState(st.path_cond, work_env, st.branch_path, status="unsupported")
+
+        if isinstance(ins, WithExitInstr):
+            self.hints.append(
+                Hint(
+                    code=ReasonCode.UNSUPPORTED_CONSTRUCT,
+                    message=f"Context manager exit on line {ins.location.line} is outside SMT encoding.",
+                    location=ins.location,
+                    suggestion="Extract pure computation out of the `with` block.",
+                )
+            )
+            return _PathState(st.path_cond, st.env, st.branch_path, status="unsupported")
+
+        if isinstance(ins, (ImportInstr, FuncOrClassDefInstr, ScopeDeclInstr)):
+            self.hints.append(
+                Hint(
+                    code=ReasonCode.UNSUPPORTED_CONSTRUCT,
+                    message=f"Statement `{type(ins).__name__}` on line {ins.location.line} is outside SMT encoding.",
+                    location=ins.location,
+                    suggestion="Move imports and nested definitions to module scope and avoid global/nonlocal state.",
+                )
+            )
+            return _PathState(st.path_cond, st.env, st.branch_path, status="unsupported")
+
+        if isinstance(ins, UnsupportedStmtInstr):
+            self.hints.append(
+                Hint(
+                    code=ReasonCode.UNSUPPORTED_CONSTRUCT,
+                    message=ins.reason,
+                    location=ins.location,
+                    suggestion="Simplify control flow to if/else, while/for, try/except, and typed assignments.",
+                )
+            )
+            return _PathState(st.path_cond, st.env, st.branch_path, status="unsupported")
 
         self.hints.append(
             Hint(
                 code=ReasonCode.UNSUPPORTED_CONSTRUCT,
-                message=f"Iterable `{ast.unparse(stmt.iter)}` on line {loc.line} is unsupported in SMT.",
-                location=loc,
-                suggestion="Iterate over `range(...)` or a typed `list[T]`.",
+                message=f"Instruction `{type(ins).__name__}` is outside SMT encoding.",
+                location=self.fn.location,
+                suggestion="Simplify the function body into the verified Python subset.",
             )
         )
-        return []
+        return _PathState(st.path_cond, st.env, st.branch_path, status="unsupported")
 
-    def _assign_target(
+    def _exec_aug_assign(self, ins: AugAssignInstr, st: _PathState) -> _PathState:
+        z3 = require_z3()
+        work_env = dict(st.env)
+        tgt = ins.target_ast
+        loc = ins.location
+
+        if isinstance(tgt, ast.Name):
+            cur = work_env.get(tgt.id)
+            if cur is None:
+                self.hints.append(
+                    Hint(
+                        code=ReasonCode.UNSUPPORTED_CONSTRUCT,
+                        message=f"Augmented assignment to unbound variable `{tgt.id}` on line {loc.line}.",
+                        location=loc,
+                        suggestion=f"Initialize `{tgt.id}` before using augmented assignment.",
+                    )
+                )
+                return _PathState(st.path_cond, work_env, st.branch_path, status="unsupported")
+            rsv, cur_pc, r_status = self._eval_stmt_expr(ins.value, work_env, st)
+            if rsv is None:
+                return _PathState(cur_pc, work_env, st.branch_path, status=r_status)
+            ct = flatten_optional_type(cur.typ)
+            # In Python, `list += other` mutates in place (equivalent to `list.extend(other)`).
+            if isinstance(ins.op, ast.Add) and isinstance(ct, (ListType, EmptyListType)):
+                ah = check_mutation_aliasing(tgt.id, cur, work_env, loc, self.ctx)
+                if ah is not None:
+                    self.hints.append(ah)
+                    return _PathState(cur_pc, work_env, st.branch_path, status="unsupported")
+                if isinstance(rsv.typ, EmptyListType):
+                    return _PathState(
+                        cur_pc, work_env, st.branch_path,
+                        exc_stack=st.exc_stack, pending_exc=st.pending_exc,
+                        from_inductive_loop=st.from_inductive_loop,
+                    )
+                if isinstance(rsv.typ, ListType):
+                    base_c = cur
+                    if isinstance(base_c.typ, EmptyListType):
+                        mat = materialize_empty_list(base_c, rsv.typ.elem)
+                        if mat is None:
+                            return _PathState(cur_pc, work_env, st.branch_path, status="unsupported")
+                        base_c = mat
+                    assert isinstance(base_c.typ, ListType)
+                    if rsv.typ.elem != base_c.typ.elem:
+                        self.hints.append(
+                            Hint(
+                                code=ReasonCode.UNSUPPORTED_CONSTRUCT,
+                                message=f"Element type mismatch in `{tgt.id} += ...` on line {loc.line}.",
+                                location=loc,
+                                suggestion="Concatenate only lists of identical element types.",
+                            )
+                        )
+                        return _PathState(cur_pc, work_env, st.branch_path, status="unsupported")
+                    esort = z3_sort_for_scalar(base_c.typ.elem)
+                    fresh_arr = z3.Array(self.ctx.fresh_name("iadd"), z3.IntSort(), esort)
+                    work_env[tgt.id] = SymVal(
+                        typ=base_c.typ,
+                        val=fresh_arr,
+                        length=base_c.length + rsv.length,
+                        alias_origins=base_c.alias_origins,
+                    )
+                    return _PathState(
+                        cur_pc, work_env, st.branch_path,
+                        exc_stack=st.exc_stack, pending_exc=st.pending_exc,
+                        from_inductive_loop=st.from_inductive_loop,
+                    )
+            prev_ind = self.ctx.from_inductive_loop
+            self.ctx.from_inductive_loop = st.from_inductive_loop or prev_ind
+            before_obs = len(self.ctx.obligations)
+            before_unsup = len(self.ctx.unsupported)
+            try:
+                res = encode_binop_vals(
+                    ins.op, cur, rsv, tgt, tgt, ins.value, work_env, self.ctx, cur_pc, st.branch_path, True
+                )
+            finally:
+                self.ctx.from_inductive_loop = prev_ind
+            new_obs = self.ctx.obligations[before_obs:]
+            post_pc = gate_path_after_obligations(cur_pc, new_obs)
+            if res is None:
+                is_f = any(is_fatal_obligation(o) for o in new_obs) and len(self.ctx.unsupported) == before_unsup
+                return _PathState(post_pc, work_env, st.branch_path, status="raised" if is_f else "unsupported")
+            work_env[tgt.id] = res
+            return _PathState(
+                post_pc, work_env, st.branch_path,
+                exc_stack=st.exc_stack, pending_exc=st.pending_exc,
+                from_inductive_loop=st.from_inductive_loop,
+            )
+
+        if isinstance(tgt, ast.Subscript) and isinstance(tgt.value, ast.Name):
+            if isinstance(tgt.slice, ast.Slice):
+                self.hints.append(
+                    Hint(
+                        code=ReasonCode.UNSUPPORTED_CONSTRUCT,
+                        message=f"Slice augmented assignment on line {loc.line} is unsupported in SMT.",
+                        location=loc,
+                        suggestion="Update individual elements explicitly.",
+                    )
+                )
+                return _PathState(st.path_cond, work_env, st.branch_path, status="unsupported")
+            cname = tgt.value.id
+            cur = work_env.get(cname)
+            if cur is None:
+                self.hints.append(
+                    Hint(
+                        code=ReasonCode.UNSUPPORTED_CONSTRUCT,
+                        message=f"Augmented assignment on unbound container `{cname}` on line {loc.line}.",
+                        location=loc,
+                        suggestion=f"Initialize `{cname}` before mutating it.",
+                    )
+                )
+                return _PathState(st.path_cond, work_env, st.branch_path, status="unsupported")
+            # Evaluate slice expression strictly ONCE and reuse `idx_sv` for read and store!
+            idx_sv, cur_pc, idx_status = self._eval_stmt_expr(tgt.slice, work_env, st)
+            if idx_sv is None:
+                return _PathState(cur_pc, work_env, st.branch_path, status=idx_status)
+            ct = flatten_optional_type(cur.typ)
+            prev_ind = self.ctx.from_inductive_loop
+            self.ctx.from_inductive_loop = st.from_inductive_loop or prev_ind
+            try:
+                if isinstance(ct, NoneType):
+                    self.ctx.record_obligation(
+                        exc_type="TypeError",
+                        reason_code=ReasonCode.NONE_DEREFERENCE,
+                        path_cond=cur_pc,
+                        trigger_cond=z3.BoolVal(True),
+                        location=loc,
+                        message=f"TypeError: None is not subscriptable on line {loc.line}",
+                        branch_path=st.branch_path,
+                        env=work_env,
+                    )
+                    return _PathState(cur_pc, work_env, st.branch_path, status="raised")
+                read_base = cur
+                if isinstance(ct, OptionalType):
+                    self.ctx.record_obligation(
+                        exc_type="TypeError",
+                        reason_code=ReasonCode.NONE_DEREFERENCE,
+                        path_cond=cur_pc,
+                        trigger_cond=cur.is_none,
+                        location=loc,
+                        message=f"TypeError: container `{cname}` may be None on line {loc.line}",
+                        branch_path=st.branch_path,
+                        env=work_env,
+                    )
+                    cur_pc = conjoin(cur_pc, z3.Not(cur.is_none))
+                    read_base = unwrap_opt(cur)
+                before_rd = len(self.ctx.obligations)
+                before_ru = len(self.ctx.unsupported)
+                old_sv = read_subscript_vals(
+                    read_base, idx_sv, tgt, tgt.slice, work_env, self.ctx, cur_pc, st.branch_path, True
+                )
+                rd_obs = self.ctx.obligations[before_rd:]
+                cur_pc = gate_path_after_obligations(cur_pc, rd_obs)
+                if old_sv is None:
+                    is_f = any(is_fatal_obligation(o) for o in rd_obs) and len(self.ctx.unsupported) == before_ru
+                    return _PathState(cur_pc, work_env, st.branch_path, status="raised" if is_f else "unsupported")
+            finally:
+                self.ctx.from_inductive_loop = prev_ind
+
+            rsv, cur_pc, r_status = self._eval_stmt_expr(ins.value, work_env, st, path_override=cur_pc)
+            if rsv is None:
+                return _PathState(cur_pc, work_env, st.branch_path, status=r_status)
+
+            self.ctx.from_inductive_loop = st.from_inductive_loop or prev_ind
+            try:
+                before_op = len(self.ctx.obligations)
+                before_ou = len(self.ctx.unsupported)
+                new_val = encode_binop_vals(
+                    ins.op, old_sv, rsv, tgt, tgt, ins.value, work_env, self.ctx, cur_pc, st.branch_path, True
+                )
+                op_obs = self.ctx.obligations[before_op:]
+                cur_pc = gate_path_after_obligations(cur_pc, op_obs)
+                if new_val is None:
+                    is_f = any(is_fatal_obligation(o) for o in op_obs) and len(self.ctx.unsupported) == before_ou
+                    return _PathState(cur_pc, work_env, st.branch_path, status="raised" if is_f else "unsupported")
+                ok_pc, ok_status = self._store_subscript_val(
+                    cname, tgt, tgt.slice, idx_sv, new_val, work_env, cur_pc, st.branch_path, loc, check_bounds=False
+                )
+            finally:
+                self.ctx.from_inductive_loop = prev_ind
+            return _PathState(
+                ok_pc, work_env, st.branch_path, status=ok_status,
+                exc_stack=st.exc_stack, pending_exc=st.pending_exc,
+                from_inductive_loop=st.from_inductive_loop,
+            )
+
+        self.hints.append(
+            Hint(
+                code=ReasonCode.UNSUPPORTED_CONSTRUCT,
+                message=f"Augmented assignment target `{ast.unparse(tgt)}` on line {loc.line} is unsupported in SMT.",
+                location=loc,
+                suggestion="Use a local variable or single-level list/dict subscript target.",
+            )
+        )
+        return _PathState(st.path_cond, work_env, st.branch_path, status="unsupported")
+
+    def _exec_delete(self, ins: DeleteInstr, st: _PathState) -> _PathState:
+        z3 = require_z3()
+        work_env = dict(st.env)
+        cur_pc = st.path_cond
+        loc = ins.location
+        prev_ind = self.ctx.from_inductive_loop
+        self.ctx.from_inductive_loop = st.from_inductive_loop or prev_ind
+        try:
+            for tgt in ins.targets:
+                if isinstance(tgt, ast.Name):
+                    if tgt.id not in work_env:
+                        self.ctx.record_obligation(
+                            exc_type="UnboundLocalError",
+                            reason_code=ReasonCode.UNHANDLED_RAISE,
+                            path_cond=cur_pc,
+                            trigger_cond=z3.BoolVal(True),
+                            location=loc,
+                            message=f"UnboundLocalError: cannot delete unbound local `{tgt.id}`",
+                            branch_path=st.branch_path,
+                            env=work_env,
+                        )
+                        return _PathState(cur_pc, work_env, st.branch_path, status="raised")
+                    work_env.pop(tgt.id, None)
+                    continue
+                if isinstance(tgt, ast.Subscript) and isinstance(tgt.value, ast.Name) and not isinstance(tgt.slice, ast.Slice):
+                    cname = tgt.value.id
+                    cur = work_env.get(cname)
+                    if cur is None:
+                        self.hints.append(
+                            Hint(
+                                code=ReasonCode.UNSUPPORTED_CONSTRUCT,
+                                message=f"Cannot delete element of unbound container `{cname}` on line {loc.line}.",
+                                location=loc,
+                                suggestion=f"Ensure `{cname}` is a typed local or parameter.",
+                            )
+                        )
+                        return _PathState(cur_pc, work_env, st.branch_path, status="unsupported")
+                    idx_sv, cur_pc, idx_status = self._eval_stmt_expr(
+                        tgt.slice, work_env, st, path_override=cur_pc
+                    )
+                    if idx_sv is None:
+                        return _PathState(cur_pc, work_env, st.branch_path, status=idx_status)
+                    ah = check_mutation_aliasing(cname, cur, work_env, loc, self.ctx)
+                    if ah is not None:
+                        self.hints.append(ah)
+                        return _PathState(cur_pc, work_env, st.branch_path, status="unsupported")
+                    ct = flatten_optional_type(cur.typ)
+                    if isinstance(ct, (StrType, TupleType, IntType, FloatType, BoolType, NoneType)):
+                        self.ctx.record_obligation(
+                            exc_type="TypeError",
+                            reason_code=(
+                                ReasonCode.NONE_DEREFERENCE
+                                if isinstance(ct, NoneType)
+                                else ReasonCode.UNHANDLED_RAISE
+                            ),
+                            path_cond=cur_pc,
+                            trigger_cond=z3.BoolVal(True),
+                            location=loc,
+                            message=f"TypeError: object does not support item deletion on line {loc.line}",
+                            branch_path=st.branch_path,
+                            env=work_env,
+                        )
+                        return _PathState(cur_pc, work_env, st.branch_path, status="raised")
+                    if isinstance(ct, EmptyListType) and isinstance(idx_sv.typ, IntType):
+                        self.ctx.record_obligation(
+                            exc_type="IndexError",
+                            reason_code=ReasonCode.INDEX_OUT_OF_BOUNDS,
+                            path_cond=cur_pc,
+                            trigger_cond=z3.BoolVal(True),
+                            location=loc,
+                            message=f"IndexError deleting from empty list on line {loc.line}",
+                            branch_path=st.branch_path,
+                            env=work_env,
+                        )
+                        return _PathState(cur_pc, work_env, st.branch_path, status="raised")
+                    if isinstance(ct, EmptyDictType):
+                        self.ctx.record_obligation(
+                            exc_type="KeyError",
+                            reason_code=ReasonCode.KEY_ERROR,
+                            path_cond=cur_pc,
+                            trigger_cond=z3.BoolVal(True),
+                            location=loc,
+                            message=f"KeyError deleting from empty dict on line {loc.line}",
+                            branch_path=st.branch_path,
+                            env=work_env,
+                        )
+                        return _PathState(cur_pc, work_env, st.branch_path, status="raised")
+                    if isinstance(ct, ListType) and isinstance(idx_sv.typ, IntType):
+                        oob = z3.Or(idx_sv.val < -cur.length, idx_sv.val >= cur.length)
+                        self.ctx.record_obligation(
+                            exc_type="IndexError",
+                            reason_code=ReasonCode.INDEX_OUT_OF_BOUNDS,
+                            path_cond=cur_pc,
+                            trigger_cond=oob,
+                            location=loc,
+                            message=f"IndexError deleting `{ast.unparse(tgt)}` on line {loc.line}",
+                            branch_path=st.branch_path,
+                            env=work_env,
+                        )
+                        cur_pc = conjoin(cur_pc, z3.Not(oob))
+                        esort = z3_sort_for_scalar(ct.elem)
+                        work_env[cname] = SymVal(
+                            typ=ct,
+                            val=z3.Array(self.ctx.fresh_name("del"), z3.IntSort(), esort),
+                            length=cur.length - 1,
+                            alias_origins=cur.alias_origins,
+                        )
+                        continue
+                    if isinstance(ct, DictType) and cur.has_key is not None and idx_sv.typ == ct.key:
+                        if isinstance(ct.key, FloatType) and not is_known_non_nan_fp(tgt.slice):
+                            self.hints.append(
+                                Hint(
+                                    code=ReasonCode.UNSUPPORTED_CONSTRUCT,
+                                    message=f"Float dict key deletion `{ast.unparse(tgt)}` may involve NaN.",
+                                    location=loc,
+                                    suggestion="Use int, str, bool, or constant non-NaN float dict keys.",
+                                )
+                            )
+                            return _PathState(cur_pc, work_env, st.branch_path, status="unsupported")
+                        ck = canon_dict_key(ct.key, idx_sv.val)
+                        had = z3.Select(cur.has_key, ck)
+                        self.ctx.record_obligation(
+                            exc_type="KeyError",
+                            reason_code=ReasonCode.KEY_ERROR,
+                            path_cond=cur_pc,
+                            trigger_cond=z3.Not(had),
+                            location=loc,
+                            message=f"KeyError deleting `{ast.unparse(tgt)}` on line {loc.line}",
+                            branch_path=st.branch_path,
+                            env=work_env,
+                        )
+                        cur_pc = conjoin(cur_pc, had)
+                        work_env[cname] = SymVal(
+                            typ=ct,
+                            val=cur.val,
+                            has_key=z3.Store(cur.has_key, ck, z3.BoolVal(False)),
+                            length=cur.length - 1,
+                            alias_origins=cur.alias_origins,
+                        )
+                        continue
+                self.hints.append(
+                    Hint(
+                        code=ReasonCode.UNSUPPORTED_CONSTRUCT,
+                        message=f"`del {ast.unparse(tgt)}` on line {loc.line} is unsupported in SMT.",
+                        location=loc,
+                        suggestion="Avoid attribute/slice deletion inside SMT-verified functions.",
+                    )
+                )
+                return _PathState(cur_pc, work_env, st.branch_path, status="unsupported")
+        finally:
+            self.ctx.from_inductive_loop = prev_ind
+        return _PathState(
+            cur_pc, work_env, st.branch_path,
+            exc_stack=st.exc_stack, pending_exc=st.pending_exc,
+            from_inductive_loop=st.from_inductive_loop,
+        )
+
+    def _assign_unpack_target(
         self,
-        tgt: ast.AST,
+        tgt: UnpackTarget,
         rhs: SymVal,
         env: dict[str, SymVal],
         path_cond: Any,
         branch_path: tuple[str, ...],
-    ) -> None:
+        loc: SourceLocation,
+    ) -> tuple[Any, str]:
         z3 = require_z3()
-        if isinstance(tgt, ast.Name):
-            env[tgt.id] = rhs
-            return
-        if isinstance(tgt, (ast.Tuple, ast.List)) and isinstance(rhs.typ, TupleType) and len(tgt.elts) == len(rhs.tuple_elems):
-            for sub_t, sub_v in zip(tgt.elts, rhs.tuple_elems):
-                self._assign_target(sub_t, sub_v, env, path_cond, branch_path)
-            return
-        if isinstance(tgt, ast.Subscript) and isinstance(tgt.value, ast.Name):
-            cname = tgt.value.id
-            cur = env.get(cname)
-            if cur is None:
-                return
-            # Check potential mutable parameter aliasing!
-            if cur.alias_origin is not None:
-                other_mutable_params = [
-                    k
-                    for k, v in env.items()
-                    if k != cname
-                    and v.alias_origin is not None
-                    and v.typ == cur.typ
-                ]
-                if other_mutable_params:
-                    self.hints.append(
-                        Hint(
-                            code=ReasonCode.ALIASING_UNSUPPORTED,
-                            message=(
-                                f"Mutating `{cname}` may alias `{other_mutable_params[0]}`; "
-                                "disjointness is not guaranteed statically."
-                            ),
-                            location=self._loc(tgt),
-                            suggestion="Copy the input container (`local = list(param)`) before mutating.",
-                        )
+        if tgt.kind == "name" and tgt.var is not None:
+            env[tgt.var.name] = rhs
+            return (path_cond, "normal")
+
+        if tgt.kind == "subscript" and isinstance(tgt.target_ast, ast.Subscript):
+            sub_node = tgt.target_ast
+            if not isinstance(sub_node.value, ast.Name) or isinstance(sub_node.slice, ast.Slice):
+                self.hints.append(
+                    Hint(
+                        code=ReasonCode.UNSUPPORTED_CONSTRUCT,
+                        message=f"Unsupported subscript unpack target `{ast.unparse(sub_node)}` on line {loc.line}.",
+                        location=loc,
+                        suggestion="Unpack into local variables first.",
                     )
-                    return
-            idx_sv = encode_expr(tgt.slice, env, self.ctx, path_cond, branch_path=branch_path)
+                )
+                return (path_cond, "unsupported")
+            before_i = len(self.ctx.obligations)
+            before_u = len(self.ctx.unsupported)
+            idx_sv = encode_expr(
+                sub_node.slice, env, self.ctx, path_cond, branch_path=branch_path, inline_fn_cb=self.inline_private
+            )
+            obs_i = self.ctx.obligations[before_i:]
+            cur_pc = gate_path_after_obligations(path_cond, obs_i)
             if idx_sv is None:
-                return
-            if isinstance(cur.typ, ListType) and isinstance(idx_sv.typ, IntType) and rhs.typ == cur.typ.elem:
-                oob = z3.Or(idx_sv.val < -cur.length, idx_sv.val >= cur.length)
-                self.ctx.obligations.append(
-                    SafetyObligation(
-                        exc_type="IndexError",
-                        reason_code=ReasonCode.INDEX_OUT_OF_BOUNDS,
-                        path_cond=path_cond,
-                        trigger_cond=oob,
-                        location=self._loc(tgt),
-                        message=f"IndexError assigning `{ast.unparse(tgt)}` at line {tgt.lineno}",
-                        branch_path=branch_path,
-                        from_inductive_loop=self.ctx.from_inductive_loop,
+                is_f = any(is_fatal_obligation(o) for o in obs_i) and len(self.ctx.unsupported) == before_u
+                return (cur_pc, "raised" if is_f else "unsupported")
+            return self._store_subscript_val(
+                sub_node.value.id, sub_node, sub_node.slice, idx_sv, rhs, env, cur_pc, branch_path, loc
+            )
+
+        if tgt.kind == "sequence":
+            if any(c.kind == "starred" for c in tgt.children):
+                self.hints.append(
+                    Hint(
+                        code=ReasonCode.DYNAMIC_UNPACK,
+                        message=f"Starred unpacking assignment on line {loc.line} is unsupported in SMT.",
+                        location=loc,
+                        suggestion="Unpack a fixed number of elements without `*`.",
                     )
                 )
-                eff = z3.If(idx_sv.val < 0, cur.length + idx_sv.val, idx_sv.val)
-                env[cname] = SymVal(
-                    typ=cur.typ,
-                    val=z3.Store(cur.val, eff, rhs.val),
-                    length=cur.length,
-                    alias_origin=cur.alias_origin,
+                return (path_cond, "unsupported")
+            rt = flatten_optional_type(rhs.typ)
+            cur_pc = path_cond
+            if isinstance(rt, NoneType):
+                self.ctx.record_obligation(
+                    exc_type="TypeError",
+                    reason_code=ReasonCode.NONE_DEREFERENCE,
+                    path_cond=cur_pc,
+                    trigger_cond=z3.BoolVal(True),
+                    location=loc,
+                    message=f"TypeError: cannot unpack non-iterable NoneType object on line {loc.line}",
+                    branch_path=branch_path,
+                    env=env,
                 )
-                return
-            if isinstance(cur.typ, DictType) and cur.has_key is not None and idx_sv.typ == cur.typ.key and rhs.typ == cur.typ.val:
-                new_len = z3.If(z3.Select(cur.has_key, idx_sv.val), cur.length, cur.length + 1)
-                env[cname] = SymVal(
-                    typ=cur.typ,
-                    val=z3.Store(cur.val, idx_sv.val, rhs.val),
-                    has_key=z3.Store(cur.has_key, idx_sv.val, z3.BoolVal(True)),
-                    length=new_len,
-                    alias_origin=cur.alias_origin,
+                return (cur_pc, "raised")
+            if isinstance(rt, OptionalType):
+                self.ctx.record_obligation(
+                    exc_type="TypeError",
+                    reason_code=ReasonCode.NONE_DEREFERENCE,
+                    path_cond=cur_pc,
+                    trigger_cond=rhs.is_none,
+                    location=loc,
+                    message=f"TypeError: unpacked iterable may be None on line {loc.line}",
+                    branch_path=branch_path,
+                    env=env,
                 )
-                return
+                cur_pc = conjoin(cur_pc, z3.Not(rhs.is_none))
+                rhs = unwrap_opt(rhs)
+                rt = rhs.typ
+            if isinstance(rt, (IntType, FloatType, BoolType)):
+                self.ctx.record_obligation(
+                    exc_type="TypeError",
+                    reason_code=ReasonCode.UNHANDLED_RAISE,
+                    path_cond=cur_pc,
+                    trigger_cond=z3.BoolVal(True),
+                    location=loc,
+                    message=f"TypeError: cannot unpack non-iterable scalar on line {loc.line}",
+                    branch_path=branch_path,
+                    env=env,
+                )
+                return (cur_pc, "raised")
+            n_tgt = len(tgt.children)
+            if isinstance(rt, TupleType) and not rt.homogeneous:
+                if len(rhs.tuple_elems) != n_tgt:
+                    self.ctx.record_obligation(
+                        exc_type="ValueError",
+                        reason_code=ReasonCode.UNHANDLED_RAISE,
+                        path_cond=cur_pc,
+                        trigger_cond=z3.BoolVal(True),
+                        location=loc,
+                        message=(
+                            f"ValueError: unpack length mismatch (expected {n_tgt}, "
+                            f"got {len(rhs.tuple_elems)}) on line {loc.line}"
+                        ),
+                        branch_path=branch_path,
+                        env=env,
+                    )
+                    return (cur_pc, "raised")
+                for child, elem in zip(tgt.children, rhs.tuple_elems):
+                    cur_pc, st_c = self._assign_unpack_target(
+                        child, elem, env, cur_pc, branch_path, loc
+                    )
+                    if st_c != "normal":
+                        return (cur_pc, st_c)
+                return (cur_pc, "normal")
+            if isinstance(rt, EmptyListType):
+                if n_tgt == 0:
+                    return (cur_pc, "normal")
+                self.ctx.record_obligation(
+                    exc_type="ValueError",
+                    reason_code=ReasonCode.UNHANDLED_RAISE,
+                    path_cond=cur_pc,
+                    trigger_cond=z3.BoolVal(True),
+                    location=loc,
+                    message=f"ValueError: not enough values to unpack (expected {n_tgt}, got 0) on line {loc.line}",
+                    branch_path=branch_path,
+                    env=env,
+                )
+                return (cur_pc, "raised")
+            if isinstance(rt, ListType):
+                bad_len = rhs.length != z3.IntVal(n_tgt)
+                self.ctx.record_obligation(
+                    exc_type="ValueError",
+                    reason_code=ReasonCode.UNHANDLED_RAISE,
+                    path_cond=cur_pc,
+                    trigger_cond=bad_len,
+                    location=loc,
+                    message=f"ValueError: list length may not equal {n_tgt} when unpacking on line {loc.line}",
+                    branch_path=branch_path,
+                    env=env,
+                )
+                cur_pc = conjoin(cur_pc, rhs.length == z3.IntVal(n_tgt))
+                for i, child in enumerate(tgt.children):
+                    elem_sv = make_elem_symval(rt.elem, z3.Select(rhs.val, z3.IntVal(i)))
+                    cur_pc, st_c = self._assign_unpack_target(
+                        child, elem_sv, env, cur_pc, branch_path, loc
+                    )
+                    if st_c != "normal":
+                        return (cur_pc, st_c)
+                return (cur_pc, "normal")
 
-    def _try_mutating_method(self, call: ast.Call, st: _PathState) -> _PathState | None:
+        self.hints.append(
+            Hint(
+                code=ReasonCode.UNSUPPORTED_CONSTRUCT,
+                message=f"Unsupported assignment unpacking target on line {loc.line}.",
+                location=loc,
+                suggestion="Unpack fixed-length tuples or typed lists into simple local variables.",
+            )
+        )
+        return (path_cond, "unsupported")
+
+    def _store_subscript_val(
+        self,
+        cname: str,
+        tgt_node: ast.Subscript,
+        slice_node: ast.expr,
+        idx_sv: SymVal,
+        rhs: SymVal,
+        env: dict[str, SymVal],
+        path_cond: Any,
+        branch_path: tuple[str, ...],
+        loc: SourceLocation,
+        *,
+        check_bounds: bool = True,
+    ) -> tuple[Any, str]:
         z3 = require_z3()
-        assert isinstance(call.func, ast.Attribute)
-        if not isinstance(call.func.value, ast.Name):
-            return None
-        cname = call.func.value.id
-        cur = st.env.get(cname)
-        if cur is None or not isinstance(cur.typ, ListType):
-            return None
-        if call.func.attr == "append" and len(call.args) == 1:
-            item = encode_expr(call.args[0], st.env, self.ctx, st.path_cond, branch_path=st.branch_path)
-            if item is not None and item.typ == cur.typ.elem:
-                updated = SymVal(
-                    typ=cur.typ,
-                    val=z3.Store(cur.val, cur.length, item.val),
-                    length=cur.length + 1,
-                    alias_origin=cur.alias_origin,
+        cur = env.get(cname)
+        if cur is None:
+            self.hints.append(
+                Hint(
+                    code=ReasonCode.UNSUPPORTED_CONSTRUCT,
+                    message=f"Subscript assignment into unbound container `{cname}` on line {loc.line}.",
+                    location=loc,
+                    suggestion=f"Ensure `{cname}` is a typed parameter or local variable.",
                 )
-                return _PathState(st.path_cond, {**st.env, cname: updated}, st.branch_path)
-        return None
+            )
+            return (path_cond, "unsupported")
 
+        cur_pc = path_cond
+        ct = flatten_optional_type(cur.typ)
+        if isinstance(ct, NoneType):
+            self.ctx.record_obligation(
+                exc_type="TypeError",
+                reason_code=ReasonCode.NONE_DEREFERENCE,
+                path_cond=cur_pc,
+                trigger_cond=z3.BoolVal(True),
+                location=loc,
+                message=f"TypeError: 'NoneType' object does not support item assignment on line {loc.line}",
+                branch_path=branch_path,
+                env=env,
+            )
+            return (cur_pc, "raised")
 
-def _handler_exc_names(handler: ast.ExceptHandler) -> tuple[str, ...] | None:
-    if handler.type is None:
-        return None
-    if isinstance(handler.type, ast.Tuple):
-        return tuple(ast.unparse(e).split(".")[-1] for e in handler.type.elts)
-    return (ast.unparse(handler.type).split(".")[-1],)
+        was_optional = False
+        if isinstance(ct, OptionalType):
+            if check_bounds:
+                self.ctx.record_obligation(
+                    exc_type="TypeError",
+                    reason_code=ReasonCode.NONE_DEREFERENCE,
+                    path_cond=cur_pc,
+                    trigger_cond=cur.is_none,
+                    location=loc,
+                    message=f"TypeError: container `{cname}` may be None on line {loc.line}",
+                    branch_path=branch_path,
+                    env=env,
+                )
+            cur_pc = conjoin(cur_pc, z3.Not(cur.is_none))
+            cur_inner = unwrap_opt(cur)
+            ct = cur_inner.typ
+            was_optional = True
+        else:
+            cur_inner = cur
 
+        if isinstance(ct, (StrType, TupleType, IntType, FloatType, BoolType)):
+            self.ctx.record_obligation(
+                exc_type="TypeError",
+                reason_code=ReasonCode.UNHANDLED_RAISE,
+                path_cond=cur_pc,
+                trigger_cond=z3.BoolVal(True),
+                location=loc,
+                message=f"TypeError: `{format_static_type(ct)}` does not support item assignment on line {loc.line}",
+                branch_path=branch_path,
+                env=env,
+            )
+            return (cur_pc, "raised")
 
-def _extract_raised_exc_name(exc: ast.expr | None) -> str:
-    if exc is None:
-        return "Exception"
-    if isinstance(exc, ast.Call):
-        return ast.unparse(exc.func).split(".")[-1]
-    if isinstance(exc, ast.Name):
-        return exc.id
-    return ast.unparse(exc).split(".")[-1]
+        # Shared single-source-of-truth aliasing guard!
+        alias_hint = check_mutation_aliasing(cname, cur, env, loc, self.ctx)
+        if alias_hint is not None:
+            self.hints.append(alias_hint)
+            return (cur_pc, "unsupported")
 
+        if isinstance(ct, EmptyListType):
+            if isinstance(idx_sv.typ, IntType):
+                self.ctx.record_obligation(
+                    exc_type="IndexError",
+                    reason_code=ReasonCode.INDEX_OUT_OF_BOUNDS,
+                    path_cond=cur_pc,
+                    trigger_cond=z3.BoolVal(True),
+                    location=loc,
+                    message=f"IndexError: list assignment index out of range on empty list at line {loc.line}",
+                    branch_path=branch_path,
+                    env=env,
+                )
+                return (cur_pc, "raised")
+            self.ctx.record_obligation(
+                exc_type="TypeError",
+                reason_code=ReasonCode.UNHANDLED_RAISE,
+                path_cond=cur_pc,
+                trigger_cond=z3.BoolVal(True),
+                location=loc,
+                message=f"TypeError: list indices must be integers on line {loc.line}",
+                branch_path=branch_path,
+                env=env,
+            )
+            return (cur_pc, "raised")
 
-def _stmts_always_return_or_raise(stmts: list[ast.stmt]) -> bool:
-    for s in stmts:
-        if isinstance(s, (ast.Return, ast.Break)):
-            return True
-        if isinstance(s, ast.If) and s.orelse:
-            if _stmts_always_return_or_raise(s.body) and _stmts_always_return_or_raise(s.orelse):
-                return True
-    return False
+        if isinstance(ct, EmptyDictType):
+            if isinstance(idx_sv.typ, (ListType, DictType, EmptyListType, EmptyDictType)):
+                self.ctx.record_obligation(
+                    exc_type="TypeError",
+                    reason_code=ReasonCode.UNHANDLED_RAISE,
+                    path_cond=cur_pc,
+                    trigger_cond=z3.BoolVal(True),
+                    location=loc,
+                    message=f"TypeError: unhashable dict key on line {loc.line}",
+                    branch_path=branch_path,
+                    env=env,
+                )
+                return (cur_pc, "raised")
+            promoted = materialize_empty_dict(cur_inner, idx_sv.typ, rhs.typ)
+            if promoted is None:
+                self.hints.append(
+                    Hint(
+                        code=ReasonCode.UNSUPPORTED_CONSTRUCT,
+                        message=f"Cannot store non-scalar dict entry `{ast.unparse(tgt_node)}` on line {loc.line}.",
+                        location=loc,
+                        suggestion="Use homogeneous scalar key and value types.",
+                    )
+                )
+                return (cur_pc, "unsupported")
+            cur_inner = promoted
+            ct = cur_inner.typ
+
+        if isinstance(ct, ListType):
+            if not isinstance(idx_sv.typ, IntType):
+                if isinstance(idx_sv.typ, (FloatType, StrType, NoneType, ListType, DictType)):
+                    self.ctx.record_obligation(
+                        exc_type="TypeError",
+                        reason_code=(
+                            ReasonCode.NONE_DEREFERENCE
+                            if isinstance(idx_sv.typ, NoneType)
+                            else ReasonCode.UNHANDLED_RAISE
+                        ),
+                        path_cond=cur_pc,
+                        trigger_cond=z3.BoolVal(True),
+                        location=loc,
+                        message=f"TypeError: list indices must be integers on line {loc.line}",
+                        branch_path=branch_path,
+                        env=env,
+                    )
+                    return (cur_pc, "raised")
+                self.hints.append(
+                    Hint(
+                        code=ReasonCode.UNSUPPORTED_CONSTRUCT,
+                        message=f"Unsupported list index type in `{ast.unparse(tgt_node)}` on line {loc.line}.",
+                        location=loc,
+                        suggestion="Index lists with strictly typed `int` values.",
+                    )
+                )
+                return (cur_pc, "unsupported")
+            if rhs.typ != ct.elem:
+                self.hints.append(
+                    Hint(
+                        code=ReasonCode.UNSUPPORTED_CONSTRUCT,
+                        message=f"Element type mismatch assigning `{ast.unparse(tgt_node)}` on line {loc.line}.",
+                        location=loc,
+                        suggestion=f"Assign values matching `{format_static_type(ct.elem)}`.",
+                    )
+                )
+                return (cur_pc, "unsupported")
+            if check_bounds:
+                oob = z3.Or(idx_sv.val < -cur_inner.length, idx_sv.val >= cur_inner.length)
+                self.ctx.record_obligation(
+                    exc_type="IndexError",
+                    reason_code=ReasonCode.INDEX_OUT_OF_BOUNDS,
+                    path_cond=cur_pc,
+                    trigger_cond=oob,
+                    location=loc,
+                    message=f"IndexError assigning `{ast.unparse(tgt_node)}` at line {loc.line}",
+                    branch_path=branch_path,
+                    env=env,
+                )
+                cur_pc = conjoin(cur_pc, z3.Not(oob))
+            eff = z3.If(idx_sv.val < 0, cur_inner.length + idx_sv.val, idx_sv.val)
+            updated = SymVal(
+                typ=ct,
+                val=z3.Store(cur_inner.val, eff, rhs.val),
+                length=cur_inner.length,
+                alias_origins=cur_inner.alias_origins,
+            )
+            env[cname] = (
+                SymVal(
+                    typ=make_optional(ct),
+                    val=updated.val,
+                    length=updated.length,
+                    is_none=z3.BoolVal(False),
+                    alias_origins=updated.alias_origins,
+                )
+                if was_optional
+                else updated
+            )
+            return (cur_pc, "normal")
+
+        if isinstance(ct, DictType) and cur_inner.has_key is not None:
+            if isinstance(idx_sv.typ, (ListType, DictType, EmptyListType, EmptyDictType)):
+                self.ctx.record_obligation(
+                    exc_type="TypeError",
+                    reason_code=ReasonCode.UNHANDLED_RAISE,
+                    path_cond=cur_pc,
+                    trigger_cond=z3.BoolVal(True),
+                    location=loc,
+                    message=f"TypeError: unhashable dict key in `{ast.unparse(tgt_node)}` on line {loc.line}",
+                    branch_path=branch_path,
+                    env=env,
+                )
+                return (cur_pc, "raised")
+            if idx_sv.typ != ct.key or rhs.typ != ct.val:
+                self.hints.append(
+                    Hint(
+                        code=ReasonCode.UNSUPPORTED_CONSTRUCT,
+                        message=f"Key or value type mismatch assigning `{ast.unparse(tgt_node)}` on line {loc.line}.",
+                        location=loc,
+                        suggestion=f"Assign entries matching `{format_static_type(ct)}`.",
+                    )
+                )
+                return (cur_pc, "unsupported")
+            if isinstance(ct.key, FloatType) and not is_known_non_nan_fp(slice_node):
+                self.hints.append(
+                    Hint(
+                        code=ReasonCode.UNSUPPORTED_CONSTRUCT,
+                        message=f"Float dict key assignment `{ast.unparse(tgt_node)}` may involve NaN.",
+                        location=loc,
+                        suggestion="Use int, str, bool, or constant non-NaN float dict keys.",
+                    )
+                )
+                return (cur_pc, "unsupported")
+            ck = canon_dict_key(ct.key, idx_sv.val)
+            new_len = z3.If(
+                z3.Select(cur_inner.has_key, ck), cur_inner.length, cur_inner.length + 1
+            )
+            updated = SymVal(
+                typ=ct,
+                val=z3.Store(cur_inner.val, ck, rhs.val),
+                has_key=z3.Store(cur_inner.has_key, ck, z3.BoolVal(True)),
+                length=new_len,
+                alias_origins=cur_inner.alias_origins,
+            )
+            env[cname] = (
+                SymVal(
+                    typ=make_optional(ct),
+                    val=updated.val,
+                    has_key=updated.has_key,
+                    length=updated.length,
+                    is_none=z3.BoolVal(False),
+                    alias_origins=updated.alias_origins,
+                )
+                if was_optional
+                else updated
+            )
+            return (cur_pc, "normal")
+
+        self.hints.append(
+            Hint(
+                code=ReasonCode.UNSUPPORTED_CONSTRUCT,
+                message=f"Subscript assignment `{ast.unparse(tgt_node)}` on line {loc.line} is unsupported in SMT.",
+                location=loc,
+                suggestion="Annotate container key and element types explicitly.",
+            )
+        )
+        return (cur_pc, "unsupported")
 
 
 def _has_loop_hint(hints: list[Hint]) -> bool:
     return any(
-        h.code in (ReasonCode.MISSING_INVARIANT, ReasonCode.WEAK_INVARIANT, ReasonCode.INVALID_INVARIANT)
+        h.code
+        in (
+            ReasonCode.MISSING_INVARIANT,
+            ReasonCode.WEAK_INVARIANT,
+            ReasonCode.INVALID_INVARIANT,
+        )
         for h in hints
     )
 
 
-def _solver_unknown_reason(solver: Any) -> tuple[ReasonCode, str]:
-    raw = ""
-    try:
-        raw = str(solver.reason_unknown())
-    except Exception:
-        raw = "unknown"
-    if "timeout" in raw.lower() or "canceled" in raw.lower():
-        return (ReasonCode.SOLVER_TIMEOUT, f"Z3 solver timed out ({raw}).")
-    return (ReasonCode.SOLVER_UNKNOWN, f"Z3 returned unknown ({raw}).")
+def _should_run_bmc(summary: ExecutionSummary) -> bool:
+    """Return True when BMC fallback may uncover a concrete witness behind loop hints."""
+    if not summary.hints:
+        return False
+    return _has_loop_hint(summary.hints) or summary.loop_used_induction
 
 
 def _solver_unknown_result(
     fn: ParsedFunction, gname: str, loc: SourceLocation, reason: tuple[ReasonCode, str]
 ) -> CheckResult:
     code, msg = reason
-    basis = ProofBasis.SOLVER_TIMEOUT if code is ReasonCode.SOLVER_TIMEOUT else ProofBasis.SOLVER_UNKNOWN
+    basis = (
+        ProofBasis.SOLVER_TIMEOUT
+        if code is ReasonCode.SOLVER_TIMEOUT
+        else ProofBasis.SOLVER_UNKNOWN
+    )
     return CheckResult(
         function=fn.name,
         qualname=fn.qualname,

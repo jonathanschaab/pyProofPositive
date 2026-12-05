@@ -3,36 +3,105 @@
 from __future__ import annotations
 
 import ast
+from collections.abc import Callable, Mapping, Sequence, Set as AbstractSet
+from dataclasses import dataclass, field
+from types import MappingProxyType
 
 from guarantees.analyzer.cost_model import (
     DEFAULT_MEMORY_MODEL,
     MemoryModel,
-    lookup_primitive_cost,
+    lookup_primitive_cost_spec,
 )
 from guarantees.analyzer.ir import (
+    BYTES_T,
+    STR_T,
+    TERMINATOR_TYPES,
+    AssertInstr,
     AssignInstr,
+    AttrSetInstr,
+    AugAssignInstr,
     BasicBlock,
     BranchInstr,
+    BytesType,
+    CFGEdge,
+    DeleteInstr,
+    DictType,
+    EdgeKind,
+    ExceptMatchInstr,
     ExprInstr,
+    ForIterStepInstr,
+    FrozenSetType,
+    FuncOrClassDefInstr,
     GhostAlloc,
+    GhostTaint,
     GhostTick,
-    IndexSetInstr,
     IRInstr,
+    ImportInstr,
+    IndexSetInstr,
     JumpInstr,
+    ListType,
     LoopIR,
+    MappingType,
+    MatchCaseInstr,
     PhiInstr,
     RaiseInstr,
     ReturnInstr,
     SSACFG,
     SSAVar,
+    ScopeDeclInstr,
+    SetType,
     StaticType,
-    TaintOp,
+    StrType,
+    TryIR,
+    TryPopInstr,
+    TryPushInstr,
+    TupleType,
     UnknownType,
+    UnpackAssignInstr,
+    UnpackTarget,
+    UnsupportedStmtInstr,
+    WithEnterInstr,
+    WithExitInstr,
+    collect_free_reads,
     parse_type_annotation,
 )
 from guarantees.analyzer.parser import ParsedFunction, ParsedModule
 from guarantees.analyzer.results import SourceLocation
-from guarantees.analyzer.scope import collect_target_names
+from guarantees.analyzer.scope import collect_pattern_names
+
+MUTATING_CONTAINER_METHODS: frozenset[str] = frozenset(
+    {
+        "append",
+        "extend",
+        "pop",
+        "popitem",
+        "insert",
+        "remove",
+        "clear",
+        "sort",
+        "reverse",
+        "update",
+        "setdefault",
+        "add",
+        "discard",
+        "intersection_update",
+        "difference_update",
+        "symmetric_difference_update",
+    }
+)
+
+_BUILTIN_CONTAINER_TYPE_NAMES: frozenset[str] = frozenset({"list", "dict", "set", "bytearray"})
+_UNSIZED_ITERATOR_CALLS: frozenset[str] = frozenset(
+    {
+        "builtins.iter",
+        "builtins.zip",
+        "builtins.enumerate",
+        "builtins.map",
+        "builtins.filter",
+        "builtins.reversed",
+    }
+)
+_MAX_FINALLY_INLINE_DEPTH = 4
 
 
 def lower_to_ssa(
@@ -46,60 +115,6 @@ def lower_to_ssa(
     return builder.build()
 
 
-def collect_modified_vars(stmts: list[ast.stmt]) -> frozenset[str]:
-    """Collect all variable names assigned or mutated inside ``stmts``."""
-    modified: set[str] = set()
-    stack: list[ast.AST] = list(stmts)
-    while stack:
-        node = stack.pop()
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            continue
-        if isinstance(node, ast.Assign):
-            for tgt in node.targets:
-                _add_modified_target(tgt, modified)
-        elif isinstance(node, ast.AugAssign):
-            _add_modified_target(node.target, modified)
-        elif isinstance(node, ast.AnnAssign) and node.value is not None:
-            _add_modified_target(node.target, modified)
-        elif isinstance(node, ast.NamedExpr):
-            modified.add(node.target.id)
-        elif isinstance(node, (ast.For, ast.AsyncFor)):
-            for name, _ in collect_target_names(node.target):
-                modified.add(name)
-        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-            if node.func.attr in {
-                "append",
-                "extend",
-                "pop",
-                "insert",
-                "remove",
-                "clear",
-                "sort",
-                "reverse",
-                "update",
-                "setdefault",
-                "add",
-                "discard",
-            }:
-                root = _root_name(node.func.value)
-                if root is not None:
-                    modified.add(root)
-        stack.extend(ast.iter_child_nodes(node))
-    return frozenset(modified)
-
-
-def _add_modified_target(tgt: ast.AST, out: set[str]) -> None:
-    if isinstance(tgt, ast.Name):
-        out.add(tgt.id)
-    elif isinstance(tgt, (ast.Subscript, ast.Attribute)):
-        root = _root_name(tgt.value)
-        if root is not None:
-            out.add(root)
-    else:
-        for name, _ in collect_target_names(tgt):
-            out.add(name)
-
-
 def _root_name(node: ast.AST) -> str | None:
     cur = node
     while isinstance(cur, (ast.Subscript, ast.Attribute)):
@@ -107,18 +122,451 @@ def _root_name(node: ast.AST) -> str | None:
     return cur.id if isinstance(cur, ast.Name) else None
 
 
+def _subscript_chain(node: ast.Subscript) -> tuple[str | None, tuple[ast.expr, ...]]:
+    slices: list[ast.expr] = []
+    cur: ast.AST = node
+    while isinstance(cur, ast.Subscript):
+        slices.append(cur.slice)
+        cur = cur.value
+    slices.reverse()
+    return (_root_name(cur), tuple(slices))
+
+
+def _add_modified_target(tgt: ast.AST, out: set[str], *, mutated_out: set[str] | None = None) -> None:
+    """Recursively collect bound names and mutated container roots from ``tgt``."""
+    if isinstance(tgt, ast.Name):
+        out.add(tgt.id)
+    elif isinstance(tgt, (ast.Subscript, ast.Attribute)):
+        root = _root_name(tgt.value)
+        if root is not None:
+            out.add(root)
+            if mutated_out is not None:
+                mutated_out.add(root)
+    elif isinstance(tgt, (ast.Tuple, ast.List)):
+        for elt in tgt.elts:
+            _add_modified_target(elt, out, mutated_out=mutated_out)
+    elif isinstance(tgt, ast.Starred):
+        _add_modified_target(tgt.value, out, mutated_out=mutated_out)
+
+
+def _is_unbound_container_mutator(call: ast.Call) -> bool:
+    if not isinstance(call.func, ast.Attribute):
+        return False
+    if call.func.attr not in MUTATING_CONTAINER_METHODS:
+        return False
+    val = call.func.value
+    if isinstance(val, ast.Name) and val.id in _BUILTIN_CONTAINER_TYPE_NAMES:
+        return True
+    if (
+        isinstance(val, ast.Attribute)
+        and isinstance(val.value, ast.Name)
+        and val.value.id == "builtins"
+        and val.attr in _BUILTIN_CONTAINER_TYPE_NAMES
+    ):
+        return True
+    return False
+
+
+def collect_modified_vars(
+    stmts: Sequence[ast.stmt],
+    *,
+    alias_map: Mapping[str, AbstractSet[str]] | None = None,
+    callee_mutates_arg: Callable[[ast.Call], AbstractSet[int] | None] | None = None,
+) -> frozenset[str]:
+    """Collect every variable assigned, bound, deleted, or mutated inside ``stmts``.
+
+    Recursively walks tuple/list/starred unpacking targets (including nested
+    subscript/attribute targets), tracks ``Delete``, ``With``/``AsyncWith``,
+    ``ExceptHandler``, ``Match``, ``Import``/``ImportFrom``, ``TypeAlias``,
+    local ``def``/``class`` bindings, ``For``/``AsyncFor`` subscript/attr
+    targets, bound and unbound container-mutating method calls, optional callee
+    mutation summaries, and symmetric alias closure over ``alias_map`` plus
+    intra-body direct assignments (``b = a; b[0] = v``).
+    """
+    modified: set[str] = set()
+    mutated: set[str] = set()
+    local_alias_edges: dict[str, set[str]] = {}
+
+    def _link_alias(dst: str, src: str) -> None:
+        if dst == src:
+            return
+        local_alias_edges.setdefault(dst, set()).add(src)
+        local_alias_edges.setdefault(src, set()).add(dst)
+
+    stack: list[ast.AST] = list(stmts)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            modified.add(node.name)
+            # Decorators, annotations, and defaults execute in the enclosing scope.
+            stack.extend(node.decorator_list)
+            stack.extend(node.args.defaults)
+            stack.extend(d for d in node.args.kw_defaults if d is not None)
+            if node.returns is not None:
+                stack.append(node.returns)
+            for a in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs):
+                if a.annotation is not None:
+                    stack.append(a.annotation)
+            continue
+        if isinstance(node, ast.ClassDef):
+            modified.add(node.name)
+            stack.extend(node.decorator_list)
+            stack.extend(node.bases)
+            stack.extend(node.keywords)
+            continue
+        if isinstance(node, ast.Lambda):
+            # Defaults execute eagerly; lambda body is deferred.
+            stack.extend(node.args.defaults)
+            stack.extend(d for d in node.args.kw_defaults if d is not None)
+            continue
+
+        if isinstance(node, ast.Assign):
+            rhs_root = _root_name(node.value) if isinstance(node.value, (ast.Name, ast.Subscript, ast.Attribute)) else None
+            for tgt in node.targets:
+                _add_modified_target(tgt, modified, mutated_out=mutated)
+                if isinstance(tgt, ast.Name) and rhs_root is not None:
+                    _link_alias(tgt.id, rhs_root)
+        elif isinstance(node, ast.AugAssign):
+            _add_modified_target(node.target, modified, mutated_out=mutated)
+            root = _root_name(node.target)
+            if root is not None:
+                mutated.add(root)
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            _add_modified_target(node.target, modified, mutated_out=mutated)
+            if isinstance(node.target, ast.Name):
+                rhs_root = _root_name(node.value)
+                if rhs_root is not None:
+                    _link_alias(node.target.id, rhs_root)
+        elif isinstance(node, ast.NamedExpr):
+            modified.add(node.target.id)
+            rhs_root = _root_name(node.value)
+            if rhs_root is not None:
+                _link_alias(node.target.id, rhs_root)
+        elif isinstance(node, (ast.For, ast.AsyncFor)):
+            _add_modified_target(node.target, modified, mutated_out=mutated)
+        elif isinstance(node, ast.Delete):
+            for tgt in node.targets:
+                _add_modified_target(tgt, modified, mutated_out=mutated)
+                if isinstance(tgt, ast.Name):
+                    mutated.add(tgt.id)
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                if item.optional_vars is not None:
+                    _add_modified_target(item.optional_vars, modified, mutated_out=mutated)
+                    if isinstance(item.optional_vars, ast.Name):
+                        ctx_root = _root_name(item.context_expr)
+                        if ctx_root is not None:
+                            _link_alias(item.optional_vars.id, ctx_root)
+        elif isinstance(node, ast.ExceptHandler):
+            if node.name is not None:
+                modified.add(node.name)
+        elif isinstance(node, ast.Match):
+            for case in node.cases:
+                for pname, _ in collect_pattern_names(case.pattern):
+                    modified.add(pname)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                if alias.name == "*":
+                    continue
+                bound = alias.asname or alias.name.split(".", 1)[0]
+                modified.add(bound)
+        elif isinstance(node, ast.TypeAlias):
+            if isinstance(node.name, ast.Name):
+                modified.add(node.name.id)
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Attribute) and node.func.attr in MUTATING_CONTAINER_METHODS:
+                if _is_unbound_container_mutator(node):
+                    if node.args:
+                        arg_root = _root_name(node.args[0])
+                        if arg_root is not None:
+                            modified.add(arg_root)
+                            mutated.add(arg_root)
+                else:
+                    root = _root_name(node.func.value)
+                    if root is not None:
+                        modified.add(root)
+                        mutated.add(root)
+            if callee_mutates_arg is not None:
+                mut_idxs = callee_mutates_arg(node)
+                if mut_idxs is None:
+                    # Unknown/conservative callee: any passed root may be mutated.
+                    for arg in node.args:
+                        r = _root_name(arg.value if isinstance(arg, ast.Starred) else arg)
+                        if r is not None:
+                            modified.add(r)
+                            mutated.add(r)
+                    for kw in node.keywords:
+                        r = _root_name(kw.value)
+                        if r is not None:
+                            modified.add(r)
+                            mutated.add(r)
+                else:
+                    for idx in mut_idxs:
+                        if 0 <= idx < len(node.args):
+                            arg = node.args[idx]
+                            r = _root_name(arg.value if isinstance(arg, ast.Starred) else arg)
+                            if r is not None:
+                                modified.add(r)
+                                mutated.add(r)
+
+        stack.extend(ast.iter_child_nodes(node))
+
+    # Propagate container mutations across intra-body direct alias edges.
+    if mutated and local_alias_edges:
+        work = list(mutated)
+        seen_mut = set(mutated)
+        while work:
+            cur = work.pop()
+            for nbr in local_alias_edges.get(cur, ()):
+                if nbr not in seen_mut:
+                    seen_mut.add(nbr)
+                    modified.add(nbr)
+                    mutated.add(nbr)
+                    work.append(nbr)
+
+    # Close over caller-provided alias origins: if any mutated variable shares
+    # an origin root with another live variable, mark that alias modified too.
+    if alias_map and mutated:
+        changed = True
+        while changed:
+            changed = False
+            dirty_origins: set[str] = set()
+            for m in mutated:
+                dirty_origins.update(alias_map.get(m, ()))
+                dirty_origins.add(m)
+            for var, origins in alias_map.items():
+                if var not in mutated and (origins & dirty_origins):
+                    mutated.add(var)
+                    modified.add(var)
+                    changed = True
+
+    return frozenset(modified)
+
+
+# ---------------------------------------------------------------------------
+# Mutable CFG builder structures
+# ---------------------------------------------------------------------------
+
+
 class _MutableBlock:
+    __slots__ = ("id", "label", "instrs", "preds", "succs", "edges")
+
     def __init__(self, bid: int, label: str) -> None:
         self.id = bid
         self.label = label
         self.instrs: list[IRInstr] = []
         self.preds: list[int] = []
         self.succs: list[int] = []
+        self.edges: list[CFGEdge] = []
 
     def is_terminated(self) -> bool:
-        return bool(self.instrs) and isinstance(
-            self.instrs[-1], (ReturnInstr, RaiseInstr, BranchInstr, JumpInstr)
+        return bool(self.instrs) and isinstance(self.instrs[-1], TERMINATOR_TYPES)
+
+
+@dataclass
+class _LoopContext:
+    hdr_bb: _MutableBlock
+    exit_bb: _MutableBlock
+    cleanup_depth: int
+    continue_edges: list[tuple[int, dict[str, SSAVar]]] = field(default_factory=list)
+    break_edges: list[tuple[int, dict[str, SSAVar]]] = field(default_factory=list)
+
+
+@dataclass
+class _WithCleanup:
+    with_id: int
+    item: ast.withitem
+    is_async: bool
+    location: SourceLocation
+
+
+@dataclass
+class _FinallyCleanup:
+    try_id: int
+    finalbody: list[ast.stmt]
+    location: SourceLocation
+    outer_handlers: tuple[_MutableBlock, ...]
+
+
+_CleanupFrame = _WithCleanup | _FinallyCleanup
+
+
+def _replace_ssa_var_in_instr(ins: IRInstr, old_to_new: Mapping[SSAVar, SSAVar]) -> IRInstr:
+    """Remap ``SSAVar`` occurrences in ``reads`` / ``incoming`` / ``prev_var``."""
+    if not old_to_new:
+        return ins
+
+    def _sub(v: SSAVar) -> SSAVar:
+        return old_to_new.get(v, v)
+
+    def _sub_tuple(vs: tuple[SSAVar, ...]) -> tuple[SSAVar, ...]:
+        return tuple(_sub(v) for v in vs)
+
+    if isinstance(ins, PhiInstr):
+        return PhiInstr(
+            target=ins.target,
+            incoming=tuple((p, _sub(v)) for p, v in ins.incoming),
+            location=ins.location,
+            scope_id=ins.scope_id,
         )
+    if isinstance(ins, AssignInstr):
+        return AssignInstr(
+            target=ins.target,
+            expr=ins.expr,
+            location=ins.location,
+            reads=_sub_tuple(ins.reads),
+            annotation=ins.annotation,
+            is_ann_only=ins.is_ann_only,
+            is_synthetic=ins.is_synthetic,
+            scope_id=ins.scope_id,
+        )
+    if isinstance(ins, UnpackAssignInstr):
+        return UnpackAssignInstr(
+            target=ins.target,
+            expr=ins.expr,
+            location=ins.location,
+            reads=_sub_tuple(ins.reads),
+            defined_vars=ins.defined_vars,
+            mutated_roots=ins.mutated_roots,
+            scope_id=ins.scope_id,
+        )
+    if isinstance(ins, AugAssignInstr):
+        return AugAssignInstr(
+            target_ast=ins.target_ast,
+            target_var=ins.target_var,
+            target_root=ins.target_root,
+            op=ins.op,
+            value=ins.value,
+            location=ins.location,
+            prev_var=_sub(ins.prev_var) if ins.prev_var is not None else None,
+            reads=_sub_tuple(ins.reads),
+            scope_id=ins.scope_id,
+        )
+    if isinstance(ins, IndexSetInstr):
+        return IndexSetInstr(
+            container=ins.container,
+            target_ast=ins.target_ast,
+            index_chain=ins.index_chain,
+            value=ins.value,
+            location=ins.location,
+            reads=_sub_tuple(ins.reads),
+            scope_id=ins.scope_id,
+        )
+    if isinstance(ins, AttrSetInstr):
+        return AttrSetInstr(
+            obj_root=ins.obj_root,
+            target_ast=ins.target_ast,
+            attr=ins.attr,
+            value=ins.value,
+            location=ins.location,
+            reads=_sub_tuple(ins.reads),
+            scope_id=ins.scope_id,
+        )
+    if isinstance(ins, DeleteInstr):
+        return DeleteInstr(
+            targets=ins.targets,
+            deleted_names=ins.deleted_names,
+            mutated_roots=ins.mutated_roots,
+            location=ins.location,
+            reads=_sub_tuple(ins.reads),
+            scope_id=ins.scope_id,
+        )
+    if isinstance(ins, ForIterStepInstr):
+        return ForIterStepInstr(
+            target=ins.target,
+            iter_expr=ins.iter_expr,
+            is_async=ins.is_async,
+            loop_node_id=ins.loop_node_id,
+            location=ins.location,
+            reads=_sub_tuple(ins.reads),
+            defined_vars=ins.defined_vars,
+            mutated_roots=ins.mutated_roots,
+            scope_id=ins.scope_id,
+        )
+    if isinstance(ins, ExprInstr):
+        return ExprInstr(ins.expr, ins.location, _sub_tuple(ins.reads), ins.scope_id)
+    if isinstance(ins, AssertInstr):
+        return AssertInstr(ins.test, ins.msg, ins.location, _sub_tuple(ins.reads), ins.scope_id)
+    if isinstance(ins, WithEnterInstr):
+        return WithEnterInstr(
+            ins.context_expr,
+            ins.optional_var,
+            ins.is_async,
+            ins.with_id,
+            ins.location,
+            _sub_tuple(ins.reads),
+            ins.defined_vars,
+            ins.mutated_roots,
+            ins.scope_id,
+        )
+    if isinstance(ins, WithExitInstr):
+        return WithExitInstr(
+            ins.context_expr,
+            ins.is_async,
+            ins.with_id,
+            ins.is_exceptional,
+            ins.location,
+            _sub_tuple(ins.reads),
+            ins.scope_id,
+        )
+    if isinstance(ins, ExceptMatchInstr):
+        return ExceptMatchInstr(
+            ins.try_id,
+            ins.exc_type,
+            ins.alias_var,
+            ins.is_star,
+            ins.location,
+            _sub_tuple(ins.reads),
+            ins.scope_id,
+        )
+    if isinstance(ins, ReturnInstr):
+        return ReturnInstr(
+            ins.value, ins.location, _sub_tuple(ins.reads), ins.is_implicit, ins.scope_id
+        )
+    if isinstance(ins, RaiseInstr):
+        return RaiseInstr(
+            ins.exc,
+            ins.location,
+            ins.cause,
+            _sub_tuple(ins.reads),
+            ins.is_finally_reraise,
+            ins.scope_id,
+        )
+    if isinstance(ins, BranchInstr):
+        return BranchInstr(
+            ins.cond, ins.true_bb, ins.false_bb, ins.location, _sub_tuple(ins.reads), ins.scope_id
+        )
+    if isinstance(ins, MatchCaseInstr):
+        return MatchCaseInstr(
+            ins.subject,
+            ins.pattern,
+            ins.guard,
+            ins.bound_vars,
+            ins.true_bb,
+            ins.false_bb,
+            ins.location,
+            _sub_tuple(ins.reads),
+            ins.scope_id,
+        )
+    return ins
+
+
+def _is_const_neg_one(node: ast.expr) -> bool:
+    return (
+        isinstance(node, ast.UnaryOp)
+        and isinstance(node.op, ast.USub)
+        and isinstance(node.operand, ast.Constant)
+        and type(node.operand.value) is int
+        and node.operand.value == 1
+    ) or (isinstance(node, ast.Constant) and type(node.value) is int and node.value == -1)
+
+
+def _is_unsized_expr(node: ast.expr, canonical_call: str | None) -> bool:
+    if isinstance(node, ast.GeneratorExp):
+        return True
+    if canonical_call in _UNSIZED_ITERATOR_CALLS:
+        return True
+    return False
 
 
 class _SSABuilder:
@@ -126,155 +574,921 @@ class _SSABuilder:
         self.fn = fn
         self.mod = mod
         self.mem = mem
+        self._fn_scope_id = id(fn.node)
         self._next_bb = 0
+        self._next_with_id = 0
+        self._next_try_id = 0
+        self._next_temp = 0
         self._versions: dict[str, int] = {}
         self._blocks: dict[int, _MutableBlock] = {}
         self._loops: list[LoopIR] = []
+        self._trys: list[TryIR] = []
+        self._local_names: set[str] = set()
+        self._cleanups: list[_CleanupFrame] = []
+        self._active_handlers: list[tuple[_MutableBlock, ...]] = []
+        self._finally_inline_depth = 0
         self.param_types: dict[str, StaticType] = {}
         args = fn.node.args
         for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs):
             self.param_types[arg.arg] = parse_type_annotation(arg.annotation)
+            self._local_names.add(arg.arg)
+        if args.vararg is not None:
+            self.param_types[args.vararg.arg] = parse_type_annotation(args.vararg.annotation)
+            self._local_names.add(args.vararg.arg)
+        if args.kwarg is not None:
+            self.param_types[args.kwarg.arg] = parse_type_annotation(args.kwarg.annotation)
+            self._local_names.add(args.kwarg.arg)
         self.return_type = parse_type_annotation(fn.node.returns)
 
     def _loc(self, node: ast.AST) -> SourceLocation:
         return SourceLocation.from_node(self.fn.filename, node)
 
-    def _new_block(self, label: str) -> _MutableBlock:
+    def _new_block(self, label: str, *, wire_handlers: bool = True) -> _MutableBlock:
         bb = _MutableBlock(self._next_bb, label)
         self._next_bb += 1
         self._blocks[bb.id] = bb
+        if wire_handlers and self._active_handlers:
+            for hbb in self._active_handlers[-1]:
+                self._connect(bb, hbb, EdgeKind.EXCEPTION)
         return bb
 
     def _fresh_var(self, name: str, typ: StaticType | None = None) -> SSAVar:
         ver = self._versions.get(name, 0)
         self._versions[name] = ver + 1
-        return SSAVar(name=name, version=ver, typ=typ or self.param_types.get(name, UnknownType()))
+        self._local_names.add(name)
+        return SSAVar(
+            name=name,
+            version=ver,
+            typ=typ if typ is not None else self.param_types.get(name, UnknownType()),
+        )
 
-    def _connect(self, src: _MutableBlock, dst: _MutableBlock) -> None:
+    def _fresh_temp_name(self, prefix: str) -> str:
+        name = f"__{prefix}_{self._next_temp}"
+        self._next_temp += 1
+        self._local_names.add(name)
+        return name
+
+    def _connect(
+        self,
+        src: _MutableBlock,
+        dst: _MutableBlock,
+        kind: EdgeKind = EdgeKind.NORMAL,
+    ) -> None:
         if dst.id not in src.succs:
             src.succs.append(dst.id)
         if src.id not in dst.preds:
             dst.preds.append(src.id)
+        edge = CFGEdge(src=src.id, dst=dst.id, kind=kind)
+        if edge not in src.edges:
+            src.edges.append(edge)
 
-    def _emit_expr_ghosts(self, expr: ast.AST, bb: _MutableBlock) -> None:
-        """Emit ghost ``__ticks`` and ``__bytes_allocated`` instructions for ``expr``."""
-        loc = self._loc(expr)
-        bb.instrs.append(GhostTick(cost_expr="1", units=1, location=loc))
-        scope = self.mod.scope
-        fn_scope_id = id(self.fn.node)
-        for node in ast.walk(expr):
-            if isinstance(node, ast.List):
+    def _reads_for(self, *nodes: ast.AST | None, env: Mapping[str, SSAVar]) -> tuple[SSAVar, ...]:
+        out: list[SSAVar] = []
+        seen: set[str] = set()
+        for node in nodes:
+            if node is None:
+                continue
+            for name in collect_free_reads(node):
+                if name not in seen and name in env:
+                    seen.add(name)
+                    out.append(env[name])
+        return tuple(out)
+
+    def _infer_expr_type(self, expr: ast.expr, env: Mapping[str, SSAVar]) -> StaticType:
+        if isinstance(expr, ast.Name):
+            sv = env.get(expr.id)
+            if sv is not None and not isinstance(sv.typ, UnknownType):
+                return sv.typ
+            if expr.id in self.param_types:
+                return self.param_types[expr.id]
+            return UnknownType()
+        if isinstance(expr, ast.Constant):
+            if isinstance(expr.value, str):
+                return STR_T
+            if isinstance(expr.value, bytes):
+                return BYTES_T
+            return UnknownType()
+        if isinstance(expr, (ast.List, ast.ListComp)):
+            return ListType(UnknownType())
+        if isinstance(expr, ast.Tuple):
+            return TupleType((), homogeneous=False)
+        if isinstance(expr, (ast.Set, ast.SetComp)):
+            return SetType(UnknownType())
+        if isinstance(expr, (ast.Dict, ast.DictComp)):
+            return DictType(UnknownType(), UnknownType())
+        if isinstance(expr, ast.JoinedStr):
+            return STR_T
+        if isinstance(expr, ast.Call) and self.mod.scope is not None:
+            ref = self.mod.scope.resolve_call(expr.func, self._fn_scope_id)
+            if ref.canonical == "builtins.set":
+                return SetType(UnknownType())
+            if ref.canonical == "builtins.frozenset":
+                return FrozenSetType(UnknownType())
+            if ref.canonical == "builtins.dict":
+                return DictType(UnknownType(), UnknownType())
+            if ref.canonical == "builtins.list":
+                return ListType(UnknownType())
+            if ref.canonical == "builtins.tuple":
+                return TupleType((), homogeneous=False)
+            if ref.canonical == "builtins.str":
+                return STR_T
+            if ref.canonical == "builtins.bytes":
+                return BYTES_T
+        return UnknownType()
+
+    def _emit_len_count(self, src_arg: ast.expr | None, scope_id: int) -> tuple[ast.expr | None, bool]:
+        if src_arg is None:
+            return (ast.Constant(value=0), False)
+        canon: str | None = None
+        if isinstance(src_arg, ast.Call) and self.mod.scope is not None:
+            canon = self.mod.scope.resolve_call(src_arg.func, scope_id).canonical
+        if _is_unsized_expr(src_arg, canon):
+            return (None, True)
+        return (
+            ast.Call(func=ast.Name(id="len", ctx=ast.Load()), args=[src_arg], keywords=[]),
+            False,
+        )
+
+    def _emit_expr_ghosts(
+        self,
+        expr: ast.expr,
+        bb: _MutableBlock,
+        env: Mapping[str, SSAVar],
+        *,
+        scope_id: int | None = None,
+    ) -> None:
+        """Emit ghost ``__ticks`` and ``__bytes_allocated`` honoring lazy evaluation."""
+        sid = self._fn_scope_id if scope_id is None else scope_id
+        bb.instrs.append(GhostTick(cost_expr="1", units=1, location=self._loc(expr)))
+        self._walk_expr_ghosts(expr, bb, env, sid, conditional=False)
+
+    def _walk_expr_ghosts(
+        self,
+        node: ast.AST,
+        bb: _MutableBlock,
+        env: Mapping[str, SSAVar],
+        scope_id: int,
+        *,
+        conditional: bool,
+    ) -> None:
+        if isinstance(node, ast.Lambda):
+            # Defaults evaluate eagerly; lambda body executes only when invoked.
+            for d in node.args.defaults:
+                self._walk_expr_ghosts(d, bb, env, scope_id, conditional=conditional)
+            for d in node.args.kw_defaults:
+                if d is not None:
+                    self._walk_expr_ghosts(d, bb, env, scope_id, conditional=conditional)
+            return
+
+        if isinstance(node, ast.IfExp):
+            self._walk_expr_ghosts(node.test, bb, env, scope_id, conditional=conditional)
+            self._walk_expr_ghosts(node.body, bb, env, scope_id, conditional=True)
+            self._walk_expr_ghosts(node.orelse, bb, env, scope_id, conditional=True)
+            return
+
+        if isinstance(node, ast.BoolOp):
+            for idx, val in enumerate(node.values):
+                self._walk_expr_ghosts(val, bb, env, scope_id, conditional=(conditional or idx > 0))
+            return
+
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp)):
+            child_scope = id(node)
+            for idx, gen in enumerate(node.generators):
+                self._walk_expr_ghosts(
+                    gen.iter,
+                    bb,
+                    env,
+                    scope_id if idx == 0 else child_scope,
+                    conditional=(conditional or idx > 0),
+                )
+                for cond in gen.ifs:
+                    self._walk_expr_ghosts(cond, bb, env, child_scope, conditional=True)
+            if isinstance(node, ast.DictComp):
+                self._walk_expr_ghosts(node.key, bb, env, child_scope, conditional=True)
+                self._walk_expr_ghosts(node.value, bb, env, child_scope, conditional=True)
+            else:
+                self._walk_expr_ghosts(node.elt, bb, env, child_scope, conditional=True)
+
+            if len(node.generators) == 1:
+                cnt, is_unk = self._emit_len_count(node.generators[0].iter, scope_id)
+                size_expr: ast.expr | None = node.generators[0].iter
+            else:
+                cnt, is_unk = (None, True)
+                size_expr = None
+            bb.instrs.append(
+                GhostTick(
+                    cost_expr="n" if not is_unk else "unknown",
+                    units=1,
+                    location=self._loc(node),
+                    size_expr=size_expr,
+                    is_conditional=conditional,
+                    is_unknown=is_unk,
+                )
+            )
+            if isinstance(node, ast.ListComp):
                 bb.instrs.append(
                     GhostAlloc(
-                        kind="list",
+                        kind="list_comp",
                         base_bytes=self.mem.list_header_bytes,
-                        per_item_bytes=self.mem.list_slot_bytes,
-                        count_expr=ast.Constant(value=len(node.elts)),
+                        per_item_bytes=self.mem.list_append_slot_bytes,
+                        count_expr=cnt,
                         location=self._loc(node),
+                        is_conditional=conditional,
+                        is_unknown=is_unk,
                     )
                 )
-            elif isinstance(node, ast.Tuple):
+            elif isinstance(node, ast.SetComp):
                 bb.instrs.append(
                     GhostAlloc(
-                        kind="tuple",
-                        base_bytes=self.mem.tuple_header_bytes,
-                        per_item_bytes=self.mem.tuple_slot_bytes,
-                        count_expr=ast.Constant(value=len(node.elts)),
-                        location=self._loc(node),
-                    )
-                )
-            elif isinstance(node, ast.Dict):
-                bb.instrs.append(
-                    GhostAlloc(
-                        kind="dict",
-                        base_bytes=self.mem.dict_header_bytes,
-                        per_item_bytes=self.mem.dict_entry_bytes,
-                        count_expr=ast.Constant(value=len(node.keys)),
-                        location=self._loc(node),
-                    )
-                )
-            elif isinstance(node, ast.Set):
-                bb.instrs.append(
-                    GhostAlloc(
-                        kind="set",
+                        kind="set_comp",
                         base_bytes=self.mem.set_header_bytes,
                         per_item_bytes=self.mem.set_entry_bytes,
-                        count_expr=ast.Constant(value=len(node.elts)),
+                        count_expr=cnt,
                         location=self._loc(node),
+                        is_conditional=conditional,
+                        is_unknown=is_unk,
                     )
                 )
-            elif isinstance(node, ast.Call) and scope is not None:
-                ref = scope.resolve_call(node.func, fn_scope_id)
-                prim_cost = lookup_primitive_cost(ref.canonical)
-                if prim_cost is not None:
-                    bb.instrs.append(
-                        GhostTick(
-                            cost_expr=prim_cost.format_inner(),
-                            units=1,
-                            location=self._loc(node),
-                        )
-                    )
-                if ref.canonical in ("list.append", "builtins.list.append"):
-                    bb.instrs.append(
-                        GhostAlloc(
-                            kind="list_append",
-                            base_bytes=0,
-                            per_item_bytes=self.mem.list_slot_bytes,
-                            count_expr=ast.Constant(value=1),
-                            location=self._loc(node),
-                        )
-                    )
-                elif ref.canonical in ("builtins.list", "list.copy", "builtins.list.copy"):
-                    src_arg = node.args[0] if node.args else (
-                        node.func.value if isinstance(node.func, ast.Attribute) else None
-                    )
-                    cnt = ast.Call(func=ast.Name(id="len", ctx=ast.Load()), args=[src_arg], keywords=[]) if src_arg is not None else ast.Constant(value=0)
-                    bb.instrs.append(
-                        GhostAlloc(
-                            kind="list_copy",
-                            base_bytes=self.mem.list_header_bytes,
-                            per_item_bytes=self.mem.list_slot_bytes,
-                            count_expr=cnt,
-                            location=self._loc(node),
-                        )
-                    )
-                elif ref.canonical in ("set.add", "builtins.set.add"):
-                    bb.instrs.append(
-                        GhostAlloc(
-                            kind="set_add",
-                            base_bytes=0,
-                            per_item_bytes=self.mem.set_entry_bytes,
-                            count_expr=ast.Constant(value=1),
-                            location=self._loc(node),
-                        )
-                    )
-            elif isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Slice):
+            else:
                 bb.instrs.append(
                     GhostAlloc(
-                        kind="slice",
-                        base_bytes=self.mem.list_header_bytes,
-                        per_item_bytes=self.mem.list_slot_bytes,
-                        count_expr=ast.Call(
-                            func=ast.Name(id="len", ctx=ast.Load()),
-                            args=[node.value],
-                            keywords=[],
-                        ),
+                        kind="dict_comp",
+                        base_bytes=self.mem.dict_header_bytes,
+                        per_item_bytes=self.mem.dict_entry_bytes,
+                        count_expr=cnt,
                         location=self._loc(node),
+                        is_conditional=conditional,
+                        is_unknown=is_unk,
                     )
                 )
-            elif isinstance(node, ast.Compare):
-                for op in node.ops:
-                    if isinstance(op, (ast.In, ast.NotIn)):
+            return
+
+        if isinstance(node, ast.GeneratorExp):
+            # Only the first generator iterable is evaluated eagerly on creation.
+            if node.generators:
+                self._walk_expr_ghosts(
+                    node.generators[0].iter, bb, env, scope_id, conditional=conditional
+                )
+            bb.instrs.append(
+                GhostAlloc(
+                    kind="genexpr",
+                    base_bytes=self.mem.base_frame_bytes,
+                    per_item_bytes=0,
+                    count_expr=ast.Constant(value=0),
+                    location=self._loc(node),
+                    is_conditional=conditional,
+                )
+            )
+            return
+
+        if isinstance(node, ast.List):
+            has_starred = any(isinstance(e, ast.Starred) for e in node.elts)
+            bb.instrs.append(
+                GhostAlloc(
+                    kind="list",
+                    base_bytes=self.mem.list_header_bytes,
+                    per_item_bytes=self.mem.list_slot_bytes,
+                    count_expr=None if has_starred else ast.Constant(value=len(node.elts)),
+                    location=self._loc(node),
+                    is_conditional=conditional,
+                    is_unknown=has_starred,
+                )
+            )
+        elif isinstance(node, ast.Tuple):
+            has_starred = any(isinstance(e, ast.Starred) for e in node.elts)
+            bb.instrs.append(
+                GhostAlloc(
+                    kind="tuple",
+                    base_bytes=self.mem.tuple_header_bytes,
+                    per_item_bytes=self.mem.tuple_slot_bytes,
+                    count_expr=None if has_starred else ast.Constant(value=len(node.elts)),
+                    location=self._loc(node),
+                    is_conditional=conditional,
+                    is_unknown=has_starred,
+                )
+            )
+        elif isinstance(node, ast.Dict):
+            has_unpack = any(k is None for k in node.keys)
+            n_entries = len(node.keys)
+            base = self.mem.dict_empty_bytes if (n_entries == 0 and not has_unpack) else self.mem.dict_header_bytes
+            bb.instrs.append(
+                GhostAlloc(
+                    kind="dict",
+                    base_bytes=base,
+                    per_item_bytes=self.mem.dict_entry_bytes,
+                    count_expr=None if has_unpack else ast.Constant(value=n_entries),
+                    location=self._loc(node),
+                    is_conditional=conditional,
+                    is_unknown=has_unpack,
+                )
+            )
+        elif isinstance(node, ast.Set):
+            has_starred = any(isinstance(e, ast.Starred) for e in node.elts)
+            bb.instrs.append(
+                GhostAlloc(
+                    kind="set",
+                    base_bytes=self.mem.set_header_bytes,
+                    per_item_bytes=self.mem.set_entry_bytes,
+                    count_expr=None if has_starred else ast.Constant(value=len(node.elts)),
+                    location=self._loc(node),
+                    is_conditional=conditional,
+                    is_unknown=has_starred,
+                )
+            )
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult):
+            lt = self._infer_expr_type(node.left, env)
+            rt = self._infer_expr_type(node.right, env)
+            seq_t: StaticType | None = None
+            rep_expr: ast.expr | None = None
+            if isinstance(lt, (ListType, TupleType, StrType, BytesType)):
+                seq_t, rep_expr = lt, node.right
+            elif isinstance(rt, (ListType, TupleType, StrType, BytesType)):
+                seq_t, rep_expr = rt, node.left
+            if seq_t is not None:
+                kind, base_b, item_b = self._seq_alloc_params(seq_t, suffix="repeat")
+                bb.instrs.append(
+                    GhostTick(
+                        cost_expr="n",
+                        units=1,
+                        location=self._loc(node),
+                        size_expr=rep_expr,
+                        is_conditional=conditional,
+                    )
+                )
+                bb.instrs.append(
+                    GhostAlloc(
+                        kind=kind,
+                        base_bytes=base_b,
+                        per_item_bytes=item_b,
+                        count_expr=rep_expr,
+                        location=self._loc(node),
+                        is_conditional=conditional,
+                    )
+                )
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            lt = self._infer_expr_type(node.left, env)
+            rt = self._infer_expr_type(node.right, env)
+            seq_t = lt if isinstance(lt, (ListType, TupleType, StrType, BytesType)) else (
+                rt if isinstance(rt, (ListType, TupleType, StrType, BytesType)) else None
+            )
+            if seq_t is not None:
+                kind, base_b, item_b = self._seq_alloc_params(seq_t, suffix="concat")
+                sum_len = ast.BinOp(
+                    left=ast.Call(func=ast.Name(id="len", ctx=ast.Load()), args=[node.left], keywords=[]),
+                    op=ast.Add(),
+                    right=ast.Call(func=ast.Name(id="len", ctx=ast.Load()), args=[node.right], keywords=[]),
+                )
+                bb.instrs.append(
+                    GhostTick(
+                        cost_expr="n",
+                        units=1,
+                        location=self._loc(node),
+                        size_expr=sum_len,
+                        is_conditional=conditional,
+                    )
+                )
+                bb.instrs.append(
+                    GhostAlloc(
+                        kind=kind,
+                        base_bytes=base_b,
+                        per_item_bytes=item_b,
+                        count_expr=sum_len,
+                        location=self._loc(node),
+                        is_conditional=conditional,
+                    )
+                )
+        elif isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Slice):
+            seq_t = self._infer_expr_type(node.value, env)
+            _, base_b, item_b = self._seq_alloc_params(seq_t, suffix="slice")
+            cnt, is_unk = self._emit_len_count(node.value, scope_id)
+            bb.instrs.append(
+                GhostTick(
+                    cost_expr="n",
+                    units=1,
+                    location=self._loc(node),
+                    size_expr=node.value,
+                    is_conditional=conditional,
+                )
+            )
+            bb.instrs.append(
+                GhostAlloc(
+                    kind="slice",
+                    base_bytes=base_b,
+                    per_item_bytes=item_b,
+                    count_expr=cnt,
+                    location=self._loc(node),
+                    is_conditional=conditional,
+                    is_unknown=is_unk,
+                )
+            )
+        elif isinstance(node, ast.Compare):
+            for op, comp in zip(node.ops, node.comparators):
+                if isinstance(op, (ast.In, ast.NotIn)):
+                    ct = self._infer_expr_type(comp, env)
+                    if isinstance(ct, (SetType, FrozenSetType, DictType, MappingType)):
                         bb.instrs.append(
-                            GhostTick(cost_expr="n", units=1, location=self._loc(node))
+                            GhostTick(
+                                cost_expr="1",
+                                units=1,
+                                location=self._loc(node),
+                                is_conditional=conditional,
+                            )
                         )
+                    else:
+                        bb.instrs.append(
+                            GhostTick(
+                                cost_expr="n",
+                                units=1,
+                                location=self._loc(node),
+                                size_expr=comp,
+                                is_conditional=conditional,
+                            )
+                        )
+        elif isinstance(node, ast.Call) and self.mod.scope is not None:
+            self._emit_call_ghosts(node, bb, env, scope_id, conditional=conditional)
+
+        for child in ast.iter_child_nodes(node):
+            self._walk_expr_ghosts(child, bb, env, scope_id, conditional=conditional)
+
+    def _seq_alloc_params(self, typ: StaticType, *, suffix: str) -> tuple[str, int, int]:
+        if isinstance(typ, StrType):
+            return (f"str_{suffix}", self.mem.str_header_bytes, self.mem.str_char_bytes)
+        if isinstance(typ, BytesType):
+            return (f"bytes_{suffix}", self.mem.bytes_header_bytes, 1)
+        if isinstance(typ, TupleType):
+            return (f"tuple_{suffix}", self.mem.tuple_header_bytes, self.mem.tuple_slot_bytes)
+        return (f"list_{suffix}", self.mem.list_header_bytes, self.mem.list_slot_bytes)
+
+    def _emit_call_ghosts(
+        self,
+        node: ast.Call,
+        bb: _MutableBlock,
+        env: Mapping[str, SSAVar],
+        scope_id: int,
+        *,
+        conditional: bool,
+    ) -> None:
+        assert self.mod.scope is not None
+        ref = self.mod.scope.resolve_call(node.func, scope_id)
+        canon = ref.canonical
+        if not canon:
+            return
+        spec = lookup_primitive_cost_spec(canon)
+        loc = self._loc(node)
+        if spec is not None:
+            has_callback = any(kw.arg in spec.callback_kwargs for kw in node.keywords if kw.arg)
+            if has_callback or spec.bound is None:
+                bb.instrs.append(
+                    GhostTick(
+                        cost_expr="unknown",
+                        units=1,
+                        location=loc,
+                        canonical_callee=canon,
+                        is_conditional=conditional,
+                        is_unknown=True,
+                    )
+                )
+            elif spec.size_source == "pop_method":
+                is_tail = (not node.args and not node.keywords) or (
+                    len(node.args) == 1 and not node.keywords and _is_const_neg_one(node.args[0])
+                )
+                recv = node.func.value if isinstance(node.func, ast.Attribute) else None
+                bb.instrs.append(
+                    GhostTick(
+                        cost_expr="1" if is_tail else "n",
+                        units=1,
+                        location=loc,
+                        size_expr=None if is_tail else recv,
+                        canonical_callee=canon,
+                        is_conditional=conditional,
+                    )
+                )
+            elif spec.size_source == "arg0_or_const" and len(node.args) >= 2:
+                bb.instrs.append(
+                    GhostTick(
+                        cost_expr="1",
+                        units=1,
+                        location=loc,
+                        canonical_callee=canon,
+                        is_conditional=conditional,
+                    )
+                )
+            elif spec.size_source in ("self_times_arg1", "self_times_arg0"):
+                bb.instrs.append(
+                    GhostTick(
+                        cost_expr="n^2",
+                        units=1,
+                        location=loc,
+                        size_expr=node.func.value if isinstance(node.func, ast.Attribute) else None,
+                        canonical_callee=canon,
+                        is_conditional=conditional,
+                    )
+                )
+            else:
+                size_expr: ast.expr | None = None
+                if spec.size_source == "self" and isinstance(node.func, ast.Attribute):
+                    size_expr = node.func.value
+                elif spec.size_source in ("arg0", "arg0_or_const") and node.args:
+                    size_expr = node.args[0]
+                bb.instrs.append(
+                    GhostTick(
+                        cost_expr=spec.bound.format_inner(),
+                        units=1,
+                        location=loc,
+                        size_expr=size_expr,
+                        canonical_callee=canon,
+                        is_conditional=conditional,
+                    )
+                )
+
+        short = canon.removeprefix("builtins.")
+        if short == "list.append":
+            bb.instrs.append(
+                GhostAlloc(
+                    kind="list_append",
+                    base_bytes=0,
+                    per_item_bytes=self.mem.list_append_slot_bytes,
+                    count_expr=ast.Constant(value=1),
+                    location=loc,
+                    is_conditional=conditional,
+                )
+            )
+        elif short == "list.extend":
+            src = node.args[0] if node.args else None
+            cnt, is_unk = self._emit_len_count(src, scope_id)
+            bb.instrs.append(
+                GhostAlloc(
+                    kind="list_extend",
+                    base_bytes=self.mem.list_append_overhead_bytes,
+                    per_item_bytes=self.mem.list_append_slot_bytes,
+                    count_expr=cnt,
+                    location=loc,
+                    is_conditional=conditional,
+                    is_unknown=is_unk,
+                )
+            )
+        elif short in ("list", "list.copy"):
+            src = node.args[0] if node.args else (
+                node.func.value if isinstance(node.func, ast.Attribute) else None
+            )
+            cnt, is_unk = self._emit_len_count(src, scope_id)
+            bb.instrs.append(
+                GhostAlloc(
+                    kind="list_copy",
+                    base_bytes=self.mem.list_header_bytes,
+                    per_item_bytes=self.mem.list_slot_bytes,
+                    count_expr=cnt,
+                    location=loc,
+                    is_conditional=conditional,
+                    is_unknown=is_unk,
+                )
+            )
+        elif short == "tuple":
+            src = node.args[0] if node.args else None
+            cnt, is_unk = self._emit_len_count(src, scope_id)
+            bb.instrs.append(
+                GhostAlloc(
+                    kind="tuple_copy",
+                    base_bytes=self.mem.tuple_header_bytes,
+                    per_item_bytes=self.mem.tuple_slot_bytes,
+                    count_expr=cnt,
+                    location=loc,
+                    is_conditional=conditional,
+                    is_unknown=is_unk,
+                )
+            )
+        elif short in ("dict", "dict.copy"):
+            src = node.args[0] if node.args else (
+                node.func.value if isinstance(node.func, ast.Attribute) else None
+            )
+            cnt, is_unk = self._emit_len_count(src, scope_id)
+            base = self.mem.dict_empty_bytes if (src is None and not node.keywords) else self.mem.dict_header_bytes
+            bb.instrs.append(
+                GhostAlloc(
+                    kind="dict_copy",
+                    base_bytes=base,
+                    per_item_bytes=self.mem.dict_entry_bytes,
+                    count_expr=cnt,
+                    location=loc,
+                    is_conditional=conditional,
+                    is_unknown=is_unk,
+                )
+            )
+        elif short == "dict.update":
+            src = node.args[0] if node.args else None
+            cnt, is_unk = self._emit_len_count(src, scope_id)
+            bb.instrs.append(
+                GhostAlloc(
+                    kind="dict_update",
+                    base_bytes=0,
+                    per_item_bytes=self.mem.dict_entry_bytes,
+                    count_expr=cnt,
+                    location=loc,
+                    is_conditional=conditional,
+                    is_unknown=is_unk,
+                )
+            )
+        elif short == "set.add":
+            bb.instrs.append(
+                GhostAlloc(
+                    kind="set_add",
+                    base_bytes=0,
+                    per_item_bytes=self.mem.set_entry_bytes,
+                    count_expr=ast.Constant(value=1),
+                    location=loc,
+                    is_conditional=conditional,
+                )
+            )
+        elif short in ("set", "frozenset", "set.copy", "frozenset.copy"):
+            src = node.args[0] if node.args else (
+                node.func.value if isinstance(node.func, ast.Attribute) else None
+            )
+            cnt, is_unk = self._emit_len_count(src, scope_id)
+            bb.instrs.append(
+                GhostAlloc(
+                    kind="set_copy",
+                    base_bytes=self.mem.set_header_bytes,
+                    per_item_bytes=self.mem.set_entry_bytes,
+                    count_expr=cnt,
+                    location=loc,
+                    is_conditional=conditional,
+                    is_unknown=is_unk,
+                )
+            )
+        elif short == "set.update":
+            src = node.args[0] if node.args else None
+            cnt, is_unk = self._emit_len_count(src, scope_id)
+            bb.instrs.append(
+                GhostAlloc(
+                    kind="set_update",
+                    base_bytes=0,
+                    per_item_bytes=self.mem.set_entry_bytes,
+                    count_expr=cnt,
+                    location=loc,
+                    is_conditional=conditional,
+                    is_unknown=is_unk,
+                )
+            )
+        del env  # reserved for receiver/argument type refinements
+
+    def _build_unpack_target(
+        self,
+        tgt: ast.expr,
+        env: dict[str, SSAVar],
+        defined: list[SSAVar],
+        mutated: list[str],
+    ) -> UnpackTarget:
+        if isinstance(tgt, ast.Name):
+            sv = self._fresh_var(tgt.id)
+            env[tgt.id] = sv
+            defined.append(sv)
+            return UnpackTarget(kind="name", var=sv, target_ast=tgt)
+        if isinstance(tgt, ast.Subscript):
+            root = _root_name(tgt.value)
+            if root is not None and root not in mutated:
+                mutated.append(root)
+            return UnpackTarget(kind="subscript", container=root, target_ast=tgt)
+        if isinstance(tgt, ast.Attribute):
+            root = _root_name(tgt.value)
+            if root is not None and root not in mutated:
+                mutated.append(root)
+            return UnpackTarget(kind="attr", container=root, target_ast=tgt)
+        if isinstance(tgt, ast.Starred):
+            inner = self._build_unpack_target(tgt.value, env, defined, mutated)
+            return UnpackTarget(kind="starred", target_ast=tgt, children=(inner,))
+        if isinstance(tgt, (ast.Tuple, ast.List)):
+            kids = tuple(
+                self._build_unpack_target(elt, env, defined, mutated) for elt in tgt.elts
+            )
+            return UnpackTarget(kind="sequence", target_ast=tgt, children=kids)
+        return UnpackTarget(kind="expr", target_ast=tgt)
+
+    def _emit_single_target_store(
+        self,
+        tgt: ast.expr,
+        value_expr: ast.expr,
+        rhs_reads: tuple[SSAVar, ...],
+        rhs_srcs: tuple[str, ...],
+        cur_bb: _MutableBlock,
+        cur_env: dict[str, SSAVar],
+        loc: SourceLocation,
+        *,
+        annotation: StaticType | None = None,
+    ) -> None:
+        if isinstance(tgt, ast.Name):
+            inferred = annotation if annotation is not None else self._infer_expr_type(value_expr, cur_env)
+            sv = self._fresh_var(tgt.id, inferred)
+            cur_env[tgt.id] = sv
+            cur_bb.instrs.append(
+                AssignInstr(
+                    target=sv,
+                    expr=value_expr,
+                    location=loc,
+                    reads=rhs_reads,
+                    annotation=annotation,
+                    scope_id=self._fn_scope_id,
+                )
+            )
+            cur_bb.instrs.append(GhostTaint(target=tgt.id, sources=rhs_srcs, location=loc))
+        elif isinstance(tgt, ast.Subscript):
+            root, chain = _subscript_chain(tgt)
+            reads = self._reads_for(tgt.value, *chain, value_expr, env=cur_env)
+            cur_bb.instrs.append(
+                IndexSetInstr(
+                    container=root,
+                    target_ast=tgt,
+                    index_chain=chain,
+                    value=value_expr,
+                    location=loc,
+                    reads=reads,
+                    scope_id=self._fn_scope_id,
+                )
+            )
+            if root is not None:
+                idx_srcs = tuple(
+                    n for s in chain for n in collect_free_reads(s) if n not in rhs_srcs
+                )
+                cur_bb.instrs.append(
+                    GhostTaint(
+                        target=root,
+                        sources=(root, *idx_srcs, *rhs_srcs),
+                        location=loc,
+                        is_mutation=True,
+                    )
+                )
+        elif isinstance(tgt, ast.Attribute):
+            root = _root_name(tgt.value)
+            reads = self._reads_for(tgt.value, value_expr, env=cur_env)
+            cur_bb.instrs.append(
+                AttrSetInstr(
+                    obj_root=root,
+                    target_ast=tgt,
+                    attr=tgt.attr,
+                    value=value_expr,
+                    location=loc,
+                    reads=reads,
+                    scope_id=self._fn_scope_id,
+                )
+            )
+            if root is not None:
+                cur_bb.instrs.append(
+                    GhostTaint(
+                        target=root,
+                        sources=(root, *rhs_srcs),
+                        location=loc,
+                        is_mutation=True,
+                    )
+                )
+        else:
+            # Tuple/list/starred destructuring: evaluate any subscript indices before binding.
+            tgt_reads = self._reads_for(tgt, value_expr, env=cur_env)
+            defined: list[SSAVar] = []
+            mutated: list[str] = []
+            utgt = self._build_unpack_target(tgt, cur_env, defined, mutated)
+            cur_bb.instrs.append(
+                UnpackAssignInstr(
+                    target=utgt,
+                    expr=value_expr,
+                    location=loc,
+                    reads=tgt_reads,
+                    defined_vars=tuple(defined),
+                    mutated_roots=tuple(mutated),
+                    scope_id=self._fn_scope_id,
+                )
+            )
+            for sv in defined:
+                cur_bb.instrs.append(GhostTaint(target=sv.name, sources=rhs_srcs, location=loc))
+            for mr in mutated:
+                cur_bb.instrs.append(
+                    GhostTaint(target=mr, sources=(mr, *rhs_srcs), location=loc, is_mutation=True)
+                )
+
+    def _emit_cleanups_down_to(
+        self,
+        target_depth: int,
+        cur_bb: _MutableBlock,
+        cur_env: dict[str, SSAVar],
+        loop_ctx: _LoopContext | None,
+        *,
+        is_exceptional: bool,
+        loc: SourceLocation,
+    ) -> tuple[_MutableBlock, dict[str, SSAVar]]:
+        """Emit enclosing ``with`` exits and ``finally`` blocks down to ``target_depth``."""
+        if len(self._cleanups) <= target_depth:
+            return (cur_bb, cur_env)
+        frames = list(reversed(self._cleanups[target_depth:]))
+        saved_cleanups = self._cleanups
+        self._cleanups = list(saved_cleanups[:target_depth])
+        try:
+            for idx, frame in enumerate(frames):
+                if cur_bb.is_terminated():
+                    break
+                if isinstance(frame, _WithCleanup):
+                    cur_bb.instrs.append(
+                        WithExitInstr(
+                            context_expr=frame.item.context_expr,
+                            is_async=frame.is_async,
+                            with_id=frame.with_id,
+                            is_exceptional=is_exceptional,
+                            location=frame.location,
+                            reads=self._reads_for(frame.item.context_expr, env=cur_env),
+                            scope_id=self._fn_scope_id,
+                        )
+                    )
+                else:
+                    cur_bb.instrs.append(
+                        TryPopInstr(
+                            try_id=frame.try_id,
+                            location=frame.location,
+                            scope_id=self._fn_scope_id,
+                        )
+                    )
+                    if self._finally_inline_depth >= _MAX_FINALLY_INLINE_DEPTH:
+                        cur_bb.instrs.append(
+                            UnsupportedStmtInstr(
+                                stmt_kind="Try",
+                                stmt=frame.finalbody[0],
+                                reason="Nested try/finally cleanup depth exceeds lowering bound.",
+                                location=loc,
+                                scope_id=self._fn_scope_id,
+                            )
+                        )
+                        continue
+                    # Restore remaining outer cleanups for any abrupt exit inside finalbody.
+                    outer_remaining = list(reversed(frames[idx + 1 :]))
+                    prev_cleanups = self._cleanups
+                    self._cleanups = list(saved_cleanups[:target_depth]) + outer_remaining
+                    self._finally_inline_depth += 1
+                    self._active_handlers.append(frame.outer_handlers)
+                    try:
+                        fin_bb = self._new_block(f"finally_exit_L{frame.location.line}")
+                        cur_bb.instrs.append(
+                            JumpInstr(
+                                target_bb=fin_bb.id,
+                                location=frame.location,
+                                edge_kind=EdgeKind.FINALLY,
+                                scope_id=self._fn_scope_id,
+                            )
+                        )
+                        self._connect(cur_bb, fin_bb, EdgeKind.FINALLY)
+                        cur_bb, cur_env = self._lower_stmts(
+                            frame.finalbody, fin_bb, cur_env, loop_ctx
+                        )
+                    finally:
+                        self._active_handlers.pop()
+                        self._finally_inline_depth -= 1
+                        self._cleanups = prev_cleanups
+        finally:
+            self._cleanups = saved_cleanups
+        return (cur_bb, cur_env)
+
+    def _merge_envs(
+        self,
+        join_bb: _MutableBlock,
+        preds: list[tuple[int, dict[str, SSAVar]]],
+        base_env: Mapping[str, SSAVar],
+        loc: SourceLocation,
+    ) -> dict[str, SSAVar]:
+        if not preds:
+            return dict(base_env)
+        if len(preds) == 1:
+            return dict(preds[0][1])
+        all_names = sorted({n for _, penv in preds for n in penv})
+        merged: dict[str, SSAVar] = {}
+        for vname in all_names:
+            incoming_pairs: list[tuple[int, SSAVar]] = []
+            for pid, penv in preds:
+                sv = penv.get(vname)
+                if sv is None:
+                    sv = base_env.get(vname)
+                if sv is not None:
+                    incoming_pairs.append((pid, sv))
+            if not incoming_pairs:
+                continue
+            unique_vars = {sv for _, sv in incoming_pairs}
+            if len(unique_vars) == 1:
+                merged[vname] = incoming_pairs[0][1]
+            else:
+                first_t = incoming_pairs[0][1].typ
+                phi_t = first_t if all(v.typ == first_t for _, v in incoming_pairs) else UnknownType()
+                phi_var = self._fresh_var(vname, phi_t)
+                join_bb.instrs.append(
+                    PhiInstr(
+                        target=phi_var,
+                        incoming=tuple(incoming_pairs),
+                        location=loc,
+                        scope_id=self._fn_scope_id,
+                    )
+                )
+                merged[vname] = phi_var
+        return merged
 
     def _lower_stmts(
         self,
-        stmts: list[ast.stmt],
+        stmts: Sequence[ast.stmt],
         bb: _MutableBlock,
         env: dict[str, SSAVar],
-        loop_targets: tuple[_MutableBlock, _MutableBlock] | None = None,
+        loop_ctx: _LoopContext | None = None,
     ) -> tuple[_MutableBlock, dict[str, SSAVar]]:
         cur_bb = bb
         cur_env = dict(env)
@@ -284,214 +1498,969 @@ class _SSABuilder:
                 break
             loc = self._loc(stmt)
 
+            if isinstance(stmt, ast.Pass):
+                continue
+
             if isinstance(stmt, ast.Assign):
-                self._emit_expr_ghosts(stmt.value, cur_bb)
-                srcs = _expr_var_names(stmt.value)
+                self._emit_expr_ghosts(stmt.value, cur_bb, cur_env)
+                rhs_expr: ast.expr = stmt.value
+                # Chained assignments (a = b = f()) evaluate the RHS strictly once.
+                if len(stmt.targets) > 1 and not isinstance(stmt.value, (ast.Name, ast.Constant)):
+                    tmp_name = self._fresh_temp_name("assign")
+                    tmp_var = self._fresh_var(tmp_name, self._infer_expr_type(stmt.value, cur_env))
+                    tmp_reads = self._reads_for(stmt.value, env=cur_env)
+                    cur_env[tmp_name] = tmp_var
+                    cur_bb.instrs.append(
+                        AssignInstr(
+                            target=tmp_var,
+                            expr=stmt.value,
+                            location=loc,
+                            reads=tmp_reads,
+                            is_synthetic=True,
+                            scope_id=self._fn_scope_id,
+                        )
+                    )
+                    cur_bb.instrs.append(
+                        GhostTaint(
+                            target=tmp_name,
+                            sources=collect_free_reads(stmt.value),
+                            location=loc,
+                        )
+                    )
+                    rhs_expr = ast.Name(id=tmp_name, ctx=ast.Load())
+                    ast.copy_location(rhs_expr, stmt.value)
+                rhs_reads = self._reads_for(rhs_expr, env=cur_env)
+                rhs_srcs = collect_free_reads(rhs_expr)
+                for tgt in stmt.targets:
+                    self._emit_single_target_store(
+                        tgt, rhs_expr, rhs_reads, rhs_srcs, cur_bb, cur_env, loc
+                    )
+
+            elif isinstance(stmt, ast.AnnAssign):
+                ann_t = parse_type_annotation(stmt.annotation)
+                if stmt.value is not None:
+                    self._emit_expr_ghosts(stmt.value, cur_bb, cur_env)
+                    rhs_reads = self._reads_for(stmt.value, env=cur_env)
+                    rhs_srcs = collect_free_reads(stmt.value)
+                    self._emit_single_target_store(
+                        stmt.target,
+                        stmt.value,
+                        rhs_reads,
+                        rhs_srcs,
+                        cur_bb,
+                        cur_env,
+                        loc,
+                        annotation=ann_t,
+                    )
+                elif isinstance(stmt.target, ast.Name):
+                    sv = self._fresh_var(stmt.target.id, ann_t)
+                    cur_bb.instrs.append(
+                        AssignInstr(
+                            target=sv,
+                            expr=None,
+                            location=loc,
+                            annotation=ann_t,
+                            is_ann_only=True,
+                            scope_id=self._fn_scope_id,
+                        )
+                    )
+
+            elif isinstance(stmt, ast.AugAssign):
+                self._emit_expr_ghosts(stmt.value, cur_bb, cur_env)
+                root = _root_name(stmt.target)
+                reads = self._reads_for(stmt.target, stmt.value, env=cur_env)
+                prev_var = cur_env.get(stmt.target.id) if isinstance(stmt.target, ast.Name) else None
+                if isinstance(stmt.target, ast.Name):
+                    new_var: SSAVar | None = self._fresh_var(
+                        stmt.target.id,
+                        prev_var.typ if prev_var is not None else UnknownType(),
+                    )
+                    cur_env[stmt.target.id] = new_var
+                else:
+                    new_var = None
+                cur_bb.instrs.append(
+                    AugAssignInstr(
+                        target_ast=stmt.target,
+                        target_var=new_var,
+                        target_root=root,
+                        op=stmt.op,
+                        value=stmt.value,
+                        location=loc,
+                        prev_var=prev_var,
+                        reads=reads,
+                        scope_id=self._fn_scope_id,
+                    )
+                )
+                val_srcs = collect_free_reads(stmt.value)
+                if root is not None:
+                    cur_bb.instrs.append(
+                        GhostTaint(
+                            target=root,
+                            sources=(root, *val_srcs),
+                            location=loc,
+                            is_mutation=not isinstance(stmt.target, ast.Name),
+                        )
+                    )
+
+            elif isinstance(stmt, ast.Delete):
+                reads = self._reads_for(*stmt.targets, env=cur_env)
+                del_names: list[str] = []
+                mut_roots: list[str] = []
                 for tgt in stmt.targets:
                     if isinstance(tgt, ast.Name):
-                        sv = self._fresh_var(tgt.id)
-                        cur_env[tgt.id] = sv
-                        cur_bb.instrs.append(AssignInstr(target=sv, expr=stmt.value, location=loc))
-                        cur_bb.instrs.append(TaintOp(target=tgt.id, sources=srcs, location=loc))
-                    elif isinstance(tgt, ast.Subscript) and isinstance(tgt.value, ast.Name):
+                        del_names.append(tgt.id)
+                        cur_env.pop(tgt.id, None)
+                    else:
+                        tmp_all: set[str] = set()
+                        tmp_mut: set[str] = set()
+                        _add_modified_target(tgt, tmp_all, mutated_out=tmp_mut)
+                        for n in sorted(tmp_all - tmp_mut):
+                            del_names.append(n)
+                            cur_env.pop(n, None)
+                        for r in sorted(tmp_mut):
+                            if r not in mut_roots:
+                                mut_roots.append(r)
+                cur_bb.instrs.append(
+                    DeleteInstr(
+                        targets=tuple(stmt.targets),
+                        deleted_names=tuple(del_names),
+                        mutated_roots=tuple(mut_roots),
+                        location=loc,
+                        reads=reads,
+                        scope_id=self._fn_scope_id,
+                    )
+                )
+
+            elif isinstance(stmt, ast.Return):
+                ret_expr = stmt.value
+                if ret_expr is not None:
+                    self._emit_expr_ghosts(ret_expr, cur_bb, cur_env)
+                if self._cleanups:
+                    # Python evaluates the return expression before running with.__exit__ / finally.
+                    if ret_expr is not None and not isinstance(ret_expr, ast.Constant):
+                        tmp_name = self._fresh_temp_name("ret")
+                        tmp_var = self._fresh_var(tmp_name, self._infer_expr_type(ret_expr, cur_env))
+                        tmp_reads = self._reads_for(ret_expr, env=cur_env)
+                        cur_env[tmp_name] = tmp_var
                         cur_bb.instrs.append(
-                            IndexSetInstr(
-                                container=tgt.value.id,
-                                index=tgt.slice,
-                                value=stmt.value,
+                            AssignInstr(
+                                target=tmp_var,
+                                expr=ret_expr,
+                                location=loc,
+                                reads=tmp_reads,
+                                is_synthetic=True,
+                                scope_id=self._fn_scope_id,
+                            )
+                        )
+                        cur_bb.instrs.append(
+                            GhostTaint(
+                                target=tmp_name,
+                                sources=collect_free_reads(ret_expr),
                                 location=loc,
                             )
                         )
-                        cur_bb.instrs.append(
-                            TaintOp(target=tgt.value.id, sources=(tgt.value.id, *srcs), location=loc)
-                        )
-                    else:
-                        for name, _ in collect_target_names(tgt):
-                            sv = self._fresh_var(name)
-                            cur_env[name] = sv
-                            cur_bb.instrs.append(AssignInstr(target=sv, expr=stmt.value, location=loc))
-                            cur_bb.instrs.append(TaintOp(target=name, sources=srcs, location=loc))
-            elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
-                self._emit_expr_ghosts(stmt.value, cur_bb)
-                srcs = _expr_var_names(stmt.value)
-                t = parse_type_annotation(stmt.annotation)
-                if isinstance(stmt.target, ast.Name):
-                    sv = self._fresh_var(stmt.target.id, t)
-                    cur_env[stmt.target.id] = sv
-                    cur_bb.instrs.append(AssignInstr(target=sv, expr=stmt.value, location=loc))
-                    cur_bb.instrs.append(TaintOp(target=stmt.target.id, sources=srcs, location=loc))
-            elif isinstance(stmt, ast.AugAssign):
-                self._emit_expr_ghosts(stmt.value, cur_bb)
-                if isinstance(stmt.target, ast.Name):
-                    bin_expr = ast.BinOp(
-                        left=ast.Name(id=stmt.target.id, ctx=ast.Load()),
-                        op=stmt.op,
-                        right=stmt.value,
+                        ret_expr = ast.Name(id=tmp_name, ctx=ast.Load())
+                        ast.copy_location(ret_expr, stmt)
+                    cur_bb, cur_env = self._emit_cleanups_down_to(
+                        0, cur_bb, cur_env, loop_ctx, is_exceptional=False, loc=loc
                     )
-                    ast.copy_location(bin_expr, stmt)
-                    sv = self._fresh_var(stmt.target.id)
-                    cur_env[stmt.target.id] = sv
-                    cur_bb.instrs.append(AssignInstr(target=sv, expr=bin_expr, location=loc))
+                if not cur_bb.is_terminated():
                     cur_bb.instrs.append(
-                        TaintOp(
-                            target=stmt.target.id,
-                            sources=(stmt.target.id, *_expr_var_names(stmt.value)),
+                        ReturnInstr(
+                            value=ret_expr,
                             location=loc,
+                            reads=self._reads_for(ret_expr, env=cur_env),
+                            scope_id=self._fn_scope_id,
                         )
                     )
-            elif isinstance(stmt, ast.Return):
-                if stmt.value is not None:
-                    self._emit_expr_ghosts(stmt.value, cur_bb)
-                cur_bb.instrs.append(ReturnInstr(value=stmt.value, location=loc))
+
             elif isinstance(stmt, ast.Raise):
-                if stmt.exc is not None:
-                    self._emit_expr_ghosts(stmt.exc, cur_bb)
-                cur_bb.instrs.append(RaiseInstr(exc=stmt.exc, location=loc))
-            elif isinstance(stmt, ast.Break) and loop_targets is not None:
-                _, exit_bb = loop_targets
-                cur_bb.instrs.append(JumpInstr(target_bb=exit_bb.id, location=loc))
-                self._connect(cur_bb, exit_bb)
-            elif isinstance(stmt, ast.Continue) and loop_targets is not None:
-                hdr_bb, _ = loop_targets
-                cur_bb.instrs.append(JumpInstr(target_bb=hdr_bb.id, location=loc))
-                self._connect(cur_bb, hdr_bb)
-            elif isinstance(stmt, ast.If):
-                self._emit_expr_ghosts(stmt.test, cur_bb)
-                then_bb = self._new_block(f"if_then_L{stmt.lineno}")
-                else_bb = self._new_block(f"if_else_L{stmt.lineno}")
-                join_bb = self._new_block(f"if_join_L{stmt.lineno}")
+                exc_expr = stmt.exc
+                cause_expr = stmt.cause
+                if exc_expr is not None:
+                    self._emit_expr_ghosts(exc_expr, cur_bb, cur_env)
+                if cause_expr is not None:
+                    self._emit_expr_ghosts(cause_expr, cur_bb, cur_env)
                 cur_bb.instrs.append(
-                    BranchInstr(cond=stmt.test, true_bb=then_bb.id, false_bb=else_bb.id, location=loc)
+                    RaiseInstr(
+                        exc=exc_expr,
+                        cause=cause_expr,
+                        location=loc,
+                        reads=self._reads_for(exc_expr, cause_expr, env=cur_env),
+                        scope_id=self._fn_scope_id,
+                    )
                 )
-                self._connect(cur_bb, then_bb)
-                self._connect(cur_bb, else_bb)
 
-                t_end, t_env = self._lower_stmts(stmt.body, then_bb, dict(cur_env), loop_targets)
-                e_end, e_env = self._lower_stmts(stmt.orelse, else_bb, dict(cur_env), loop_targets)
-
-                live_preds: list[tuple[_MutableBlock, dict[str, SSAVar]]] = []
-                if not t_end.is_terminated():
-                    t_end.instrs.append(JumpInstr(target_bb=join_bb.id, location=loc))
-                    self._connect(t_end, join_bb)
-                    live_preds.append((t_end, t_env))
-                if not e_end.is_terminated():
-                    e_end.instrs.append(JumpInstr(target_bb=join_bb.id, location=loc))
-                    self._connect(e_end, join_bb)
-                    live_preds.append((e_end, e_env))
-
-                if not live_preds:
-                    cur_bb = join_bb
-                    cur_bb.instrs.append(ReturnInstr(value=None, location=loc))
-                elif len(live_preds) == 1:
-                    cur_bb = join_bb
-                    cur_env = live_preds[0][1]
-                else:
-                    cur_bb = join_bb
-                    merged_env: dict[str, SSAVar] = {}
-                    for vname in sorted(set(t_env) | set(e_env)):
-                        tv = t_env.get(vname)
-                        ev = e_env.get(vname)
-                        if tv is not None and ev is not None and tv != ev:
-                            phi_t = self._fresh_var(vname, tv.typ)
-                            join_bb.instrs.append(
-                                PhiInstr(
-                                    target=phi_t,
-                                    incoming=((t_end.id, tv), (e_end.id, ev)),
-                                    location=loc,
-                                )
-                            )
-                            merged_env[vname] = phi_t
-                        elif tv is not None:
-                            merged_env[vname] = tv
-                        elif ev is not None:
-                            merged_env[vname] = ev
-                    cur_env = merged_env
-            elif isinstance(stmt, (ast.While, ast.For, ast.AsyncFor)):
-                hdr_bb = self._new_block(f"loop_hdr_L{stmt.lineno}")
-                body_bb = self._new_block(f"loop_body_L{stmt.lineno}")
-                exit_bb = self._new_block(f"loop_exit_L{stmt.lineno}")
-
-                pre_env = dict(cur_env)
-                cur_bb.instrs.append(JumpInstr(target_bb=hdr_bb.id, location=loc))
-                self._connect(cur_bb, hdr_bb)
-
-                mod_vars = collect_modified_vars(stmt.body)
-                if isinstance(stmt, (ast.For, ast.AsyncFor)):
-                    mod_vars = mod_vars | frozenset(n for n, _ in collect_target_names(stmt.target))
-
-                hdr_env = dict(cur_env)
-                phi_placeholders: dict[str, SSAVar] = {}
-                for vname in sorted(mod_vars):
-                    if vname in pre_env:
-                        phi_v = self._fresh_var(vname, pre_env[vname].typ)
-                        hdr_env[vname] = phi_v
-                        phi_placeholders[vname] = phi_v
-
-                head_expr = stmt.test if isinstance(stmt, ast.While) else stmt.iter
-                hdr_bb.instrs.append(GhostTick(cost_expr="1", units=1, location=loc))
-                hdr_bb.instrs.append(
-                    BranchInstr(cond=head_expr, true_bb=body_bb.id, false_bb=exit_bb.id, location=loc)
+            elif isinstance(stmt, ast.Break) and loop_ctx is not None:
+                cur_bb, cur_env = self._emit_cleanups_down_to(
+                    loop_ctx.cleanup_depth,
+                    cur_bb,
+                    cur_env,
+                    loop_ctx,
+                    is_exceptional=False,
+                    loc=loc,
                 )
-                self._connect(hdr_bb, body_bb)
-                self._connect(hdr_bb, exit_bb)
-
-                before_ids = set(self._blocks)
-                b_end, b_env = self._lower_stmts(
-                    stmt.body, body_bb, dict(hdr_env), (hdr_bb, exit_bb)
-                )
-                if not b_end.is_terminated():
-                    b_end.instrs.append(JumpInstr(target_bb=hdr_bb.id, location=loc))
-                    self._connect(b_end, hdr_bb)
-                body_ids = tuple(sorted((set(self._blocks) - before_ids) | {body_bb.id}))
-
-                # Insert phi nodes at top of loop header
-                phis: list[IRInstr] = []
-                for vname, phi_v in phi_placeholders.items():
-                    back_v = b_env.get(vname, phi_v)
-                    phis.append(
-                        PhiInstr(
-                            target=phi_v,
-                            incoming=((cur_bb.id, pre_env[vname]), (b_end.id, back_v)),
+                if not cur_bb.is_terminated():
+                    cur_bb.instrs.append(
+                        JumpInstr(
+                            target_bb=loop_ctx.exit_bb.id,
                             location=loc,
+                            edge_kind=EdgeKind.BREAK,
+                            scope_id=self._fn_scope_id,
                         )
                     )
-                hdr_bb.instrs = phis + hdr_bb.instrs
+                    self._connect(cur_bb, loop_ctx.exit_bb, EdgeKind.BREAK)
+                    loop_ctx.break_edges.append((cur_bb.id, dict(cur_env)))
 
-                anns = self.fn.loop_annotations.get(id(stmt))
-                self._loops.append(
-                    LoopIR(
-                        header_id=hdr_bb.id,
-                        body_ids=body_ids,
-                        exit_id=exit_bb.id,
-                        node_id=id(stmt),
-                        kind="while" if isinstance(stmt, ast.While) else "for",
-                        modified_vars=mod_vars,
-                        decreases=tuple(c.expr for c in anns.decreases) if anns else (),
-                        invariants=tuple(c.expr for c in anns.invariants) if anns else (),
+            elif isinstance(stmt, ast.Continue) and loop_ctx is not None:
+                cur_bb, cur_env = self._emit_cleanups_down_to(
+                    loop_ctx.cleanup_depth,
+                    cur_bb,
+                    cur_env,
+                    loop_ctx,
+                    is_exceptional=False,
+                    loc=loc,
+                )
+                if not cur_bb.is_terminated():
+                    cur_bb.instrs.append(
+                        JumpInstr(
+                            target_bb=loop_ctx.hdr_bb.id,
+                            location=loc,
+                            edge_kind=EdgeKind.CONTINUE,
+                            scope_id=self._fn_scope_id,
+                        )
+                    )
+                    self._connect(cur_bb, loop_ctx.hdr_bb, EdgeKind.CONTINUE)
+                    loop_ctx.continue_edges.append((cur_bb.id, dict(cur_env)))
+
+            elif isinstance(stmt, ast.If):
+                cur_bb, cur_env = self._lower_if(stmt, cur_bb, cur_env, loop_ctx, loc)
+
+            elif isinstance(stmt, (ast.While, ast.For, ast.AsyncFor)):
+                cur_bb, cur_env = self._lower_loop(stmt, cur_bb, cur_env, loop_ctx, loc)
+
+            elif isinstance(stmt, ast.Assert):
+                self._emit_expr_ghosts(stmt.test, cur_bb, cur_env)
+                if stmt.msg is not None:
+                    self._walk_expr_ghosts(
+                        stmt.msg, cur_bb, cur_env, self._fn_scope_id, conditional=True
+                    )
+                cur_bb.instrs.append(
+                    AssertInstr(
+                        test=stmt.test,
+                        msg=stmt.msg,
                         location=loc,
+                        reads=self._reads_for(stmt.test, stmt.msg, env=cur_env),
+                        scope_id=self._fn_scope_id,
                     )
                 )
-                cur_bb = exit_bb
-                cur_env = hdr_env
+
             elif isinstance(stmt, ast.Expr):
-                self._emit_expr_ghosts(stmt.value, cur_bb)
-                cur_bb.instrs.append(ExprInstr(expr=stmt.value, location=loc))
-            elif isinstance(stmt, (ast.With, ast.AsyncWith)):
-                for item in stmt.items:
-                    self._emit_expr_ghosts(item.context_expr, cur_bb)
-                cur_bb, cur_env = self._lower_stmts(stmt.body, cur_bb, cur_env, loop_targets)
-            elif isinstance(stmt, ast.Try):
-                cur_bb, cur_env = self._lower_stmts(stmt.body, cur_bb, cur_env, loop_targets)
-                if stmt.finalbody and not cur_bb.is_terminated():
-                    cur_bb, cur_env = self._lower_stmts(
-                        stmt.finalbody, cur_bb, cur_env, loop_targets
+                self._emit_expr_ghosts(stmt.value, cur_bb, cur_env)
+                cur_bb.instrs.append(
+                    ExprInstr(
+                        expr=stmt.value,
+                        location=loc,
+                        reads=self._reads_for(stmt.value, env=cur_env),
+                        scope_id=self._fn_scope_id,
                     )
+                )
+
+            elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+                cur_bb, cur_env = self._lower_with(stmt, cur_bb, cur_env, loop_ctx, loc)
+
+            elif isinstance(stmt, (ast.Try, ast.TryStar)):
+                cur_bb, cur_env = self._lower_try(stmt, cur_bb, cur_env, loop_ctx, loc)
+
+            elif isinstance(stmt, ast.Match):
+                cur_bb, cur_env = self._lower_match(stmt, cur_bb, cur_env, loop_ctx, loc)
+
+            elif isinstance(stmt, (ast.Import, ast.ImportFrom)):
+                bound_vars: list[SSAVar] = []
+                for alias in stmt.names:
+                    if alias.name == "*":
+                        continue
+                    bname = alias.asname or alias.name.split(".", 1)[0]
+                    sv = self._fresh_var(bname)
+                    cur_env[bname] = sv
+                    bound_vars.append(sv)
+                cur_bb.instrs.append(
+                    ImportInstr(
+                        stmt=stmt,
+                        bound_vars=tuple(bound_vars),
+                        location=loc,
+                        scope_id=self._fn_scope_id,
+                    )
+                )
+
+            elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                sv = self._fresh_var(stmt.name)
+                cur_env[stmt.name] = sv
+                cur_bb.instrs.append(
+                    FuncOrClassDefInstr(
+                        stmt=stmt,
+                        target=sv,
+                        location=loc,
+                        scope_id=self._fn_scope_id,
+                    )
+                )
+
+            elif isinstance(stmt, ast.Global):
+                cur_bb.instrs.append(
+                    ScopeDeclInstr(
+                        kind="global",
+                        names=tuple(stmt.names),
+                        location=loc,
+                        scope_id=self._fn_scope_id,
+                    )
+                )
+
+            elif isinstance(stmt, ast.Nonlocal):
+                cur_bb.instrs.append(
+                    ScopeDeclInstr(
+                        kind="nonlocal",
+                        names=tuple(stmt.names),
+                        location=loc,
+                        scope_id=self._fn_scope_id,
+                    )
+                )
+
+            else:
+                cur_bb.instrs.append(
+                    UnsupportedStmtInstr(
+                        stmt_kind=type(stmt).__name__,
+                        stmt=stmt,
+                        reason=f"Statement {type(stmt).__name__} is outside the lowered SSA subset.",
+                        location=loc,
+                        scope_id=self._fn_scope_id,
+                    )
+                )
 
         return (cur_bb, cur_env)
 
+    def _lower_if(
+        self,
+        stmt: ast.If,
+        cur_bb: _MutableBlock,
+        cur_env: dict[str, SSAVar],
+        loop_ctx: _LoopContext | None,
+        loc: SourceLocation,
+    ) -> tuple[_MutableBlock, dict[str, SSAVar]]:
+        pre_env = dict(cur_env)
+        self._emit_expr_ghosts(stmt.test, cur_bb, cur_env)
+        then_bb = self._new_block(f"if_then_L{stmt.lineno}")
+        else_bb = self._new_block(f"if_else_L{stmt.lineno}")
+        cur_bb.instrs.append(
+            BranchInstr(
+                cond=stmt.test,
+                true_bb=then_bb.id,
+                false_bb=else_bb.id,
+                location=loc,
+                reads=self._reads_for(stmt.test, env=cur_env),
+                scope_id=self._fn_scope_id,
+            )
+        )
+        self._connect(cur_bb, then_bb, EdgeKind.TRUE)
+        self._connect(cur_bb, else_bb, EdgeKind.FALSE)
+
+        t_end, t_env = self._lower_stmts(stmt.body, then_bb, dict(pre_env), loop_ctx)
+        e_end, e_env = self._lower_stmts(stmt.orelse, else_bb, dict(pre_env), loop_ctx)
+
+        live_preds: list[tuple[int, dict[str, SSAVar]]] = []
+        live_blocks: list[_MutableBlock] = []
+        if not t_end.is_terminated():
+            live_blocks.append(t_end)
+            live_preds.append((t_end.id, t_env))
+        if not e_end.is_terminated():
+            live_blocks.append(e_end)
+            live_preds.append((e_end.id, e_env))
+
+        if not live_preds:
+            # Both branches terminated; do not create an orphan join block with synthetic Return(None).
+            return (t_end, pre_env)
+
+        join_bb = self._new_block(f"if_join_L{stmt.lineno}")
+        for lb in live_blocks:
+            lb.instrs.append(
+                JumpInstr(target_bb=join_bb.id, location=loc, scope_id=self._fn_scope_id)
+            )
+            self._connect(lb, join_bb, EdgeKind.NORMAL)
+        merged = self._merge_envs(join_bb, live_preds, pre_env, loc)
+        return (join_bb, merged)
+
+    def _lower_loop(
+        self,
+        stmt: ast.While | ast.For | ast.AsyncFor,
+        cur_bb: _MutableBlock,
+        cur_env: dict[str, SSAVar],
+        outer_loop_ctx: _LoopContext | None,
+        loc: SourceLocation,
+    ) -> tuple[_MutableBlock, dict[str, SSAVar]]:
+        is_for = isinstance(stmt, (ast.For, ast.AsyncFor))
+        is_async = isinstance(stmt, ast.AsyncFor)
+        if is_for:
+            # The iterable expression of a for-loop is evaluated once before loop entry.
+            self._emit_expr_ghosts(stmt.iter, cur_bb, cur_env)
+
+        pre_bb = cur_bb
+        pre_env = dict(cur_env)
+        hdr_bb = self._new_block(f"loop_hdr_L{stmt.lineno}")
+        body_bb = self._new_block(f"loop_body_L{stmt.lineno}")
+        orelse_bb = self._new_block(f"loop_else_L{stmt.lineno}") if stmt.orelse else None
+        exit_bb = self._new_block(f"loop_exit_L{stmt.lineno}")
+
+        pre_bb.instrs.append(
+            JumpInstr(target_bb=hdr_bb.id, location=loc, scope_id=self._fn_scope_id)
+        )
+        self._connect(pre_bb, hdr_bb, EdgeKind.NORMAL)
+
+        mod_set = set(collect_modified_vars(stmt.body))
+        if is_for:
+            _add_modified_target(stmt.target, mod_set)
+        mod_vars = frozenset(mod_set)
+
+        hdr_env = dict(pre_env)
+        phi_placeholders: dict[str, SSAVar] = {}
+        for vname in sorted(mod_vars):
+            if vname in pre_env:
+                phi_v = self._fresh_var(vname, pre_env[vname].typ)
+                hdr_env[vname] = phi_v
+                phi_placeholders[vname] = phi_v
+
+        head_expr = stmt.test if isinstance(stmt, ast.While) else stmt.iter
+        if isinstance(stmt, ast.While):
+            self._emit_expr_ghosts(stmt.test, hdr_bb, hdr_env)
+        else:
+            hdr_bb.instrs.append(GhostTick(cost_expr="1", units=1, location=loc))
+        false_target = orelse_bb if orelse_bb is not None else exit_bb
+        hdr_bb.instrs.append(
+            BranchInstr(
+                cond=head_expr,
+                true_bb=body_bb.id,
+                false_bb=false_target.id,
+                location=loc,
+                reads=self._reads_for(head_expr, env=hdr_env),
+                scope_id=self._fn_scope_id,
+            )
+        )
+        self._connect(hdr_bb, body_bb, EdgeKind.TRUE)
+        self._connect(hdr_bb, false_target, EdgeKind.LOOP_EXIT)
+
+        body_env = dict(hdr_env)
+        if is_for:
+            defined: list[SSAVar] = []
+            mutated: list[str] = []
+            iter_reads = self._reads_for(stmt.iter, stmt.target, env=body_env)
+            utgt = self._build_unpack_target(stmt.target, body_env, defined, mutated)
+            body_bb.instrs.append(
+                ForIterStepInstr(
+                    target=utgt,
+                    iter_expr=stmt.iter,
+                    is_async=is_async,
+                    loop_node_id=id(stmt),
+                    location=loc,
+                    reads=iter_reads,
+                    defined_vars=tuple(defined),
+                    mutated_roots=tuple(mutated),
+                    scope_id=self._fn_scope_id,
+                )
+            )
+            iter_srcs = collect_free_reads(stmt.iter)
+            for sv in defined:
+                body_bb.instrs.append(GhostTaint(target=sv.name, sources=iter_srcs, location=loc))
+            for mr in mutated:
+                body_bb.instrs.append(
+                    GhostTaint(target=mr, sources=(mr, *iter_srcs), location=loc, is_mutation=True)
+                )
+
+        inner_ctx = _LoopContext(
+            hdr_bb=hdr_bb,
+            exit_bb=exit_bb,
+            cleanup_depth=len(self._cleanups),
+        )
+        before_ids = set(self._blocks)
+        b_end, b_env = self._lower_stmts(stmt.body, body_bb, body_env, inner_ctx)
+
+        back_edges: list[tuple[int, dict[str, SSAVar]]] = list(inner_ctx.continue_edges)
+        if not b_end.is_terminated():
+            b_end.instrs.append(
+                JumpInstr(
+                    target_bb=hdr_bb.id,
+                    location=loc,
+                    edge_kind=EdgeKind.LOOP_BACK,
+                    scope_id=self._fn_scope_id,
+                )
+            )
+            self._connect(b_end, hdr_bb, EdgeKind.LOOP_BACK)
+            back_edges.append((b_end.id, b_env))
+        body_ids = tuple(sorted((set(self._blocks) - before_ids) | {body_bb.id}))
+
+        if back_edges:
+            phis: list[IRInstr] = []
+            for vname, phi_v in phi_placeholders.items():
+                incoming = [
+                    (pre_bb.id, pre_env[vname]),
+                    *((bid, benv.get(vname, phi_v)) for bid, benv in back_edges),
+                ]
+                phis.append(
+                    PhiInstr(
+                        target=phi_v,
+                        incoming=tuple(incoming),
+                        location=loc,
+                        scope_id=self._fn_scope_id,
+                    )
+                )
+            hdr_bb.instrs = phis + hdr_bb.instrs
+        else:
+            # Body never loops back: eliminate phantom loop phis by substituting pre-loop vars.
+            remap = {phi_v: pre_env[vname] for vname, phi_v in phi_placeholders.items()}
+            if remap:
+                for bid in (hdr_bb.id, *body_ids):
+                    blk = self._blocks[bid]
+                    blk.instrs = [_replace_ssa_var_in_instr(ins, remap) for ins in blk.instrs]
+                for vname, pre_v in pre_env.items():
+                    if vname in phi_placeholders:
+                        hdr_env[vname] = pre_v
+                inner_ctx.break_edges = [
+                    (pid, {k: remap.get(v, v) for k, v in penv.items()})
+                    for pid, penv in inner_ctx.break_edges
+                ]
+
+        exit_preds: list[tuple[int, dict[str, SSAVar]]] = []
+        orelse_ids: tuple[int, ...] = ()
+        if orelse_bb is not None:
+            before_else = set(self._blocks)
+            o_end, o_env = self._lower_stmts(stmt.orelse, orelse_bb, dict(hdr_env), outer_loop_ctx)
+            if not o_end.is_terminated():
+                o_end.instrs.append(
+                    JumpInstr(target_bb=exit_bb.id, location=loc, scope_id=self._fn_scope_id)
+                )
+                self._connect(o_end, exit_bb, EdgeKind.NORMAL)
+                exit_preds.append((o_end.id, o_env))
+            orelse_ids = tuple(sorted((set(self._blocks) - before_else) | {orelse_bb.id}))
+        else:
+            exit_preds.append((hdr_bb.id, dict(hdr_env)))
+
+        exit_preds.extend(inner_ctx.break_edges)
+
+        if not exit_preds:
+            # orelse terminated unconditionally and there were zero breaks; drop empty exit_bb.
+            del self._blocks[exit_bb.id]
+            resolved_exit_id: int | None = None
+            out_bb = b_end if b_end.is_terminated() else hdr_bb
+            out_env = hdr_env
+        else:
+            resolved_exit_id = exit_bb.id
+            out_env = self._merge_envs(exit_bb, exit_preds, hdr_env, loc)
+            out_bb = exit_bb
+
+        anns = self.fn.loop_annotations.get(id(stmt))
+        self._loops.append(
+            LoopIR(
+                header_id=hdr_bb.id,
+                body_entry_id=body_bb.id,
+                body_ids=body_ids,
+                exit_id=resolved_exit_id,
+                node_id=id(stmt),
+                kind="for" if is_for else "while",
+                modified_vars=mod_vars,
+                decreases=tuple(c.expr for c in anns.decreases) if anns else (),
+                invariants=tuple(c.expr for c in anns.invariants) if anns else (),
+                location=loc,
+                stmt=stmt,
+                is_async=is_async,
+                cond_expr=stmt.test if isinstance(stmt, ast.While) else None,
+                iter_expr=stmt.iter if is_for else None,
+                target_ast=stmt.target if is_for else None,
+                orelse_entry_id=orelse_bb.id if orelse_bb is not None else None,
+                orelse_ids=orelse_ids,
+                back_edge_preds=tuple(pid for pid, _ in back_edges),
+                break_preds=tuple(pid for pid, _ in inner_ctx.break_edges),
+                continue_preds=tuple(pid for pid, _ in inner_ctx.continue_edges),
+            )
+        )
+        return (out_bb, out_env)
+
+    def _lower_with(
+        self,
+        stmt: ast.With | ast.AsyncWith,
+        cur_bb: _MutableBlock,
+        cur_env: dict[str, SSAVar],
+        loop_ctx: _LoopContext | None,
+        loc: SourceLocation,
+    ) -> tuple[_MutableBlock, dict[str, SSAVar]]:
+        is_async = isinstance(stmt, ast.AsyncWith)
+        pushed_frames: list[_WithCleanup] = []
+        for item in stmt.items:
+            wid = self._next_with_id
+            self._next_with_id += 1
+            self._emit_expr_ghosts(item.context_expr, cur_bb, cur_env)
+            reads = self._reads_for(item.context_expr, item.optional_vars, env=cur_env)
+            defined: list[SSAVar] = []
+            mutated: list[str] = []
+            opt_var = (
+                self._build_unpack_target(item.optional_vars, cur_env, defined, mutated)
+                if item.optional_vars is not None
+                else None
+            )
+            cur_bb.instrs.append(
+                WithEnterInstr(
+                    context_expr=item.context_expr,
+                    optional_var=opt_var,
+                    is_async=is_async,
+                    with_id=wid,
+                    location=loc,
+                    reads=reads,
+                    defined_vars=tuple(defined),
+                    mutated_roots=tuple(mutated),
+                    scope_id=self._fn_scope_id,
+                )
+            )
+            ctx_srcs = collect_free_reads(item.context_expr)
+            for sv in defined:
+                cur_bb.instrs.append(GhostTaint(target=sv.name, sources=ctx_srcs, location=loc))
+            for mr in mutated:
+                cur_bb.instrs.append(
+                    GhostTaint(target=mr, sources=(mr, *ctx_srcs), location=loc, is_mutation=True)
+                )
+            # Create an exceptional unwind block wired to the enclosing handler stack.
+            exc_bb = self._new_block(f"with_exc_exit_{wid}_L{stmt.lineno}")
+            exc_bb.instrs.append(
+                WithExitInstr(
+                    context_expr=item.context_expr,
+                    is_async=is_async,
+                    with_id=wid,
+                    is_exceptional=True,
+                    location=loc,
+                    reads=self._reads_for(item.context_expr, env=cur_env),
+                    scope_id=self._fn_scope_id,
+                )
+            )
+            exc_bb.instrs.append(
+                RaiseInstr(
+                    exc=None,
+                    location=loc,
+                    is_finally_reraise=True,
+                    scope_id=self._fn_scope_id,
+                )
+            )
+            self._active_handlers.append((exc_bb,))
+            frame = _WithCleanup(with_id=wid, item=item, is_async=is_async, location=loc)
+            self._cleanups.append(frame)
+            pushed_frames.append(frame)
+
+        try:
+            body_bb = self._new_block(f"with_body_L{stmt.lineno}")
+            cur_bb.instrs.append(
+                JumpInstr(target_bb=body_bb.id, location=loc, scope_id=self._fn_scope_id)
+            )
+            self._connect(cur_bb, body_bb, EdgeKind.NORMAL)
+            body_end, body_env = self._lower_stmts(stmt.body, body_bb, cur_env, loop_ctx)
+        finally:
+            for _ in pushed_frames:
+                self._active_handlers.pop()
+                self._cleanups.pop()
+
+        if not body_end.is_terminated():
+            after_bb = self._new_block(f"with_exit_L{stmt.lineno}")
+            body_end.instrs.append(
+                JumpInstr(target_bb=after_bb.id, location=loc, scope_id=self._fn_scope_id)
+            )
+            self._connect(body_end, after_bb, EdgeKind.NORMAL)
+            for frame in reversed(pushed_frames):
+                after_bb.instrs.append(
+                    WithExitInstr(
+                        context_expr=frame.item.context_expr,
+                        is_async=frame.is_async,
+                        with_id=frame.with_id,
+                        is_exceptional=False,
+                        location=frame.location,
+                        reads=self._reads_for(frame.item.context_expr, env=body_env),
+                        scope_id=self._fn_scope_id,
+                    )
+                )
+            return (after_bb, body_env)
+        return (body_end, body_env)
+
+    def _lower_try(
+        self,
+        stmt: ast.Try | ast.TryStar,
+        cur_bb: _MutableBlock,
+        cur_env: dict[str, SSAVar],
+        loop_ctx: _LoopContext | None,
+        loc: SourceLocation,
+    ) -> tuple[_MutableBlock, dict[str, SSAVar]]:
+        try_id = self._next_try_id
+        self._next_try_id += 1
+        is_star = isinstance(stmt, ast.TryStar)
+        pre_env = dict(cur_env)
+        outer_handlers = self._active_handlers[-1] if self._active_handlers else ()
+
+        # Create exceptional-finally landing block first if finalbody exists.
+        finally_exc_bb: _MutableBlock | None = None
+        if stmt.finalbody:
+            finally_exc_bb = self._new_block(f"try_finally_exc_L{stmt.lineno}")
+
+        # Exceptions inside handlers/orelse skip this try's handlers and go to finally_exc (or outer).
+        post_body_handlers: tuple[_MutableBlock, ...] = (
+            (finally_exc_bb,) if finally_exc_bb is not None else outer_handlers
+        )
+
+        if post_body_handlers:
+            self._active_handlers.append(post_body_handlers)
+        try:
+            handler_bbs = [
+                self._new_block(f"except_{idx}_L{h.lineno}")
+                for idx, h in enumerate(stmt.handlers)
+            ]
+        finally:
+            if post_body_handlers:
+                self._active_handlers.pop()
+
+        body_exc_targets: tuple[_MutableBlock, ...] = (
+            tuple(handler_bbs) if handler_bbs else post_body_handlers
+        )
+
+        cur_bb.instrs.append(
+            TryPushInstr(
+                try_id=try_id,
+                handler_bbs=tuple(h.id for h in handler_bbs),
+                finally_bb=finally_exc_bb.id if finally_exc_bb is not None else None,
+                is_star=is_star,
+                location=loc,
+                scope_id=self._fn_scope_id,
+            )
+        )
+
+        if stmt.finalbody:
+            fin_cleanup = _FinallyCleanup(
+                try_id=try_id,
+                finalbody=stmt.finalbody,
+                location=loc,
+                outer_handlers=outer_handlers,
+            )
+            self._cleanups.append(fin_cleanup)
+
+        before_body = set(self._blocks)
+        if body_exc_targets:
+            self._active_handlers.append(body_exc_targets)
+        try:
+            body_entry_bb = self._new_block(f"try_body_L{stmt.lineno}")
+            cur_bb.instrs.append(
+                JumpInstr(target_bb=body_entry_bb.id, location=loc, scope_id=self._fn_scope_id)
+            )
+            self._connect(cur_bb, body_entry_bb, EdgeKind.NORMAL)
+            b_end, b_env = self._lower_stmts(stmt.body, body_entry_bb, dict(pre_env), loop_ctx)
+        finally:
+            if body_exc_targets:
+                self._active_handlers.pop()
+        body_ids = tuple(sorted((set(self._blocks) - before_body) | {body_entry_bb.id}))
+
+        normal_preds: list[tuple[int, dict[str, SSAVar]]] = []
+        normal_blocks: list[_MutableBlock] = []
+        orelse_entry_id: int | None = None
+
+        if post_body_handlers:
+            self._active_handlers.append(post_body_handlers)
+        try:
+            if not b_end.is_terminated():
+                b_end.instrs.append(
+                    TryPopInstr(try_id=try_id, location=loc, scope_id=self._fn_scope_id)
+                )
+                if stmt.orelse:
+                    orelse_bb = self._new_block(f"try_else_L{stmt.lineno}")
+                    orelse_entry_id = orelse_bb.id
+                    b_end.instrs.append(
+                        JumpInstr(target_bb=orelse_bb.id, location=loc, scope_id=self._fn_scope_id)
+                    )
+                    self._connect(b_end, orelse_bb, EdgeKind.NORMAL)
+                    o_end, o_env = self._lower_stmts(stmt.orelse, orelse_bb, dict(b_env), loop_ctx)
+                    if not o_end.is_terminated():
+                        normal_blocks.append(o_end)
+                        normal_preds.append((o_end.id, o_env))
+                else:
+                    normal_blocks.append(b_end)
+                    normal_preds.append((b_end.id, b_env))
+
+            for h, hbb in zip(stmt.handlers, handler_bbs):
+                h_loc = self._loc(h)
+                h_env = dict(pre_env)
+                # Conservative merge with body modifications at exception points.
+                body_mod = collect_modified_vars(stmt.body)
+                for mname in sorted(body_mod):
+                    if mname in b_env and b_env[mname] != pre_env.get(mname):
+                        mv = self._fresh_var(mname)
+                        h_env[mname] = mv
+                        inc = [(body_entry_bb.id, pre_env[mname])] if mname in pre_env else []
+                        inc.append((b_end.id, b_env[mname]))
+                        if len(inc) >= 2:
+                            hbb.instrs.append(
+                                PhiInstr(
+                                    target=mv,
+                                    incoming=tuple(inc),
+                                    location=h_loc,
+                                    scope_id=self._fn_scope_id,
+                                )
+                            )
+                alias_var: SSAVar | None = None
+                if h.name is not None:
+                    alias_var = self._fresh_var(h.name)
+                    h_env[h.name] = alias_var
+                hbb.instrs.append(
+                    ExceptMatchInstr(
+                        try_id=try_id,
+                        exc_type=h.type,
+                        alias_var=alias_var,
+                        is_star=is_star,
+                        location=h_loc,
+                        reads=self._reads_for(h.type, env=h_env),
+                        scope_id=self._fn_scope_id,
+                    )
+                )
+                h_end, h_out_env = self._lower_stmts(h.body, hbb, h_env, loop_ctx)
+                if not h_end.is_terminated():
+                    normal_blocks.append(h_end)
+                    normal_preds.append((h_end.id, h_out_env))
+        finally:
+            if post_body_handlers:
+                self._active_handlers.pop()
+
+        if stmt.finalbody:
+            self._cleanups.pop()
+            assert finally_exc_bb is not None
+            fe_end, _ = self._lower_stmts(stmt.finalbody, finally_exc_bb, dict(pre_env), loop_ctx)
+            if not fe_end.is_terminated():
+                fe_end.instrs.append(
+                    RaiseInstr(
+                        exc=None,
+                        location=loc,
+                        is_finally_reraise=True,
+                        scope_id=self._fn_scope_id,
+                    )
+                )
+
+        finally_normal_entry_id: int | None = None
+        if not normal_preds:
+            out_bb = b_end if b_end.is_terminated() else (
+                handler_bbs[0] if handler_bbs else body_entry_bb
+            )
+            out_env = pre_env
+            exit_id: int | None = None
+        else:
+            join_bb = self._new_block(f"try_join_L{stmt.lineno}")
+            for nb in normal_blocks:
+                nb.instrs.append(
+                    JumpInstr(target_bb=join_bb.id, location=loc, scope_id=self._fn_scope_id)
+                )
+                self._connect(nb, join_bb, EdgeKind.NORMAL)
+            merged = self._merge_envs(join_bb, normal_preds, pre_env, loc)
+            if stmt.finalbody:
+                finally_normal_entry_id = join_bb.id
+                out_bb, out_env = self._lower_stmts(stmt.finalbody, join_bb, merged, loop_ctx)
+                exit_id = None if out_bb.is_terminated() else out_bb.id
+            else:
+                out_bb, out_env = join_bb, merged
+                exit_id = join_bb.id
+
+        self._trys.append(
+            TryIR(
+                try_id=try_id,
+                body_entry_id=body_entry_bb.id,
+                body_ids=body_ids,
+                handler_entry_ids=tuple(h.id for h in handler_bbs),
+                orelse_entry_id=orelse_entry_id,
+                finally_normal_entry_id=finally_normal_entry_id,
+                finally_exc_entry_id=finally_exc_bb.id if finally_exc_bb is not None else None,
+                exit_id=exit_id,
+                is_star=is_star,
+                node_id=id(stmt),
+                location=loc,
+                stmt=stmt,
+            )
+        )
+        return (out_bb, out_env)
+
+    def _lower_match(
+        self,
+        stmt: ast.Match,
+        cur_bb: _MutableBlock,
+        cur_env: dict[str, SSAVar],
+        loop_ctx: _LoopContext | None,
+        loc: SourceLocation,
+    ) -> tuple[_MutableBlock, dict[str, SSAVar]]:
+        self._emit_expr_ghosts(stmt.subject, cur_bb, cur_env)
+        pre_env = dict(cur_env)
+        subj_srcs = collect_free_reads(stmt.subject)
+        live_blocks: list[_MutableBlock] = []
+        live_preds: list[tuple[int, dict[str, SSAVar]]] = []
+        test_bb = cur_bb
+
+        exhaustive = False
+        for idx, case in enumerate(stmt.cases):
+            c_loc = self._loc(case.pattern)
+            is_wildcard = (
+                case.guard is None
+                and isinstance(case.pattern, ast.MatchAs)
+                and case.pattern.pattern is None
+            )
+            case_bb = self._new_block(f"match_case_{idx}_L{c_loc.line}")
+            fall_bb = None if is_wildcard else self._new_block(f"match_next_{idx}_L{c_loc.line}")
+            case_env = dict(pre_env)
+            bound_vars: list[SSAVar] = []
+            for pname, _ in collect_pattern_names(case.pattern):
+                sv = self._fresh_var(pname)
+                case_env[pname] = sv
+                bound_vars.append(sv)
+            if case.guard is not None:
+                self._walk_expr_ghosts(
+                    case.guard, test_bb, case_env, self._fn_scope_id, conditional=True
+                )
+            test_bb.instrs.append(
+                MatchCaseInstr(
+                    subject=stmt.subject,
+                    pattern=case.pattern,
+                    guard=case.guard,
+                    bound_vars=tuple(bound_vars),
+                    true_bb=case_bb.id,
+                    false_bb=case_bb.id if fall_bb is None else fall_bb.id,
+                    location=c_loc,
+                    reads=self._reads_for(stmt.subject, case.guard, env=pre_env),
+                    scope_id=self._fn_scope_id,
+                )
+            )
+            self._connect(test_bb, case_bb, EdgeKind.MATCH_CASE)
+            if fall_bb is not None:
+                self._connect(test_bb, fall_bb, EdgeKind.MATCH_FALLTHROUGH)
+
+            for sv in bound_vars:
+                case_bb.instrs.append(GhostTaint(target=sv.name, sources=subj_srcs, location=c_loc))
+            c_end, c_env = self._lower_stmts(case.body, case_bb, case_env, loop_ctx)
+            if not c_end.is_terminated():
+                live_blocks.append(c_end)
+                live_preds.append((c_end.id, c_env))
+            if fall_bb is None:
+                exhaustive = True
+                break
+            test_bb = fall_bb
+
+        if not exhaustive:
+            live_blocks.append(test_bb)
+            live_preds.append((test_bb.id, dict(pre_env)))
+
+        if not live_preds:
+            return (c_end, pre_env)
+
+        join_bb = self._new_block(f"match_join_L{stmt.lineno}")
+        for lb in live_blocks:
+            lb.instrs.append(
+                JumpInstr(target_bb=join_bb.id, location=loc, scope_id=self._fn_scope_id)
+            )
+            self._connect(lb, join_bb, EdgeKind.NORMAL)
+        merged = self._merge_envs(join_bb, live_preds, pre_env, loc)
+        return (join_bb, merged)
+
     def build(self) -> SSACFG:
         entry = self._new_block("entry")
-        # Account for base activation frame bytes on function entry.
         entry.instrs.append(
             GhostAlloc(
                 kind="frame",
@@ -504,10 +2473,18 @@ class _SSABuilder:
         init_env: dict[str, SSAVar] = {}
         for pname, ptype in self.param_types.items():
             init_env[pname] = self._fresh_var(pname, ptype)
+        param_vars = dict(init_env)
 
         end_bb, _ = self._lower_stmts(self.fn.node.body, entry, init_env)
         if not end_bb.is_terminated():
-            end_bb.instrs.append(ReturnInstr(value=None, location=self.fn.location))
+            end_bb.instrs.append(
+                ReturnInstr(
+                    value=None,
+                    location=self.fn.location,
+                    is_implicit=True,
+                    scope_id=self._fn_scope_id,
+                )
+            )
 
         frozen_blocks = {
             bid: BasicBlock(
@@ -516,23 +2493,18 @@ class _SSABuilder:
                 instrs=tuple(bb.instrs),
                 preds=tuple(bb.preds),
                 succs=tuple(bb.succs),
+                edges=tuple(bb.edges),
             )
             for bid, bb in self._blocks.items()
         }
         return SSACFG(
             function=self.fn,
-            param_types=dict(self.param_types),
+            param_types=MappingProxyType(dict(self.param_types)),
             return_type=self.return_type,
-            blocks=frozen_blocks,
+            blocks=MappingProxyType(frozen_blocks),
             entry_id=entry.id,
             loops=tuple(self._loops),
+            trys=tuple(self._trys),
+            param_vars=MappingProxyType(param_vars),
+            local_names=frozenset(self._local_names),
         )
-
-
-def _expr_var_names(node: ast.AST) -> tuple[str, ...]:
-    names: list[str] = []
-    for sub in ast.walk(node):
-        if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load):
-            if sub.id not in names:
-                names.append(sub.id)
-    return tuple(names)

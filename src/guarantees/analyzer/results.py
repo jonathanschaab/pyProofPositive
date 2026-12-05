@@ -3,15 +3,29 @@
 from __future__ import annotations
 
 import ast
+import json
+import sys
+from collections.abc import Mapping
 from dataclasses import dataclass, field
-from enum import Enum
+from enum import Enum, StrEnum
+from types import MappingProxyType
 from typing import Any
+
+from guarantees.exceptions import safe_repr
+from guarantees.specs import UNSET
 
 REPORT_SCHEMA_VERSION = "1.0"
 
 
 class MissingBackendError(RuntimeError):
     """Raised when an optional verification backend (e.g. z3-solver) is unavailable."""
+
+
+class FailOn(StrEnum):
+    """CLI failure threshold policy."""
+
+    INCONCLUSIVE = "inconclusive"
+    REFUTED = "refuted"
 
 
 class Outcome(Enum):
@@ -147,9 +161,15 @@ class ReasonCode(Enum):
     SOLVER_UNKNOWN = "SOLVER_UNKNOWN"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class SourceLocation:
-    """Exact source span for a check, violation, or hint."""
+    """Exact source span for a check, violation, or hint.
+
+    ``line`` and ``end_line`` are 1-based line numbers. ``col`` and ``end_col``
+    follow Python AST semantics and store **0-based** UTF-8 byte column offsets
+    (serialized verbatim in :meth:`to_dict`), whereas :meth:`format_short`
+    displays human-readable **1-based** columns (``col + 1``).
+    """
 
     file: str
     line: int
@@ -168,9 +188,11 @@ class SourceLocation:
         )
 
     def format_short(self) -> str:
+        """Render ``file:line:column`` with 1-based line and column indices."""
         return f"{self.file}:{self.line}:{self.col + 1}"
 
     def to_dict(self) -> dict[str, Any]:
+        """Serialize with 1-based lines and 0-based AST column offsets."""
         return {
             "file": self.file,
             "line": self.line,
@@ -180,45 +202,53 @@ class SourceLocation:
         }
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Counterexample:
-    """Concrete witness demonstrating a guarantee violation (Outcome B)."""
+    """Immutable concrete witness demonstrating a guarantee violation (Outcome B)."""
 
-    inputs: dict[str, Any] = field(default_factory=dict)
-    violating_value: Any = None
+    inputs: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
+    violating_value: Any = UNSET
     exception_type: str | None = None
     branch_path: tuple[str, ...] = ()
-    witness_pair: dict[str, Any] | None = None
+    witness_pair: Mapping[str, Any] | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.inputs, MappingProxyType):
+            object.__setattr__(self, "inputs", MappingProxyType(dict(self.inputs)))
+        if self.witness_pair is not None and not isinstance(self.witness_pair, MappingProxyType):
+            object.__setattr__(self, "witness_pair", MappingProxyType(dict(self.witness_pair)))
 
     def format_inline(self) -> str:
         parts: list[str] = []
         if self.inputs:
-            parts.append(", ".join(f"{k} = {v!r}" for k, v in self.inputs.items()))
+            parts.append(", ".join(f"{k} = {safe_repr(v)}" for k, v in self.inputs.items()))
         if self.witness_pair:
-            parts.append(", ".join(f"{k} = {v!r}" for k, v in self.witness_pair.items()))
+            parts.append(", ".join(f"{k} = {safe_repr(v)}" for k, v in self.witness_pair.items()))
         if self.exception_type:
             parts.append(f"raises {self.exception_type}")
-        if self.violating_value is not None:
-            parts.append(f"value = {self.violating_value!r}")
+        if self.violating_value is not UNSET:
+            parts.append(f"value = {safe_repr(self.violating_value)}")
         if self.branch_path:
             parts.append("path: " + " -> ".join(self.branch_path))
         return "; ".join(parts)
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "inputs": {k: _json_safe(v) for k, v in self.inputs.items()},
-            "violating_value": _json_safe(self.violating_value),
+            "inputs": _json_safe_mapping(self.inputs, set()),
+            "violating_value": (
+                None if self.violating_value is UNSET else _json_safe(self.violating_value)
+            ),
             "exception_type": self.exception_type,
             "branch_path": list(self.branch_path),
             "witness_pair": (
-                {k: _json_safe(v) for k, v in self.witness_pair.items()}
+                _json_safe_mapping(self.witness_pair, set())
                 if self.witness_pair is not None
                 else None
             ),
         }
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Hint:
     """Actionable diagnostic guidance when a guarantee cannot be verified."""
 
@@ -236,9 +266,9 @@ class Hint:
         }
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class CheckResult:
-    """Outcome of verifying a single guarantee attached to a function."""
+    """Immutable outcome of verifying a single guarantee attached to a function."""
 
     function: str
     qualname: str
@@ -250,7 +280,11 @@ class CheckResult:
     reason_code: ReasonCode | None = None
     counterexample: Counterexample | None = None
     hints: tuple[Hint, ...] = ()
-    details: dict[str, Any] = field(default_factory=dict)
+    details: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.details, MappingProxyType):
+            object.__setattr__(self, "details", MappingProxyType(dict(self.details)))
 
     @property
     def is_statistically_verified(self) -> bool:
@@ -273,11 +307,11 @@ class CheckResult:
                 self.counterexample.to_dict() if self.counterexample is not None else None
             ),
             "hints": [h.to_dict() for h in self.hints],
-            "details": {k: _json_safe(v) for k, v in self.details.items()},
+            "details": _json_safe_mapping(self.details, set()),
         }
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ReportSummary:
     """Aggregate outcome counters across an analysis run."""
 
@@ -311,7 +345,7 @@ class ReportSummary:
         }
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class AnalysisReport:
     """Top-level report returned by the analyzer API and JSON serializer."""
 
@@ -342,24 +376,95 @@ class AnalysisReport:
             "warnings": list(self.warnings),
         }
 
-    def exit_code(self, fail_on: str = "inconclusive") -> int:
+    def exit_code(self, fail_on: str | FailOn = FailOn.INCONCLUSIVE) -> int:
         """Compute deterministic CLI exit code.
 
         - ``1`` when any check is ``REFUTED``
         - ``2`` when no check is ``REFUTED``, at least one is ``INCONCLUSIVE``,
-          and ``fail_on == "inconclusive"``
+          and ``fail_on`` is ``FailOn.INCONCLUSIVE`` (``"inconclusive"``)
         - ``0`` otherwise
+
+        Raises :class:`ValueError` if ``fail_on`` is not a recognized policy.
         """
+        if isinstance(fail_on, FailOn):
+            policy = fail_on
+        elif isinstance(fail_on, str):
+            try:
+                policy = FailOn(fail_on)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Invalid fail_on policy {fail_on!r}; expected 'inconclusive' or 'refuted'."
+                ) from exc
+        else:
+            raise ValueError(
+                f"Invalid fail_on policy {fail_on!r}; expected FailOn, 'inconclusive', or 'refuted'."
+            )
         if self.summary.refuted > 0:
             return 1
-        if self.summary.inconclusive > 0 and fail_on == "inconclusive":
+        if self.summary.inconclusive > 0 and policy is FailOn.INCONCLUSIVE:
             return 2
         return 0
 
 
-def _json_safe(value: Any) -> Any:
-    if value is None or isinstance(value, (bool, int, str)):
-        return value
+def _safe_int_json(value: int) -> int | str:
+    limit = sys.get_int_max_str_digits()
+    if limit > 0:
+        # Upper estimate: bit_length * log10(2) + 1
+        est_digits = (value.bit_length() * 30103) // 100000 + 1
+        if est_digits >= limit:
+            try:
+                text = str(value)
+            except ValueError:
+                return safe_repr(value)
+            if len(text) > limit:
+                return safe_repr(value)
+    return value
+
+
+def _json_safe_key(key: Any) -> str:
+    if isinstance(key, str):
+        return key
+    if isinstance(key, int) and not isinstance(key, bool):
+        conv = _safe_int_json(key)
+        return str(conv)
+    return safe_repr(key)
+
+
+def _json_safe_mapping(mapping: Mapping[Any, Any], seen: set[int]) -> dict[str, Any]:
+    obj_id = id(mapping)
+    if obj_id in seen:
+        return {"<cycle>": "<cycle>"}
+    seen.add(obj_id)
+    try:
+        raw_items = list(mapping.items())
+        base_keys = [_json_safe_key(k) for k, _ in raw_items]
+        counts: dict[str, int] = {}
+        for bk in base_keys:
+            counts[bk] = counts.get(bk, 0) + 1
+        out: dict[str, Any] = {}
+        used: set[str] = set()
+        for (orig_k, orig_v), bk in zip(raw_items, base_keys):
+            if counts[bk] == 1:
+                final_k = bk
+            else:
+                final_k = f"{type(orig_k).__name__}:{bk}"
+                suffix = 1
+                while final_k in used:
+                    final_k = f"{type(orig_k).__name__}:{bk}#{suffix}"
+                    suffix += 1
+            used.add(final_k)
+            out[final_k] = _json_safe(orig_v, _seen=seen)
+        return out
+    finally:
+        seen.discard(obj_id)
+
+
+def _json_safe(value: Any, *, _seen: set[int] | None = None) -> Any:
+    seen = _seen if _seen is not None else set()
+    if value is UNSET or value is None or isinstance(value, (bool, str)):
+        return None if value is UNSET else value
+    if isinstance(value, int):
+        return _safe_int_json(value)
     if isinstance(value, float):
         if value != value:  # NaN
             return "NaN"
@@ -369,7 +474,27 @@ def _json_safe(value: Any) -> Any:
             return "-Infinity"
         return value
     if isinstance(value, (list, tuple)):
-        return [_json_safe(item) for item in value]
-    if isinstance(value, dict):
-        return {str(k): _json_safe(v) for k, v in value.items()}
-    return repr(value)
+        obj_id = id(value)
+        if obj_id in seen:
+            return "<cycle>"
+        seen.add(obj_id)
+        try:
+            return [_json_safe(item, _seen=seen) for item in value]
+        finally:
+            seen.discard(obj_id)
+    if isinstance(value, (set, frozenset)):
+        obj_id = id(value)
+        if obj_id in seen:
+            return "<cycle>"
+        seen.add(obj_id)
+        try:
+            items = [_json_safe(item, _seen=seen) for item in value]
+            return sorted(
+                items,
+                key=lambda x: (type(x).__name__, json.dumps(x, sort_keys=True, allow_nan=False)),
+            )
+        finally:
+            seen.discard(obj_id)
+    if isinstance(value, Mapping):
+        return _json_safe_mapping(value, seen)
+    return safe_repr(value)

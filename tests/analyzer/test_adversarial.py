@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from guarantees.analyzer import Outcome, ReasonCode, analyze_source
+import pytest
+
+from guarantees.analyzer import Outcome, ProofBasis, ReasonCode, analyze_source
 from tests.conftest import find_check
 
 
@@ -21,12 +23,14 @@ def spoof_infinite(n: int) -> int:
     return n
 """
     rep = analyze_source(src)
-    t = find_check(rep, "terminates", function="spoof_infinite")
-    c = find_check(rep, "complexity", function="spoof_infinite")
-    assert t.outcome is not Outcome.VERIFIED
-    assert t.reason_code is ReasonCode.INVALID_INVARIANT
-    assert c.outcome is not Outcome.VERIFIED
-    assert c.reason_code is ReasonCode.INVALID_INVARIANT
+    term = find_check(rep, "terminates", function="spoof_infinite")
+    comp = find_check(rep, "complexity", function="spoof_infinite")
+    assert term.outcome is Outcome.INCONCLUSIVE
+    assert term.proof_basis is ProofBasis.UNPROVEN_SUBSET
+    assert term.reason_code is ReasonCode.INVALID_INVARIANT
+    assert comp.outcome is Outcome.INCONCLUSIVE
+    assert comp.proof_basis is ProofBasis.UNPROVEN_SUBSET
+    assert comp.reason_code is ReasonCode.INVALID_INVARIANT
 
 
 def test_non_inductive_invariant_cannot_spoof_terminates() -> None:
@@ -47,27 +51,79 @@ def non_inductive(n: int) -> int:
     return n
 """
     rep = analyze_source(src)
-    res = find_check(rep, "terminates")
+    res = find_check(rep, "terminates", function="non_inductive")
     assert res.outcome is Outcome.INCONCLUSIVE
+    assert res.proof_basis is ProofBasis.UNPROVEN_SUBSET
     assert res.reason_code is ReasonCode.WEAK_INVARIANT
 
 
-def test_max_memory_string_repeat_concat_and_unverified_while_rank() -> None:
+def test_valid_inductive_invariant_and_rank_verify_terminates() -> None:
+    """Positive control paired with invalid/weak invariant rejections."""
     src = """
-from guarantees import max_memory, requires
+from guarantees import terminates
+
+@terminates
+def valid_countdown(n: int) -> int:
+    flag = 0
+    while n > 0:
+        # invariant: flag == 0
+        # decreases: n
+        n -= 1
+    return flag
+"""
+    res = find_check(analyze_source(src), "terminates", function="valid_countdown")
+    assert res.outcome is Outcome.VERIFIED
+    assert res.proof_basis is ProofBasis.DEDUCTIVE_SMT
+    assert res.reason_code is None
+
+
+@pytest.mark.parametrize(
+    ("fn_name", "src", "outcome", "basis", "reason"),
+    [
+        (
+            "big_string_repeat",
+            """
+from guarantees import max_memory
 
 @max_memory(bytes=512)
 def big_string_repeat(n: int) -> str:
     return "a" * n
+""",
+            Outcome.REFUTED,
+            ProofBasis.COUNTEREXAMPLE_SMT,
+            ReasonCode.MEMORY_EXCEEDED,
+        ),
+        (
+            "bounded_string_repeat",
+            """
+from guarantees import max_memory, requires
 
 @requires(lambda n: 0 <= n <= 10)
 @max_memory(bytes=512)
 def bounded_string_repeat(n: int) -> str:
     return "a" * n
+""",
+            Outcome.VERIFIED,
+            ProofBasis.DEDUCTIVE_SMT,
+            None,
+        ),
+        (
+            "unbounded_string_concat",
+            """
+from guarantees import max_memory
 
 @max_memory(bytes=256)
 def unbounded_string_concat(a: str, b: str) -> str:
     return a + b
+""",
+            Outcome.REFUTED,
+            ProofBasis.COUNTEREXAMPLE_SMT,
+            ReasonCode.MEMORY_EXCEEDED,
+        ),
+        (
+            "fake_rank_alloc_loop",
+            """
+from guarantees import max_memory
 
 @max_memory(bytes=1024)
 def fake_rank_alloc_loop(n: int) -> list[int]:
@@ -77,14 +133,24 @@ def fake_rank_alloc_loop(n: int) -> list[int]:
         out.append(1)
         n += 1
     return out
-"""
-    rep = analyze_source(src)
-    assert find_check(rep, "max_memory", function="big_string_repeat").reason_code is ReasonCode.MEMORY_EXCEEDED
-    assert find_check(rep, "max_memory", function="bounded_string_repeat").outcome is Outcome.VERIFIED
-    assert find_check(rep, "max_memory", function="unbounded_string_concat").reason_code is ReasonCode.MEMORY_EXCEEDED
-    fake = find_check(rep, "max_memory", function="fake_rank_alloc_loop")
-    assert fake.outcome is not Outcome.VERIFIED
-    assert fake.reason_code is ReasonCode.NON_DECREASING_RANK
+""",
+            Outcome.INCONCLUSIVE,
+            ProofBasis.UNPROVEN_SUBSET,
+            ReasonCode.NON_DECREASING_RANK,
+        ),
+    ],
+)
+def test_max_memory_string_allocs_and_unverified_while_rank(
+    fn_name: str,
+    src: str,
+    outcome: Outcome,
+    basis: ProofBasis,
+    reason: ReasonCode | None,
+) -> None:
+    res = find_check(analyze_source(src), "max_memory", function=fn_name)
+    assert res.outcome is outcome
+    assert res.proof_basis is basis
+    assert res.reason_code is reason
 
 
 def test_no_raise_rejects_decorated_callee_missing_no_raise() -> None:
@@ -100,15 +166,40 @@ def can_crash(x: int) -> int:
 def caller(x: int) -> int:
     return can_crash(x)
 """
-    rep = analyze_source(src)
-    res = find_check(rep, "no_raise", function="caller")
+    res = find_check(analyze_source(src), "no_raise", function="caller")
     assert res.outcome is Outcome.INCONCLUSIVE
+    assert res.proof_basis is ProofBasis.UNPROVEN_SUBSET
     assert res.reason_code is ReasonCode.MISSING_CALLEE_SPEC
 
 
-def test_no_leak_catches_aliased_param_mutation_in_branch_and_logger_method() -> None:
+def test_no_raise_accepts_callee_with_verified_no_raise_contract() -> None:
+    """Positive control: calling a function carrying `@no_raise` verifies the caller."""
     src = """
-import logging
+from guarantees import pure, no_raise, requires
+
+@pure
+@requires(lambda x: x != 0)
+@no_raise
+def safe_inv(x: int) -> int:
+    return 1 // x
+
+@requires(lambda x: x > 0)
+@no_raise
+def caller(x: int) -> int:
+    return safe_inv(x)
+"""
+    res = find_check(analyze_source(src), "no_raise", function="caller")
+    assert res.outcome is Outcome.VERIFIED
+    assert res.proof_basis is ProofBasis.DEDUCTIVE_SMT
+    assert res.reason_code is None
+
+
+@pytest.mark.parametrize(
+    ("fn_name", "src", "outcome", "basis", "reason"),
+    [
+        (
+            "leak_via_alias_append",
+            """
 from guarantees import no_leak
 
 @no_leak(["secret"])
@@ -117,6 +208,15 @@ def leak_via_alias_append(out: list[int], secret: int, flag: bool) -> int:
     if flag:
         alias.append(secret)
     return 0
+""",
+            Outcome.REFUTED,
+            ProofBasis.COUNTEREXAMPLE_STATIC,
+            ReasonCode.SECRET_LEAK,
+        ),
+        (
+            "leak_via_alias_index",
+            """
+from guarantees import no_leak
 
 @no_leak(["secret"])
 def leak_via_alias_index(out: list[int], secret: int, flag: bool) -> int:
@@ -124,59 +224,159 @@ def leak_via_alias_index(out: list[int], secret: int, flag: bool) -> int:
     if flag:
         alias[0] = secret
     return 0
+""",
+            Outcome.REFUTED,
+            ProofBasis.COUNTEREXAMPLE_STATIC,
+            ReasonCode.SECRET_LEAK,
+        ),
+        (
+            "leak_via_logger_instance",
+            """
+import logging
+from guarantees import no_leak
 
 @no_leak(["secret"])
 def leak_via_logger_instance(logger: logging.Logger, secret: int) -> int:
     logger.info(secret)
     return 0
-"""
-    rep = analyze_source(src)
-    assert find_check(rep, "no_leak", function="leak_via_alias_append").outcome is Outcome.REFUTED
-    assert find_check(rep, "no_leak", function="leak_via_alias_index").outcome is Outcome.REFUTED
-    assert find_check(rep, "no_leak", function="leak_via_logger_instance").outcome is Outcome.REFUTED
+""",
+            Outcome.REFUTED,
+            ProofBasis.COUNTEREXAMPLE_STATIC,
+            ReasonCode.SECRET_LEAK,
+        ),
+        (
+            "fresh_local_list_append_safe",
+            """
+from guarantees import no_leak
+
+@no_leak(["secret"])
+def fresh_local_list_append_safe(out: list[int], secret: int, flag: bool) -> int:
+    local = []
+    if flag:
+        local.append(secret)
+    return 0
+""",
+            Outcome.VERIFIED,
+            ProofBasis.DEDUCTIVE_EFFECT,
+            None,
+        ),
+    ],
+)
+def test_no_leak_aliased_param_mutation_and_logger_method(
+    fn_name: str,
+    src: str,
+    outcome: Outcome,
+    basis: ProofBasis,
+    reason: ReasonCode | None,
+) -> None:
+    res = find_check(analyze_source(src), "no_leak", function=fn_name)
+    assert res.outcome is outcome
+    assert res.proof_basis is basis
+    assert res.reason_code is reason
 
 
-def test_ieee754_nan_refutes_float_idempotent_and_monotonic_unless_guarded() -> None:
-    src = """
-import math
-from guarantees import idempotent, monotonic, requires
+@pytest.mark.parametrize(
+    ("guarantee", "fn_name", "src", "outcome", "basis", "reason"),
+    [
+        (
+            "idempotent",
+            "float_id_unguarded",
+            """
+from guarantees import idempotent
 
 @idempotent
 def float_id_unguarded(x: float) -> float:
     return x
+""",
+            Outcome.REFUTED,
+            ProofBasis.COUNTEREXAMPLE_SMT,
+            ReasonCode.NOT_IDEMPOTENT,
+        ),
+        (
+            "idempotent",
+            "float_id_guarded",
+            """
+import math
+from guarantees import idempotent, requires
 
 @requires(lambda x: not math.isnan(x))
 @idempotent
 def float_id_guarded(x: float) -> float:
     return x
+""",
+            Outcome.VERIFIED,
+            ProofBasis.DEDUCTIVE_SMT,
+            None,
+        ),
+        (
+            "monotonic",
+            "float_sub_self_nan",
+            """
+from guarantees import monotonic
 
 @monotonic
 def float_sub_self_nan(x: float) -> float:
     return x - x
+""",
+            Outcome.REFUTED,
+            ProofBasis.COUNTEREXAMPLE_SMT,
+            ReasonCode.NOT_MONOTONIC,
+        ),
+        (
+            "monotonic",
+            "float_sub_self_finite",
+            """
+import math
+from guarantees import monotonic, requires
 
 @requires(lambda x: math.isfinite(x))
 @monotonic
 def float_sub_self_finite(x: float) -> float:
     return x - x
-"""
-    rep = analyze_source(src)
-    assert find_check(rep, "idempotent", function="float_id_unguarded").reason_code is ReasonCode.NOT_IDEMPOTENT
-    assert find_check(rep, "idempotent", function="float_id_guarded").outcome is Outcome.VERIFIED
-    assert find_check(rep, "monotonic", function="float_sub_self_nan").reason_code is ReasonCode.NOT_MONOTONIC
-    assert find_check(rep, "monotonic", function="float_sub_self_finite").outcome is Outcome.VERIFIED
+""",
+            Outcome.VERIFIED,
+            ProofBasis.DEDUCTIVE_SMT,
+            None,
+        ),
+    ],
+)
+def test_ieee754_nan_float_idempotent_and_monotonic(
+    guarantee: str,
+    fn_name: str,
+    src: str,
+    outcome: Outcome,
+    basis: ProofBasis,
+    reason: ReasonCode | None,
+) -> None:
+    res = find_check(analyze_source(src), guarantee, function=fn_name)
+    assert res.outcome is outcome
+    assert res.proof_basis is basis
+    assert res.reason_code is reason
 
 
-def test_pure_rejects_tuple_global_containing_mutable_list() -> None:
-    src = """
+@pytest.mark.parametrize(
+    ("const_rhs", "outcome", "basis", "reason"),
+    [
+        ("(1, [2, 3])", Outcome.REFUTED, ProofBasis.COUNTEREXAMPLE_STATIC, ReasonCode.GLOBAL_READ),
+        ("(1, (2, 3))", Outcome.VERIFIED, ProofBasis.DEDUCTIVE_EFFECT, None),
+    ],
+)
+def test_pure_nested_tuple_global_immutability(
+    const_rhs: str,
+    outcome: Outcome,
+    basis: ProofBasis,
+    reason: ReasonCode | None,
+) -> None:
+    src = f"""
 from guarantees import pure
 
-SEMI_MUTABLE = (1, [2, 3])
+CONST_VAL = {const_rhs}
 
 @pure
 def read_nested_global() -> int:
-    return SEMI_MUTABLE[0]
+    return CONST_VAL[0]
 """
-    rep = analyze_source(src)
-    res = find_check(rep, "pure")
-    assert res.outcome is Outcome.REFUTED
-    assert res.reason_code is ReasonCode.GLOBAL_READ
+    res = find_check(analyze_source(src), "pure", function="read_nested_global")
+    assert res.outcome is outcome
+    assert res.proof_basis is basis
+    assert res.reason_code is reason

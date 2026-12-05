@@ -5,19 +5,28 @@ from __future__ import annotations
 import json
 import os
 import sys
+from typing import TextIO
 
 from guarantees.analyzer.results import AnalysisReport, CheckResult, Outcome
+from guarantees.exceptions import safe_repr
+
+_SYNTHETIC_GUARANTEES = frozenset({"parse", "decorator"})
 
 
-def _supports_color(stream_is_tty: bool) -> bool:
+def _supports_color(stream: TextIO | None = None) -> bool:
     if os.environ.get("NO_COLOR"):
         return False
-    return stream_is_tty
+    term = os.environ.get("TERM", "")
+    if term.strip().lower() == "dumb":
+        return False
+    target = sys.stdout if stream is None else stream
+    isatty = getattr(target, "isatty", None)
+    return bool(isatty()) if callable(isatty) else False
 
 
 def format_json(report: AnalysisReport, *, indent: int = 2) -> str:
-    """Serialize ``report`` as schema-versioned JSON (``schema_version: "1.0"``)."""
-    return json.dumps(report.to_dict(), indent=indent, sort_keys=False)
+    """Serialize ``report`` as strict RFC 8259 JSON (``schema_version: "1.0"``)."""
+    return json.dumps(report.to_dict(), indent=indent, sort_keys=False, allow_nan=False)
 
 
 def format_text(
@@ -25,9 +34,10 @@ def format_text(
     *,
     color: bool | None = None,
     verbose: bool = False,
+    stream: TextIO | None = None,
 ) -> str:
-    """Render a deterministic, human-readable summary of all verification outcomes."""
-    use_color = _supports_color(sys.stdout.isatty()) if color is None else color
+    """Render a deterministic, ASCII-safe human-readable verification summary."""
+    use_color = _supports_color(stream) if color is None else color
 
     def _badge(res: CheckResult) -> str:
         if res.outcome is Outcome.VERIFIED:
@@ -44,7 +54,8 @@ def format_text(
     lines: list[str] = []
     for res in report.results:
         loc_txt = res.location.format_short()
-        lines.append(f"{_badge(res)} {res.qualname} @{res.guarantee} ({loc_txt})")
+        g_label = res.guarantee if res.guarantee in _SYNTHETIC_GUARANTEES else f"@{res.guarantee}"
+        lines.append(f"{_badge(res)} {res.qualname} {g_label} ({loc_txt})")
         lines.append(f"  {res.message}")
         if res.counterexample is not None:
             inline = res.counterexample.format_inline()
@@ -57,19 +68,22 @@ def format_text(
                 for sline in hint.suggestion.splitlines():
                     lines.append(f"    -> {sline}")
         if verbose and res.details:
-            detail_str = ", ".join(f"{k}={v!r}" for k, v in res.details.items())
+            detail_str = ", ".join(f"{k}={safe_repr(v)}" for k, v in res.details.items())
             lines.append(f"  Details: {detail_str}")
 
     if report.warnings:
-        lines.append("")
+        if lines:
+            lines.append("")
         for warn in report.warnings:
             lines.append(f"Warning: {warn}")
 
     s = report.summary
+    check_word = "check" if s.total == 1 else "checks"
     stat_note = f" ({s.statistically_verified} statistically)" if s.statistically_verified else ""
-    lines.append("")
+    if lines:
+        lines.append("")
     lines.append(
-        f"Summary: {s.total} checks — "
+        f"Summary: {s.total} {check_word} -- "
         f"{s.verified} verified{stat_note}, "
         f"{s.refuted} refuted, "
         f"{s.inconclusive} inconclusive."

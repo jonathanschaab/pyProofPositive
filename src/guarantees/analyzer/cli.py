@@ -3,16 +3,39 @@
 from __future__ import annotations
 
 import argparse
+import logging
 import sys
 from collections.abc import Sequence
 from pathlib import Path
 
 from guarantees import __version__
-from guarantees.analyzer.config import AnalyzerConfig, FailOn
-from guarantees.analyzer.engine import analyze_paths
+from guarantees.analyzer.config import AnalyzerConfig, ConfigError, FailOn, find_config_start_dir
+from guarantees.analyzer.engine import VALID_ONLY_GUARANTEES, analyze_paths
 from guarantees.analyzer.reporter import format_json, format_text
 
 EXIT_USAGE_ERROR = 3
+
+
+def _safe_write_stdout(text: str) -> None:
+    """Write ``text`` followed by newline, falling back safely on narrow console encodings."""
+    try:
+        sys.stdout.write(text + "\n")
+    except UnicodeEncodeError:
+        enc = getattr(sys.stdout, "encoding", None) or "ascii"
+        safe = (text + "\n").encode(enc, errors="replace").decode(enc, errors="replace")
+        sys.stdout.write(safe)
+
+
+def _configure_verbose_logging() -> tuple[logging.Logger, int, logging.Handler | None]:
+    logger = logging.getLogger("guarantees.analyzer")
+    prev_level = logger.level
+    logger.setLevel(logging.INFO)
+    added_handler: logging.Handler | None = None
+    if not logger.handlers:
+        added_handler = logging.StreamHandler(sys.stderr)
+        added_handler.setFormatter(logging.Formatter("%(levelname)s: %(message)s"))
+        logger.addHandler(added_handler)
+    return (logger, prev_level, added_handler)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -79,7 +102,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--function",
         action="append",
         default=[],
-        help="Verify only the named function(s) (repeatable).",
+        help="Verify only the named function(s) (name, qualname, or canonical name; repeatable).",
     )
     check_p.add_argument(
         "--no-color",
@@ -89,7 +112,7 @@ def build_parser() -> argparse.ArgumentParser:
     check_p.add_argument(
         "--verbose",
         action="store_true",
-        help="Include solver timing, SPRT metadata, and cost details in text output.",
+        help="Include check detail metadata (e.g. SPRT and cost details) and INFO diagnostic logs.",
     )
     return parser
 
@@ -111,6 +134,29 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"Error: path(s) not found: {', '.join(missing)}", file=sys.stderr)
         return EXIT_USAGE_ERROR
 
+    non_py = [str(p) for p in ns.paths if p.is_file() and p.suffix != ".py"]
+    if non_py:
+        print(
+            f"Error: explicit file path(s) must end with '.py': {', '.join(non_py)}",
+            file=sys.stderr,
+        )
+        return EXIT_USAGE_ERROR
+
+    missing_stubs = [str(p) for p in ns.stubs if not p.exists()]
+    if missing_stubs:
+        print(f"Error: --stubs path(s) not found: {', '.join(missing_stubs)}", file=sys.stderr)
+        return EXIT_USAGE_ERROR
+
+    unknown_only = sorted({name for name in ns.only if name not in VALID_ONLY_GUARANTEES})
+    if unknown_only:
+        valid_str = ", ".join(sorted(VALID_ONLY_GUARANTEES))
+        print(
+            f"Error: unknown guarantee name(s) in --only: {', '.join(unknown_only)}. "
+            f"Valid names: {valid_str}.",
+            file=sys.stderr,
+        )
+        return EXIT_USAGE_ERROR
+
     if ns.timeout_ms is not None and ns.timeout_ms <= 0:
         print("Error: --timeout-ms must be positive.", file=sys.stderr)
         return EXIT_USAGE_ERROR
@@ -119,22 +165,44 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("Error: --bmc-depth must be non-negative.", file=sys.stderr)
         return EXIT_USAGE_ERROR
 
-    start_dir = ns.paths[0].parent if ns.paths[0].is_file() else ns.paths[0]
-    cfg = AnalyzerConfig.from_project(
-        start_dir,
-        stub_paths=tuple(p.resolve() for p in ns.stubs),
-        timeout_ms=ns.timeout_ms,
-        bmc_depth=ns.bmc_depth,
-        fail_on=FailOn(ns.fail_on) if ns.fail_on is not None else None,
-        allow_exec=bool(ns.allow_exec),
-        only_guarantees=frozenset(ns.only),
-        only_functions=frozenset(ns.function),
-    )
+    start_dir = find_config_start_dir(ns.paths)
+    try:
+        cfg = AnalyzerConfig.from_project(
+            start_dir,
+            stub_paths=tuple(p.resolve() for p in ns.stubs),
+            timeout_ms=ns.timeout_ms,
+            bmc_depth=ns.bmc_depth,
+            fail_on=FailOn(ns.fail_on) if ns.fail_on is not None else None,
+            allow_exec=bool(ns.allow_exec),
+            only_guarantees=frozenset(ns.only),
+            only_functions=frozenset(ns.function),
+        )
+    except ConfigError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return EXIT_USAGE_ERROR
 
-    report = analyze_paths(ns.paths, config=cfg)
+    log_state: tuple[logging.Logger, int, logging.Handler | None] | None = None
+    if ns.verbose:
+        log_state = _configure_verbose_logging()
+    try:
+        report = analyze_paths(ns.paths, config=cfg)
+    finally:
+        if log_state is not None:
+            logger, prev_level, added = log_state
+            logger.setLevel(prev_level)
+            if added is not None:
+                logger.removeHandler(added)
+
     if ns.format == "json":
-        print(format_json(report))
+        _safe_write_stdout(format_json(report))
     else:
-        print(format_text(report, color=False if ns.no_color else None, verbose=ns.verbose))
+        _safe_write_stdout(
+            format_text(
+                report,
+                color=False if ns.no_color else None,
+                verbose=ns.verbose,
+                stream=sys.stdout,
+            )
+        )
 
-    return report.exit_code(cfg.fail_on.value)
+    return report.exit_code(cfg.fail_on)

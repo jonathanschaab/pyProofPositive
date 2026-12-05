@@ -1,4 +1,4 @@
-"""Milestones 3–5 tests: Z3 semantics, binary_search, resources, hyperproperties, SPRT, shapes."""
+"""Z3 semantics, binary_search, resources, hyperproperties, SPRT, and shape verification tests."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from tests.conftest import find_check, marker_line
 
 
 def test_headline_binary_search_all_guarantees_verified() -> None:
-    """The specification's complete binary_search example verifies on all guarantees."""
+    """The complete binary_search example verifies on all attached guarantees."""
     src = '''
 from guarantees import (
     requires, pure, terminates, no_raise,
@@ -40,10 +40,19 @@ def binary_search(arr: list[int], target: int) -> int:
     return -1
 '''
     rep = analyze_source(src)
-    expected = ("pure", "terminates", "no_raise", "complexity", "max_memory", "returns")
-    for g in expected:
-        res = find_check(rep, g, function="binary_search")
-        assert res.outcome is Outcome.VERIFIED, f"@{g} failed: {res.message} {res.hints}"
+    expected = {
+        "pure": ProofBasis.DEDUCTIVE_EFFECT,
+        "terminates": ProofBasis.DEDUCTIVE_SMT,
+        "no_raise": ProofBasis.DEDUCTIVE_SMT,
+        "complexity": ProofBasis.DEDUCTIVE_SMT,
+        "max_memory": ProofBasis.DEDUCTIVE_SMT,
+        "returns": ProofBasis.DEDUCTIVE_SMT,
+    }
+    for guarantee, expected_basis in expected.items():
+        res = find_check(rep, guarantee, function="binary_search")
+        assert res.outcome is Outcome.VERIFIED, f"@{guarantee} failed: {res.message} {res.hints}"
+        assert res.proof_basis is expected_basis
+        assert res.reason_code is None
     assert rep.summary.refuted == 0
     assert rep.summary.inconclusive == 0
 
@@ -93,8 +102,10 @@ from guarantees import requires, ensures
 def div_mod(x: int, y: int) -> tuple[int, int]:
     return (x // y, x % y)
 """
-    rep = analyze_source(src)
-    assert find_check(rep, "ensures").outcome is Outcome.VERIFIED
+    res = find_check(analyze_source(src), "ensures", function="div_mod")
+    assert res.outcome is Outcome.VERIFIED
+    assert res.proof_basis is ProofBasis.DEDUCTIVE_SMT
+    assert res.reason_code is None
 
 
 def test_negative_list_indexing_exact_bounds() -> None:
@@ -116,22 +127,54 @@ def second_last_fails(arr: list[int]) -> int:
     return arr[-2]
 """
     rep = analyze_source(src)
-    assert find_check(rep, "no_raise", function="last_ok").outcome is Outcome.VERIFIED
+    ok = find_check(rep, "no_raise", function="last_ok")
+    assert ok.outcome is Outcome.VERIFIED
+    assert ok.proof_basis is ProofBasis.DEDUCTIVE_SMT
+    assert ok.reason_code is None
+
     bad = find_check(rep, "no_raise", function="last_empty_fails")
     assert bad.outcome is Outcome.REFUTED
+    assert bad.proof_basis is ProofBasis.COUNTEREXAMPLE_SMT
     assert bad.reason_code is ReasonCode.INDEX_OUT_OF_BOUNDS
     assert bad.location.line == marker_line(src, "idx_fail")
-    assert bad.counterexample is not None and bad.counterexample.inputs["arr"] == []
+    assert bad.counterexample is not None
+    assert bad.counterexample.inputs["arr"] == []
 
     bad2 = find_check(rep, "no_raise", function="second_last_fails")
     assert bad2.outcome is Outcome.REFUTED
-    assert len(bad2.counterexample.inputs["arr"]) == 1  # type: ignore[union-attr]
+    assert bad2.proof_basis is ProofBasis.COUNTEREXAMPLE_SMT
+    assert bad2.reason_code is ReasonCode.INDEX_OUT_OF_BOUNDS
+    assert bad2.counterexample is not None
+    assert len(bad2.counterexample.inputs["arr"]) == 1
 
 
-def test_short_circuit_and_try_except_and_optional_and_dict() -> None:
+@pytest.mark.parametrize(
+    ("fn_name", "outcome", "basis", "reason"),
+    [
+        ("short_circuit_div", Outcome.VERIFIED, ProofBasis.DEDUCTIVE_SMT, None),
+        ("unsafe_div", Outcome.REFUTED, ProofBasis.COUNTEREXAMPLE_SMT, ReasonCode.DIVISION_BY_ZERO),
+        ("subclass_allowed", Outcome.VERIFIED, ProofBasis.DEDUCTIVE_SMT, None),
+        ("caught_div", Outcome.VERIFIED, ProofBasis.DEDUCTIVE_SMT, None),
+        ("uncaught_other", Outcome.REFUTED, ProofBasis.COUNTEREXAMPLE_SMT, ReasonCode.DIVISION_BY_ZERO),
+        ("finally_suppresses", Outcome.INCONCLUSIVE, ProofBasis.UNPROVEN_SUBSET, ReasonCode.UNSUPPORTED_CONSTRUCT),
+        ("opt_safe", Outcome.VERIFIED, ProofBasis.DEDUCTIVE_SMT, None),
+        ("opt_unsafe", Outcome.REFUTED, ProofBasis.COUNTEREXAMPLE_SMT, ReasonCode.NONE_DEREFERENCE),
+        ("dict_safe", Outcome.VERIFIED, ProofBasis.DEDUCTIVE_SMT, None),
+        ("dict_unsafe", Outcome.REFUTED, ProofBasis.COUNTEREXAMPLE_SMT, ReasonCode.KEY_ERROR),
+        ("sqrt_safe", Outcome.VERIFIED, ProofBasis.DEDUCTIVE_SMT, None),
+        ("sqrt_unsafe", Outcome.REFUTED, ProofBasis.COUNTEREXAMPLE_SMT, ReasonCode.DOMAIN_ERROR),
+        ("range_zero_step", Outcome.REFUTED, ProofBasis.COUNTEREXAMPLE_SMT, ReasonCode.DOMAIN_ERROR),
+    ],
+)
+def test_no_raise_short_circuit_try_optional_dict_and_math(
+    fn_name: str,
+    outcome: Outcome,
+    basis: ProofBasis,
+    reason: ReasonCode | None,
+) -> None:
     src = """
 import math
-from guarantees import no_raise, requires, returns, ensures
+from guarantees import no_raise, requires
 
 @no_raise
 def short_circuit_div(x: int, y: int) -> bool:
@@ -203,6 +246,20 @@ def range_zero_step(n: int, step: int) -> int:
     for i in range(0, n, step):
         total += i
     return total
+"""
+    res = find_check(analyze_source(src), "no_raise", function=fn_name)
+    assert res.outcome is outcome
+    assert res.proof_basis is basis
+    assert res.reason_code is reason
+    if fn_name == "unsafe_div":
+        assert res.location.line == marker_line(src, "div_line")
+        assert res.counterexample is not None
+        assert res.counterexample.inputs["y"] == 0
+
+
+def test_returns_bool_drift_and_in_set_and_helper_inlining() -> None:
+    src = """
+from guarantees import returns, ensures
 
 @returns(type=int)
 def bool_drift(x: int) -> int:
@@ -228,27 +285,20 @@ def clamp_0_10(x: int) -> int:
     return _clamp(x, 0, 10)
 """
     rep = analyze_source(src)
-    assert find_check(rep, "no_raise", function="short_circuit_div").outcome is Outcome.VERIFIED
-    ud = find_check(rep, "no_raise", function="unsafe_div")
-    assert ud.outcome is Outcome.REFUTED
-    assert ud.reason_code is ReasonCode.DIVISION_BY_ZERO
-    assert ud.location.line == marker_line(src, "div_line")
-    assert ud.counterexample is not None and ud.counterexample.inputs["y"] == 0
+    bd = find_check(rep, "returns", function="bool_drift")
+    assert bd.outcome is Outcome.REFUTED
+    assert bd.proof_basis is ProofBasis.COUNTEREXAMPLE_SMT
+    assert bd.reason_code is ReasonCode.RETURN_TYPE_MISMATCH
 
-    assert find_check(rep, "no_raise", function="subclass_allowed").outcome is Outcome.VERIFIED
-    assert find_check(rep, "no_raise", function="caught_div").outcome is Outcome.VERIFIED
-    assert find_check(rep, "no_raise", function="uncaught_other").outcome is Outcome.REFUTED
-    assert find_check(rep, "no_raise", function="finally_suppresses").outcome is Outcome.INCONCLUSIVE
-    assert find_check(rep, "no_raise", function="opt_safe").outcome is Outcome.VERIFIED
-    assert find_check(rep, "no_raise", function="opt_unsafe").reason_code is ReasonCode.NONE_DEREFERENCE
-    assert find_check(rep, "no_raise", function="dict_safe").outcome is Outcome.VERIFIED
-    assert find_check(rep, "no_raise", function="dict_unsafe").reason_code is ReasonCode.KEY_ERROR
-    assert find_check(rep, "no_raise", function="sqrt_safe").outcome is Outcome.VERIFIED
-    assert find_check(rep, "no_raise", function="sqrt_unsafe").reason_code is ReasonCode.DOMAIN_ERROR
-    assert find_check(rep, "no_raise", function="range_zero_step").outcome is Outcome.REFUTED
-    assert find_check(rep, "returns", function="bool_drift").reason_code is ReasonCode.RETURN_TYPE_MISMATCH
-    assert find_check(rep, "returns", function="sign").outcome is Outcome.VERIFIED
-    assert find_check(rep, "ensures", function="clamp_0_10").outcome is Outcome.VERIFIED
+    sg = find_check(rep, "returns", function="sign")
+    assert sg.outcome is Outcome.VERIFIED
+    assert sg.proof_basis is ProofBasis.DEDUCTIVE_SMT
+    assert sg.reason_code is None
+
+    cl = find_check(rep, "ensures", function="clamp_0_10")
+    assert cl.outcome is Outcome.VERIFIED
+    assert cl.proof_basis is ProofBasis.DEDUCTIVE_SMT
+    assert cl.reason_code is None
 
 
 def test_unsatisfiable_requires_emits_warning() -> None:
@@ -262,9 +312,27 @@ def vacuous(x: int) -> int:
 """
     rep = analyze_source(src)
     assert any("unsatisfiable" in w.lower() for w in rep.warnings)
+    req = find_check(rep, "requires", function="vacuous")
+    assert req.outcome is Outcome.REFUTED
+    assert req.proof_basis is ProofBasis.COUNTEREXAMPLE_SMT
+    assert req.reason_code is ReasonCode.INVALID_SPEC
 
 
-def test_no_nan_or_inf_ieee754() -> None:
+@pytest.mark.parametrize(
+    ("fn_name", "outcome", "basis", "reason"),
+    [
+        ("bounded_add", Outcome.VERIFIED, ProofBasis.DEDUCTIVE_SMT, None),
+        ("overflow_mul", Outcome.REFUTED, ProofBasis.COUNTEREXAMPLE_SMT, ReasonCode.NAN_OR_INF),
+        ("inf_cancel_bug", Outcome.REFUTED, ProofBasis.COUNTEREXAMPLE_SMT, ReasonCode.NAN_OR_INF),
+        ("finite_cancel_ok", Outcome.VERIFIED, ProofBasis.DEDUCTIVE_SMT, None),
+    ],
+)
+def test_no_nan_or_inf_ieee754(
+    fn_name: str,
+    outcome: Outcome,
+    basis: ProofBasis,
+    reason: ReasonCode | None,
+) -> None:
     src = """
 import math
 from guarantees import no_nan_or_inf, requires
@@ -287,11 +355,10 @@ def inf_cancel_bug(x: float) -> float:
 def finite_cancel_ok(x: float) -> float:
     return x - x
 """
-    rep = analyze_source(src)
-    assert find_check(rep, "no_nan_or_inf", function="bounded_add").outcome is Outcome.VERIFIED
-    assert find_check(rep, "no_nan_or_inf", function="overflow_mul").reason_code is ReasonCode.NAN_OR_INF
-    assert find_check(rep, "no_nan_or_inf", function="inf_cancel_bug").reason_code is ReasonCode.NAN_OR_INF
-    assert find_check(rep, "no_nan_or_inf", function="finite_cancel_ok").outcome is Outcome.VERIFIED
+    res = find_check(analyze_source(src), "no_nan_or_inf", function=fn_name)
+    assert res.outcome is outcome
+    assert res.proof_basis is basis
+    assert res.reason_code is reason
 
 
 def test_weak_invariant_is_inconclusive_never_false_refuted() -> None:
@@ -322,10 +389,12 @@ def buggy_oob_loop(arr: list[int]) -> int:
     rep = analyze_source(src)
     weak = find_check(rep, "no_raise", function="safe_weak_inv")
     assert weak.outcome is Outcome.INCONCLUSIVE
+    assert weak.proof_basis is ProofBasis.UNPROVEN_SUBSET
     assert weak.reason_code is ReasonCode.WEAK_INVARIANT
 
     buggy = find_check(rep, "no_raise", function="buggy_oob_loop")
     assert buggy.outcome is Outcome.REFUTED
+    assert buggy.proof_basis is ProofBasis.COUNTEREXAMPLE_SMT
     assert buggy.reason_code is ReasonCode.INDEX_OUT_OF_BOUNDS
 
 
@@ -339,15 +408,31 @@ def may_alias(a: list[int], b: list[int]) -> int:
     a[0] = 99
     return b[0]
 """
-    rep = analyze_source(src)
-    res = find_check(rep, "ensures", function="may_alias")
+    res = find_check(analyze_source(src), "ensures", function="may_alias")
     assert res.outcome is Outcome.INCONCLUSIVE
+    assert res.proof_basis is ProofBasis.UNPROVEN_SUBSET
     assert res.reason_code is ReasonCode.ALIASING_UNSUPPORTED
 
 
-def test_termination_loops_mutated_iterable_and_recursion() -> None:
+@pytest.mark.parametrize(
+    ("fn_name", "outcome", "basis", "reason"),
+    [
+        ("countdown", Outcome.VERIFIED, ProofBasis.DEDUCTIVE_SMT, None),
+        ("bad_grow", Outcome.INCONCLUSIVE, ProofBasis.UNPROVEN_SUBSET, ReasonCode.NON_DECREASING_RANK),
+        ("neg_rank", Outcome.INCONCLUSIVE, ProofBasis.UNPROVEN_SUBSET, ReasonCode.NEGATIVE_RANK),
+        ("infinite_true", Outcome.REFUTED, ProofBasis.COUNTEREXAMPLE_STATIC, ReasonCode.NON_TERMINATING),
+        ("finite_for", Outcome.VERIFIED, ProofBasis.DEDUCTIVE_SMT, None),
+        ("grow_iterated", Outcome.REFUTED, ProofBasis.COUNTEREXAMPLE_STATIC, ReasonCode.MUTATED_ITERABLE),
+    ],
+)
+def test_termination_loops_and_iterables(
+    fn_name: str,
+    outcome: Outcome,
+    basis: ProofBasis,
+    reason: ReasonCode | None,
+) -> None:
     src = """
-from guarantees import terminates, requires
+from guarantees import terminates
 
 @terminates
 def countdown(n: int) -> int:
@@ -389,6 +474,31 @@ def grow_iterated(arr: list[int]) -> int:
     for x in arr:
         alias.append(x)
     return len(arr)
+"""
+    res = find_check(analyze_source(src), "terminates", function=fn_name)
+    assert res.outcome is outcome
+    assert res.proof_basis is basis
+    assert res.reason_code is reason
+
+
+@pytest.mark.parametrize(
+    ("fn_name", "outcome", "basis", "reason"),
+    [
+        ("fact", Outcome.VERIFIED, ProofBasis.DEDUCTIVE_SMT, None),
+        ("is_even", Outcome.VERIFIED, ProofBasis.DEDUCTIVE_SMT, None),
+        ("is_odd", Outcome.VERIFIED, ProofBasis.DEDUCTIVE_SMT, None),
+        ("bad_rec", Outcome.INCONCLUSIVE, ProofBasis.UNPROVEN_SUBSET, ReasonCode.NON_DECREASING_RANK),
+        ("uncond_self_loop", Outcome.REFUTED, ProofBasis.COUNTEREXAMPLE_STATIC, ReasonCode.NON_TERMINATING),
+    ],
+)
+def test_termination_recursion_and_mutual_recursion(
+    fn_name: str,
+    outcome: Outcome,
+    basis: ProofBasis,
+    reason: ReasonCode | None,
+) -> None:
+    src = """
+from guarantees import terminates, requires
 
 @requires(lambda n: n >= 0)
 @terminates
@@ -425,23 +535,31 @@ def bad_rec(n: int) -> int:
 def uncond_self_loop(n: int) -> int:
     return uncond_self_loop(n)
 """
-    rep = analyze_source(src)
-    assert find_check(rep, "terminates", function="countdown").outcome is Outcome.VERIFIED
-    assert find_check(rep, "terminates", function="bad_grow").reason_code is ReasonCode.NON_DECREASING_RANK
-    assert find_check(rep, "terminates", function="neg_rank").reason_code is ReasonCode.NEGATIVE_RANK
-    assert find_check(rep, "terminates", function="infinite_true").reason_code is ReasonCode.NON_TERMINATING
-    assert find_check(rep, "terminates", function="finite_for").outcome is Outcome.VERIFIED
-    assert find_check(rep, "terminates", function="grow_iterated").reason_code is ReasonCode.MUTATED_ITERABLE
-    assert find_check(rep, "terminates", function="fact").outcome is Outcome.VERIFIED
-    assert find_check(rep, "terminates", function="is_even").outcome is Outcome.VERIFIED
-    assert find_check(rep, "terminates", function="is_odd").outcome is Outcome.VERIFIED
-    assert find_check(rep, "terminates", function="bad_rec").reason_code is ReasonCode.NON_DECREASING_RANK
-    assert find_check(rep, "terminates", function="uncond_self_loop").reason_code is ReasonCode.NON_TERMINATING
+    res = find_check(analyze_source(src), "terminates", function=fn_name)
+    assert res.outcome is outcome
+    assert res.proof_basis is basis
+    assert res.reason_code is reason
 
 
-def test_complexity_and_max_memory() -> None:
+@pytest.mark.parametrize(
+    ("fn_name", "outcome", "basis", "reason"),
+    [
+        ("const_fn", Outcome.VERIFIED, ProofBasis.DEDUCTIVE_SMT, None),
+        ("halve", Outcome.VERIFIED, ProofBasis.DEDUCTIVE_SMT, None),
+        ("sort_copy", Outcome.VERIFIED, ProofBasis.DEDUCTIVE_SMT, None),
+        ("actually_quadratic", Outcome.REFUTED, ProofBasis.COUNTEREXAMPLE_STATIC, ReasonCode.COMPLEXITY_EXCEEDED),
+        ("fib_ok", Outcome.VERIFIED, ProofBasis.DEDUCTIVE_SMT, None),
+        ("fib_refuted", Outcome.REFUTED, ProofBasis.COUNTEREXAMPLE_STATIC, ReasonCode.COMPLEXITY_EXCEEDED),
+    ],
+)
+def test_complexity_bounds(
+    fn_name: str,
+    outcome: Outcome,
+    basis: ProofBasis,
+    reason: ReasonCode | None,
+) -> None:
     src = """
-from guarantees import complexity, max_memory, requires, O
+from guarantees import complexity, requires, O
 
 @complexity(O("1"))
 def const_fn(x: int) -> int:
@@ -483,6 +601,30 @@ def fib_refuted(n: int) -> int:
     if n <= 1:
         return n
     return fib_refuted(n - 1) + fib_refuted(n - 2)
+"""
+    res = find_check(analyze_source(src), "complexity", function=fn_name)
+    assert res.outcome is outcome
+    assert res.proof_basis is basis
+    assert res.reason_code is reason
+
+
+@pytest.mark.parametrize(
+    ("fn_name", "outcome", "basis", "reason"),
+    [
+        ("copy_list_ok", Outcome.VERIFIED, ProofBasis.DEDUCTIVE_SMT, None),
+        ("alloc_unbounded", Outcome.REFUTED, ProofBasis.COUNTEREXAMPLE_SMT, ReasonCode.MEMORY_EXCEEDED),
+        ("rec_stack_ok", Outcome.VERIFIED, ProofBasis.DEDUCTIVE_SMT, None),
+        ("bigint_doubling", Outcome.INCONCLUSIVE, ProofBasis.UNPROVEN_SUBSET, ReasonCode.BIGINT_GROWTH_UNBOUNDED),
+    ],
+)
+def test_max_memory_bounds(
+    fn_name: str,
+    outcome: Outcome,
+    basis: ProofBasis,
+    reason: ReasonCode | None,
+) -> None:
+    src = """
+from guarantees import max_memory, requires
 
 @max_memory(bytes=lambda arr: 256 + 16 * len(arr))
 def copy_list_ok(arr: list[int]) -> list[int]:
@@ -507,23 +649,35 @@ def bigint_doubling(n: int) -> int:
         x = x * 2
     return x
 """
-    rep = analyze_source(src)
-    assert find_check(rep, "complexity", function="const_fn").outcome is Outcome.VERIFIED
-    assert find_check(rep, "complexity", function="halve").outcome is Outcome.VERIFIED
-    assert find_check(rep, "complexity", function="sort_copy").outcome is Outcome.VERIFIED
-    assert find_check(rep, "complexity", function="actually_quadratic").reason_code is ReasonCode.COMPLEXITY_EXCEEDED
-    assert find_check(rep, "complexity", function="fib_ok").outcome is Outcome.VERIFIED
-    assert find_check(rep, "complexity", function="fib_refuted").reason_code is ReasonCode.COMPLEXITY_EXCEEDED
-    assert find_check(rep, "max_memory", function="copy_list_ok").outcome is Outcome.VERIFIED
-    assert find_check(rep, "max_memory", function="alloc_unbounded").reason_code is ReasonCode.MEMORY_EXCEEDED
-    assert find_check(rep, "max_memory", function="rec_stack_ok").outcome is Outcome.VERIFIED
-    assert find_check(rep, "max_memory", function="bigint_doubling").reason_code is ReasonCode.BIGINT_GROWTH_UNBOUNDED
+    res = find_check(analyze_source(src), "max_memory", function=fn_name)
+    assert res.outcome is outcome
+    assert res.proof_basis is basis
+    assert res.reason_code is reason
 
 
-def test_relational_hyperproperties() -> None:
+@pytest.mark.parametrize(
+    ("guarantee", "fn_name", "outcome", "basis", "reason"),
+    [
+        ("idempotent", "my_abs", Outcome.VERIFIED, ProofBasis.DEDUCTIVE_SMT, None),
+        ("idempotent", "not_idem", Outcome.REFUTED, ProofBasis.COUNTEREXAMPLE_SMT, ReasonCode.NOT_IDEMPOTENT),
+        ("idempotent", "nondet_idem", Outcome.REFUTED, ProofBasis.COUNTEREXAMPLE_STATIC, ReasonCode.REQUIRES_DETERMINISM),
+        ("monotonic", "linear_up", Outcome.VERIFIED, ProofBasis.DEDUCTIVE_SMT, None),
+        ("monotonic", "square_bad", Outcome.REFUTED, ProofBasis.COUNTEREXAMPLE_SMT, ReasonCode.NOT_MONOTONIC),
+        ("monotonic", "square_nonneg_ok", Outcome.VERIFIED, ProofBasis.DEDUCTIVE_SMT, None),
+        ("anti_monotonic", "negate", Outcome.VERIFIED, ProofBasis.DEDUCTIVE_SMT, None),
+        ("anti_monotonic", "not_anti", Outcome.REFUTED, ProofBasis.COUNTEREXAMPLE_SMT, ReasonCode.NOT_ANTI_MONOTONIC),
+    ],
+)
+def test_idempotent_monotonic_and_anti_monotonic(
+    guarantee: str,
+    fn_name: str,
+    outcome: Outcome,
+    basis: ProofBasis,
+    reason: ReasonCode | None,
+) -> None:
     src = """
 import random
-from guarantees import idempotent, monotonic, anti_monotonic, roundtrip, requires
+from guarantees import idempotent, monotonic, anti_monotonic, requires
 
 @idempotent
 def my_abs(x: int) -> int:
@@ -557,6 +711,16 @@ def negate(x: int) -> int:
 @anti_monotonic
 def not_anti(x: int) -> int:
     return x + 1
+"""
+    res = find_check(analyze_source(src), guarantee, function=fn_name)
+    assert res.outcome is outcome
+    assert res.proof_basis is basis
+    assert res.reason_code is reason
+
+
+def test_roundtrip_verified_and_counterexample() -> None:
+    src = """
+from guarantees import roundtrip
 
 def decode_shift(y: int) -> int:
     return y - 42
@@ -573,25 +737,37 @@ def lossy_half(x: int) -> int:
     return x // 2
 """
     rep = analyze_source(src)
-    assert find_check(rep, "idempotent", function="my_abs").outcome is Outcome.VERIFIED
-    assert find_check(rep, "idempotent", function="not_idem").reason_code is ReasonCode.NOT_IDEMPOTENT
-    assert find_check(rep, "idempotent", function="nondet_idem").reason_code is ReasonCode.REQUIRES_DETERMINISM
-    assert find_check(rep, "monotonic", function="linear_up").outcome is Outcome.VERIFIED
-    assert find_check(rep, "monotonic", function="square_bad").reason_code is ReasonCode.NOT_MONOTONIC
-    assert find_check(rep, "monotonic", function="square_nonneg_ok").outcome is Outcome.VERIFIED
-    assert find_check(rep, "anti_monotonic", function="negate").outcome is Outcome.VERIFIED
-    assert find_check(rep, "anti_monotonic", function="not_anti").reason_code is ReasonCode.NOT_ANTI_MONOTONIC
-    assert find_check(rep, "roundtrip", function="encode_shift").outcome is Outcome.VERIFIED
-    rt_bad = find_check(rep, "roundtrip", function="lossy_half")
-    assert rt_bad.reason_code is ReasonCode.ROUNDTRIP_FAILED
-    assert rt_bad.counterexample is not None
-    assert rt_bad.counterexample.inputs["x"] % 2 == 1
+    ok = find_check(rep, "roundtrip", function="encode_shift")
+    assert ok.outcome is Outcome.VERIFIED
+    assert ok.proof_basis is ProofBasis.DEDUCTIVE_SMT
+    assert ok.reason_code is None
+
+    bad = find_check(rep, "roundtrip", function="lossy_half")
+    assert bad.outcome is Outcome.REFUTED
+    assert bad.proof_basis is ProofBasis.COUNTEREXAMPLE_SMT
+    assert bad.reason_code is ReasonCode.ROUNDTRIP_FAILED
+    assert bad.counterexample is not None
+    assert bad.counterexample.inputs["x"] % 2 == 1
 
 
-def test_percentile_complexity_exact_and_sprt_and_allow_exec() -> None:
+@pytest.mark.parametrize(
+    ("fn_name", "outcome", "basis", "reason"),
+    [
+        ("rare_slow_ok", Outcome.VERIFIED, ProofBasis.EXACT_SYMBOLIC_PROBABILITY, None),
+        ("rare_slow_refuted", Outcome.REFUTED, ProofBasis.COUNTEREXAMPLE_STATIC, ReasonCode.PERCENTILE_VIOLATED),
+        ("uniform_interval_ok", Outcome.VERIFIED, ProofBasis.EXACT_SYMBOLIC_PROBABILITY, None),
+        ("uniform_interval_refuted", Outcome.REFUTED, ProofBasis.COUNTEREXAMPLE_SPRT, ReasonCode.PERCENTILE_VIOLATED),
+    ],
+)
+def test_percentile_complexity_exact_discrete_and_uniform(
+    fn_name: str,
+    outcome: Outcome,
+    basis: ProofBasis,
+    reason: ReasonCode | None,
+) -> None:
     src = """
 from guarantees import (
-    percentile_complexity, input_dist, DiscreteUniform, Uniform, Normal, O,
+    percentile_complexity, input_dist, DiscreteUniform, Uniform, O,
 )
 
 @input_dist(tag=DiscreteUniform(0, 99), n=DiscreteUniform(4, 4))
@@ -636,6 +812,16 @@ def uniform_interval_refuted(p: float, n: int) -> int:
         for i in range(n):
             s += i
         return s
+"""
+    res = find_check(analyze_source(src), "percentile_complexity", function=fn_name)
+    assert res.outcome is outcome
+    assert res.proof_basis is basis
+    assert res.reason_code is reason
+
+
+def test_percentile_complexity_sprt_verified_refuted_and_reproducible() -> None:
+    src = """
+from guarantees import percentile_complexity, input_dist, DiscreteUniform, Normal, O
 
 @input_dist(z=Normal(0.0, 1.0), n=DiscreteUniform(4, 4))
 @percentile_complexity(0.90, O("1"), alpha=0.01, beta=0.01, delta=0.05, max_samples=5000, seed=7)
@@ -658,31 +844,23 @@ def sprt_refuted(z: float, n: int) -> int:
     return 1
 """
     rep = analyze_source(src)
-    r1 = find_check(rep, "percentile_complexity", function="rare_slow_ok")
-    assert r1.outcome is Outcome.VERIFIED
-    assert r1.proof_basis is ProofBasis.EXACT_SYMBOLIC_PROBABILITY
-
-    assert find_check(rep, "percentile_complexity", function="rare_slow_refuted").outcome is Outcome.REFUTED
-
-    u1 = find_check(rep, "percentile_complexity", function="uniform_interval_ok")
-    assert u1.outcome is Outcome.VERIFIED
-    assert u1.proof_basis is ProofBasis.EXACT_SYMBOLIC_PROBABILITY
-    assert find_check(rep, "percentile_complexity", function="uniform_interval_refuted").outcome is Outcome.REFUTED
-
     s1 = find_check(rep, "percentile_complexity", function="sprt_ok")
     assert s1.outcome is Outcome.VERIFIED
     assert s1.proof_basis is ProofBasis.STATISTICAL_SPRT
+    assert s1.reason_code is None
     assert s1.is_statistically_verified
-    # Seeded reproducibility check
+
     rep2 = analyze_source(src)
     assert find_check(rep2, "percentile_complexity", function="sprt_ok").details == s1.details
 
     s2 = find_check(rep, "percentile_complexity", function="sprt_refuted")
     assert s2.outcome is Outcome.REFUTED
     assert s2.proof_basis is ProofBasis.COUNTEREXAMPLE_SPRT
+    assert s2.reason_code is ReasonCode.PERCENTILE_VIOLATED
 
-    # --allow-exec gate check using a `match` statement outside the pure IR interpreter
-    exec_src = """
+
+def test_percentile_complexity_match_verified_natively_in_ssa_interpreter() -> None:
+    src = """
 from guarantees import percentile_complexity, input_dist, Normal, O
 
 @input_dist(z=Normal(0.0, 1.0))
@@ -693,17 +871,67 @@ def uses_match(z: float) -> int:
             return 1
     return 0
 """
-    r_no_exec = find_check(analyze_source(exec_src, config=AnalyzerConfig(allow_exec=False)), "percentile_complexity")
+    res = find_check(
+        analyze_source(src, config=AnalyzerConfig(allow_exec=False)),
+        "percentile_complexity",
+        function="uses_match",
+    )
+    assert res.outcome is Outcome.VERIFIED
+    assert res.proof_basis is ProofBasis.STATISTICAL_SPRT
+    assert res.reason_code is None
+    assert res.details["backend"] == "ssa_interpreter"
+
+
+def test_percentile_complexity_allow_exec_gate() -> None:
+    """A function-local import passes Stage 2 but requires `--allow-exec` for SPRT sampling."""
+    exec_src = """
+from guarantees import percentile_complexity, input_dist, Normal, O
+
+@input_dist(z=Normal(0.0, 1.0))
+@percentile_complexity(0.90, O("1"), delta=0.05, seed=1)
+def uses_local_import(z: float) -> int:
+    import math
+    return 1 if math.isfinite(z) else 0
+"""
+    r_no_exec = find_check(
+        analyze_source(exec_src, config=AnalyzerConfig(allow_exec=False)),
+        "percentile_complexity",
+        function="uses_local_import",
+    )
     assert r_no_exec.outcome is Outcome.INCONCLUSIVE
+    assert r_no_exec.proof_basis is ProofBasis.UNPROVEN_SUBSET
     assert r_no_exec.reason_code is ReasonCode.EXEC_DISABLED
 
-    r_exec = find_check(analyze_source(exec_src, config=AnalyzerConfig(allow_exec=True)), "percentile_complexity")
+    r_exec = find_check(
+        analyze_source(exec_src, config=AnalyzerConfig(allow_exec=True)),
+        "percentile_complexity",
+        function="uses_local_import",
+    )
     assert r_exec.outcome is Outcome.VERIFIED
     assert r_exec.proof_basis is ProofBasis.STATISTICAL_SPRT
+    assert r_exec.reason_code is None
     assert r_exec.details["backend"] == "direct_exec"
 
 
-def test_preserves_shape_and_broadcast_safe() -> None:
+@pytest.mark.parametrize(
+    ("guarantee", "fn_name", "outcome", "basis", "reason"),
+    [
+        ("broadcast_safe", "add_bias", Outcome.VERIFIED, ProofBasis.DEDUCTIVE_SMT, None),
+        ("preserves_shape", "add_bias", Outcome.VERIFIED, ProofBasis.DEDUCTIVE_SMT, None),
+        ("broadcast_safe", "bad_broadcast", Outcome.REFUTED, ProofBasis.COUNTEREXAMPLE_SMT, ReasonCode.BROADCAST_INCOMPATIBLE),
+        ("broadcast_safe", "guarded_broadcast", Outcome.VERIFIED, ProofBasis.DEDUCTIVE_SMT, None),
+        ("preserves_shape", "guarded_broadcast", Outcome.VERIFIED, ProofBasis.DEDUCTIVE_SMT, None),
+        ("broadcast_safe", "matmul_changes_shape", Outcome.VERIFIED, ProofBasis.DEDUCTIVE_SMT, None),
+        ("preserves_shape", "matmul_changes_shape", Outcome.REFUTED, ProofBasis.COUNTEREXAMPLE_SMT, ReasonCode.SHAPE_MISMATCH),
+    ],
+)
+def test_broadcast_and_matmul_shapes(
+    guarantee: str,
+    fn_name: str,
+    outcome: Outcome,
+    basis: ProofBasis,
+    reason: ReasonCode | None,
+) -> None:
     src = """
 from typing import Annotated, Any
 from guarantees import Shape, preserves_shape, broadcast_safe, requires
@@ -739,34 +967,103 @@ def matmul_changes_shape(
     w: Annotated[Any, Shape("K", "N")],
 ) -> Annotated[Any, Shape("B", "M", "N")]:
     return x @ w
+"""
+    res = find_check(analyze_source(src), guarantee, function=fn_name)
+    assert res.outcome is outcome
+    assert res.proof_basis is basis
+    assert res.reason_code is reason
+
+
+@pytest.mark.parametrize(
+    ("guarantee", "fn_name", "outcome", "basis", "reason"),
+    [
+        ("broadcast_safe", "flatten_inferred", Outcome.VERIFIED, ProofBasis.DEDUCTIVE_SMT, None),
+        ("preserves_shape", "flatten_inferred", Outcome.REFUTED, ProofBasis.COUNTEREXAMPLE_SMT, ReasonCode.SHAPE_MISMATCH),
+        ("broadcast_safe", "flatten_concrete", Outcome.VERIFIED, ProofBasis.DEDUCTIVE_SMT, None),
+        ("preserves_shape", "flatten_concrete", Outcome.REFUTED, ProofBasis.COUNTEREXAMPLE_SMT, ReasonCode.SHAPE_MISMATCH),
+        ("broadcast_safe", "same_shape_reshape", Outcome.VERIFIED, ProofBasis.DEDUCTIVE_SMT, None),
+        ("preserves_shape", "same_shape_reshape", Outcome.VERIFIED, ProofBasis.DEDUCTIVE_SMT, None),
+        ("broadcast_safe", "bad_concrete_reshape", Outcome.REFUTED, ProofBasis.COUNTEREXAMPLE_SMT, ReasonCode.BROADCAST_INCOMPATIBLE),
+    ],
+)
+def test_reshape_executable_and_concrete_shapes(
+    guarantee: str,
+    fn_name: str,
+    outcome: Outcome,
+    basis: ProofBasis,
+    reason: ReasonCode | None,
+) -> None:
+    src = """
+from typing import Annotated, Any
+from guarantees import Shape, preserves_shape, broadcast_safe
 
 @broadcast_safe
 @preserves_shape
-def flatten_reshape(
+def flatten_inferred(
+    x: Annotated[Any, Shape("N", "M")],
+) -> Any:
+    return x.reshape((-1,))
+
+@broadcast_safe
+@preserves_shape
+def flatten_concrete(
+    x: Annotated[Any, Shape(2, 3)],
+) -> Annotated[Any, Shape(6)]:
+    return x.reshape((6,))
+
+@broadcast_safe
+@preserves_shape
+def same_shape_reshape(
+    x: Annotated[Any, Shape(2, 3)],
+) -> Annotated[Any, Shape(2, 3)]:
+    return x.reshape((2, -1))
+
+@broadcast_safe
+def bad_concrete_reshape(
+    x: Annotated[Any, Shape(2, 3)],
+) -> Any:
+    return x.reshape((7,))
+"""
+    res = find_check(analyze_source(src), guarantee, function=fn_name)
+    assert res.outcome is outcome
+    assert res.proof_basis is basis
+    assert res.reason_code is reason
+
+
+@pytest.mark.parametrize(
+    ("guarantee", "fn_name", "outcome", "basis", "reason"),
+    [
+        ("broadcast_safe", "flatten_symbolic", Outcome.VERIFIED, ProofBasis.DEDUCTIVE_SMT, None),
+        ("preserves_shape", "flatten_symbolic", Outcome.REFUTED, ProofBasis.COUNTEREXAMPLE_SMT, ReasonCode.SHAPE_MISMATCH),
+        ("broadcast_safe", "bad_symbolic_reshape", Outcome.REFUTED, ProofBasis.COUNTEREXAMPLE_SMT, ReasonCode.BROADCAST_INCOMPATIBLE),
+    ],
+)
+def test_reshape_symbolic_dimension_expressions(
+    guarantee: str,
+    fn_name: str,
+    outcome: Outcome,
+    basis: ProofBasis,
+    reason: ReasonCode | None,
+) -> None:
+    """Unshadowed `Shape(...)` dimension names resolve symbolically inside static `reshape(...)` calls."""
+    src = """
+from typing import Annotated, Any
+from guarantees import Shape, preserves_shape, broadcast_safe
+
+@broadcast_safe
+@preserves_shape
+def flatten_symbolic(
     x: Annotated[Any, Shape("N", "M")],
 ) -> Any:
     return x.reshape((N * M,))
 
 @broadcast_safe
-def bad_reshape(
+def bad_symbolic_reshape(
     x: Annotated[Any, Shape("N", "M")],
 ) -> Any:
     return x.reshape((N * M + 1,))
 """
-    rep = analyze_source(src)
-    assert find_check(rep, "broadcast_safe", function="add_bias").outcome is Outcome.VERIFIED
-    assert find_check(rep, "preserves_shape", function="add_bias").outcome is Outcome.VERIFIED
-
-    bb = find_check(rep, "broadcast_safe", function="bad_broadcast")
-    assert bb.outcome is Outcome.REFUTED
-    assert bb.reason_code is ReasonCode.BROADCAST_INCOMPATIBLE
-
-    assert find_check(rep, "broadcast_safe", function="guarded_broadcast").outcome is Outcome.VERIFIED
-    assert find_check(rep, "preserves_shape", function="guarded_broadcast").outcome is Outcome.VERIFIED
-
-    assert find_check(rep, "broadcast_safe", function="matmul_changes_shape").outcome is Outcome.VERIFIED
-    assert find_check(rep, "preserves_shape", function="matmul_changes_shape").reason_code is ReasonCode.SHAPE_MISMATCH
-
-    assert find_check(rep, "broadcast_safe", function="flatten_reshape").outcome is Outcome.VERIFIED
-    assert find_check(rep, "preserves_shape", function="flatten_reshape").reason_code is ReasonCode.SHAPE_MISMATCH
-    assert find_check(rep, "broadcast_safe", function="bad_reshape").reason_code is ReasonCode.BROADCAST_INCOMPATIBLE
+    res = find_check(analyze_source(src), guarantee, function=fn_name)
+    assert res.outcome is outcome
+    assert res.proof_basis is basis
+    assert res.reason_code is reason

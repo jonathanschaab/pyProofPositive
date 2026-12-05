@@ -2,15 +2,22 @@
 
 from __future__ import annotations
 
+import keyword
 import math
 from collections.abc import Callable, Iterable, Sequence
 from typing import Any, TypeVar, overload
 
-from guarantees._runtime import attach_guarantee
+from guarantees._runtime import attach_guarantee, validate_runtime_type_spec
 from guarantees.complexity import BigO
 from guarantees.distributions import Distribution
 from guarantees.exceptions import InvalidSpecError
 from guarantees.specs import (
+    DEFAULT_SPRT_ALPHA,
+    DEFAULT_SPRT_BETA,
+    DEFAULT_SPRT_DELTA,
+    DEFAULT_SPRT_MAX_SAMPLES,
+    DEFAULT_SPRT_SEED,
+    UNSET,
     ComplexitySpec,
     GuaranteeKind,
     GuaranteeSpec,
@@ -31,6 +38,17 @@ from guarantees.specs import (
 F = TypeVar("F", bound=Callable[..., Any])
 
 
+def _is_valid_identifier(value: object) -> bool:
+    return isinstance(value, str) and value.isidentifier() and not keyword.iskeyword(value)
+
+
+def _is_valid_dotted_identifier(value: object) -> bool:
+    if not isinstance(value, str) or not value:
+        return False
+    parts = value.split(".")
+    return all(part.isidentifier() and not keyword.iskeyword(part) for part in parts)
+
+
 def _validate_bound(name: str, value: int | float | None) -> int | float | None:
     if value is None:
         return None
@@ -38,19 +56,88 @@ def _validate_bound(name: str, value: int | float | None) -> int | float | None:
         raise InvalidSpecError(f"@returns {name} must be int or float, got {type(value).__name__}.")
     if isinstance(value, float) and math.isnan(value):
         raise InvalidSpecError(f"@returns {name} cannot be NaN.")
+    if name == "gt" and value == float("inf"):
+        raise InvalidSpecError("@returns gt=+inf is unsatisfiable.")
+    if name == "lt" and value == float("-inf"):
+        raise InvalidSpecError("@returns lt=-inf is unsatisfiable.")
     return value
 
 
-def _validate_identifier_seq(decorator_name: str, field: str, values: Sequence[str]) -> tuple[str, ...]:
-    if isinstance(values, str) or not isinstance(values, Iterable):
-        raise InvalidSpecError(f"@{decorator_name} {field} must be a sequence of parameter names.")
+def _validate_identifier_seq(
+    decorator_name: str,
+    field: str,
+    values: Sequence[str],
+    *,
+    allow_dotted: bool = False,
+    reject_duplicates: bool = False,
+) -> tuple[str, ...]:
+    if isinstance(values, (str, bytes, bytearray)) or not isinstance(values, Sequence):
+        raise InvalidSpecError(
+            f"@{decorator_name} {field} must be an ordered sequence (list or tuple) of names."
+        )
+    check = _is_valid_dotted_identifier if allow_dotted else _is_valid_identifier
     out: list[str] = []
     for item in values:
-        if not isinstance(item, str) or not item.isidentifier():
+        if not check(item):
             raise InvalidSpecError(f"@{decorator_name} {field} contains invalid identifier {item!r}.")
-        if item not in out:
-            out.append(item)
+        if item in out:
+            if reject_duplicates:
+                raise InvalidSpecError(
+                    f"@{decorator_name} {field} contains duplicate entry {item!r} (cyclic order)."
+                )
+            continue
+        out.append(item)
     return tuple(out)
+
+
+def _validate_sink_name(decorator_name: str, sink_name: str) -> str:
+    if not isinstance(sink_name, str) or not sink_name.strip():
+        raise InvalidSpecError(
+            f"@{decorator_name} sink must be a non-empty string, got {sink_name!r}."
+        )
+    return sink_name.strip()
+
+
+def _normalize_in_set(in_set: Iterable[Any]) -> tuple[Any, ...]:
+    if isinstance(in_set, (str, bytes, bytearray)) or not isinstance(in_set, Iterable):
+        raise InvalidSpecError(
+            "@returns in_set must be a non-string iterable of allowed return values."
+        )
+    items: list[Any] = []
+    seen_tags: list[tuple[type, Any]] = []
+    for item in in_set:
+        if isinstance(item, float) and math.isnan(item):
+            raise InvalidSpecError("@returns in_set cannot contain NaN.")
+        tag = (type(item), item)
+        try:
+            hash(item)
+        except TypeError as exc:
+            raise InvalidSpecError(
+                f"@returns in_set contains unhashable element of type {type(item).__name__!r}."
+            ) from exc
+        if not any(t is tag[0] and v == tag[1] for t, v in seen_tags):
+            seen_tags.append(tag)
+            items.append(item)
+    if not items:
+        raise InvalidSpecError("@returns in_set cannot be empty.")
+    return tuple(items)
+
+
+def _to_float_in_range(
+    decorator: str, label: str, value: Any, *, lo: float, hi: float, hi_inclusive: bool = False
+) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        bracket = "]" if hi_inclusive else ")"
+        raise InvalidSpecError(f"@{decorator} {label} must be a number in ({lo}, {hi}{bracket}.")
+    try:
+        fv = float(value)
+    except OverflowError as exc:
+        raise InvalidSpecError(f"@{decorator} {label} overflows float64.") from exc
+    ok_hi = fv <= hi if hi_inclusive else fv < hi
+    if not math.isfinite(fv) or not (fv > lo and ok_hi):
+        bracket = "]" if hi_inclusive else ")"
+        raise InvalidSpecError(f"@{decorator} {label} must be in ({lo}, {hi}{bracket}, got {fv!r}.")
+    return fv
 
 
 # ---------------------------------------------------------------------------
@@ -76,7 +163,7 @@ def ensures(predicate: Callable[..., Any]) -> Callable[[F], F]:
 
 def returns(
     *,
-    type: Any = None,  # noqa: A002 — matches public specification signature
+    type: Any = UNSET,  # noqa: A002 — matches public specification signature
     lt: int | float | None = None,
     le: int | float | None = None,
     gt: int | float | None = None,
@@ -84,6 +171,7 @@ def returns(
     in_set: Iterable[Any] | None = None,
 ) -> Callable[[F], F]:
     """Enforce strict return type and optional numeric or finite-set bounds."""
+    validate_runtime_type_spec(type)
     v_lt = _validate_bound("lt", lt)
     v_le = _validate_bound("le", le)
     v_gt = _validate_bound("gt", gt)
@@ -96,11 +184,18 @@ def returns(
         raise InvalidSpecError(f"@returns has unsatisfiable bounds: ge={v_ge} >= lt={v_lt}.")
     if v_gt is not None and v_le is not None and v_gt >= v_le:
         raise InvalidSpecError(f"@returns has unsatisfiable bounds: gt={v_gt} >= le={v_le}.")
-    frozen_set: frozenset[Any] | None = None
-    if in_set is not None:
-        frozen_set = frozenset(in_set)
-        if not frozen_set:
-            raise InvalidSpecError("@returns in_set cannot be empty.")
+    normalized_set = _normalize_in_set(in_set) if in_set is not None else None
+    if (
+        type is UNSET
+        and v_lt is None
+        and v_le is None
+        and v_gt is None
+        and v_ge is None
+        and normalized_set is None
+    ):
+        raise InvalidSpecError(
+            "@returns requires at least one constraint (type, lt, le, gt, ge, or in_set)."
+        )
     spec = ReturnsSpec(
         kind=GuaranteeKind.RETURNS,
         expected_type=type,
@@ -108,7 +203,7 @@ def returns(
         le=v_le,
         gt=v_gt,
         ge=v_ge,
-        in_set=frozen_set,
+        in_set=normalized_set,
     )
     return lambda fn: attach_guarantee(fn, spec)
 
@@ -123,32 +218,28 @@ def no_raise(
 ) -> Callable[[F], F]: ...
 
 
-@overload
 def no_raise(
-    allowed: tuple[type[BaseException], ...], /
-) -> Callable[[F], F]: ...
-
-
-def no_raise(
-    fn_or_allowed: F | tuple[type[BaseException], ...] | None = None,
+    fn: F | None = None,
+    /,
     *,
     allowed: tuple[type[BaseException], ...] = (),
 ) -> F | Callable[[F], F]:
     """Prove no unhandled exceptions escape (other than ``allowed``)."""
-    if callable(fn_or_allowed) and not isinstance(fn_or_allowed, type):
-        spec = NoRaiseSpec(kind=GuaranteeKind.NO_RAISE, allowed=())
-        return attach_guarantee(fn_or_allowed, spec)
-
-    exc_tuple = fn_or_allowed if isinstance(fn_or_allowed, tuple) else allowed
-    if fn_or_allowed is not None and not isinstance(fn_or_allowed, tuple):
+    if not isinstance(allowed, tuple):
         raise InvalidSpecError("@no_raise allowed must be a tuple of exception classes.")
-    for exc_cls in exc_tuple:
+    for exc_cls in allowed:
         if not isinstance(exc_cls, type) or not issubclass(exc_cls, BaseException):
             raise InvalidSpecError(
                 f"@no_raise allowed entries must be exception classes, got {exc_cls!r}."
             )
-    spec = NoRaiseSpec(kind=GuaranteeKind.NO_RAISE, allowed=tuple(exc_tuple))
-    return lambda fn: attach_guarantee(fn, spec)
+    if fn is not None:
+        if allowed:
+            raise InvalidSpecError(
+                "@no_raise cannot take both a target function and allowed=; use @no_raise(allowed=(...))."
+            )
+        return attach_guarantee(fn, NoRaiseSpec(kind=GuaranteeKind.NO_RAISE, allowed=()))
+    spec = NoRaiseSpec(kind=GuaranteeKind.NO_RAISE, allowed=allowed)
+    return lambda target: attach_guarantee(target, spec)
 
 
 def terminates(fn: F) -> F:
@@ -174,27 +265,27 @@ def percentile_complexity(
     bound: BigO,
     dist: Distribution | None = None,
     *,
-    alpha: float = 0.01,
-    beta: float = 0.01,
-    delta: float = 0.01,
-    max_samples: int = 10_000,
-    seed: int = 0,
+    alpha: float = DEFAULT_SPRT_ALPHA,
+    beta: float = DEFAULT_SPRT_BETA,
+    delta: float = DEFAULT_SPRT_DELTA,
+    max_samples: int = DEFAULT_SPRT_MAX_SAMPLES,
+    seed: int = DEFAULT_SPRT_SEED,
 ) -> Callable[[F], F]:
     """Verify at least ``percentile`` of inputs under ``dist`` meet ``bound``."""
-    if isinstance(percentile, bool) or not isinstance(percentile, (int, float)):
-        raise InvalidSpecError("@percentile_complexity percentile must be a float in (0, 1].")
-    p = float(percentile)
-    if not math.isfinite(p) or not (0.0 < p <= 1.0):
-        raise InvalidSpecError(f"@percentile_complexity percentile must be in (0, 1], got {p!r}.")
+    p = _to_float_in_range("percentile_complexity", "percentile", percentile, lo=0.0, hi=1.0, hi_inclusive=True)
     if not isinstance(bound, BigO):
         raise InvalidSpecError(
             f"@percentile_complexity bound must be a BigO from O(...), got {bound!r}."
         )
     if dist is not None and not isinstance(dist, Distribution):
         raise InvalidSpecError("@percentile_complexity dist must be a Distribution instance.")
-    for label, val in (("alpha", alpha), ("beta", beta), ("delta", delta)):
-        if isinstance(val, bool) or not isinstance(val, (int, float)) or not (0.0 < float(val) < 1.0):
-            raise InvalidSpecError(f"@percentile_complexity {label} must be in (0, 1), got {val!r}.")
+    v_alpha = _to_float_in_range("percentile_complexity", "alpha", alpha, lo=0.0, hi=1.0)
+    v_beta = _to_float_in_range("percentile_complexity", "beta", beta, lo=0.0, hi=1.0)
+    if v_alpha + v_beta >= 1.0:
+        raise InvalidSpecError(
+            f"@percentile_complexity requires alpha + beta < 1.0, got {v_alpha + v_beta!r}."
+        )
+    v_delta = _to_float_in_range("percentile_complexity", "delta", delta, lo=0.0, hi=1.0)
     if isinstance(max_samples, bool) or not isinstance(max_samples, int) or max_samples < 1:
         raise InvalidSpecError("@percentile_complexity max_samples must be a positive int.")
     if isinstance(seed, bool) or not isinstance(seed, int):
@@ -204,9 +295,9 @@ def percentile_complexity(
         percentile=p,
         bound=bound,
         dist=dist,
-        alpha=float(alpha),
-        beta=float(beta),
-        delta=float(delta),
+        alpha=v_alpha,
+        beta=v_beta,
+        delta=v_delta,
         max_samples=max_samples,
         seed=seed,
     )
@@ -218,6 +309,8 @@ def input_dist(**param_dists: Distribution) -> Callable[[F], F]:
     if not param_dists:
         raise InvalidSpecError("@input_dist requires at least one parameter distribution.")
     for name, dist in param_dists.items():
+        if not _is_valid_identifier(name):
+            raise InvalidSpecError(f"@input_dist parameter name {name!r} is not a valid identifier.")
         if not isinstance(dist, Distribution):
             raise InvalidSpecError(
                 f"@input_dist argument {name!r} must be a Distribution, got {type(dist).__name__}."
@@ -230,7 +323,7 @@ def max_memory(
     *, bytes: int | Callable[..., int]  # noqa: A002 — matches public specification signature
 ) -> Callable[[F], F]:
     """Prove peak allocated memory and stack frame bytes stay within ``bytes``."""
-    if callable(bytes):
+    if callable(bytes) and not isinstance(bytes, type):
         limit: int | Callable[..., int] = bytes
     elif isinstance(bytes, int) and not isinstance(bytes, bool) and bytes >= 0:
         limit = bytes
@@ -279,15 +372,23 @@ def thread_safe(
 
 def thread_safe(
     fn: F | None = None,
+    /,
     *,
     locks: Sequence[str] = (),
     lock_order: Sequence[str] = (),
 ) -> F | Callable[[F], F]:
     """Prove synchronized access to shared mutable state and acyclic lock acquisition order."""
+    v_locks = _validate_identifier_seq("thread_safe", "locks", locks, allow_dotted=True)
+    v_order = _validate_identifier_seq(
+        "thread_safe", "lock_order", lock_order, allow_dotted=True, reject_duplicates=True
+    )
     if fn is not None:
+        if v_locks or v_order:
+            raise InvalidSpecError(
+                "@thread_safe cannot take both a target function and keyword options; "
+                "use @thread_safe(locks=..., lock_order=...)."
+            )
         return attach_guarantee(fn, ThreadSafeSpec(kind=GuaranteeKind.THREAD_SAFE))
-    v_locks = _validate_identifier_seq("thread_safe", "locks", locks)
-    v_order = _validate_identifier_seq("thread_safe", "lock_order", lock_order)
     spec = ThreadSafeSpec(kind=GuaranteeKind.THREAD_SAFE, locks=v_locks, lock_order=v_order)
     return lambda target: attach_guarantee(target, spec)
 
@@ -308,19 +409,28 @@ def no_leak(secret_args: Sequence[str]) -> Callable[[F], F]:
 
 def sanitized(arg: str, sink: str) -> Callable[[F], F]:
     """Prove every path from ``arg`` to ``sink`` passes through an approved ``@sanitizer``."""
-    if not isinstance(arg, str) or not arg.isidentifier():
+    if not _is_valid_identifier(arg):
         raise InvalidSpecError(f"@sanitized arg must be a valid parameter name, got {arg!r}.")
-    if not isinstance(sink, str) or not sink.strip():
-        raise InvalidSpecError(f"@sanitized sink must be a non-empty string, got {sink!r}.")
-    spec = SanitizedSpec(kind=GuaranteeKind.SANITIZED, arg=arg, sink=sink.strip())
+    cleaned_sink = _validate_sink_name("sanitized", sink)
+    spec = SanitizedSpec(kind=GuaranteeKind.SANITIZED, arg=arg, sink=cleaned_sink)
     return lambda fn: attach_guarantee(fn, spec)
 
 
-def sanitizer(*, sink: str) -> Callable[[F], F]:
-    """Mark a function as an approved sanitizer for ``sink`` (e.g., ``"sql"``, ``"html"``)."""
-    if not isinstance(sink, str) or not sink.strip():
-        raise InvalidSpecError(f"@sanitizer sink must be a non-empty string, got {sink!r}.")
-    spec = SinkMarkerSpec(kind=GuaranteeKind.SANITIZER, sink=sink.strip())
+def sanitizer(sink: str, *, arg: str | int | None = None) -> Callable[[F], F]:
+    """Mark a function as an approved sanitizer for ``sink`` (e.g., ``"sql"``, ``"html"``).
+
+    When ``arg`` is supplied (parameter name or 0-based non-receiver index), only that
+    parameter is treated as sanitized; by default the first non-receiver parameter is cleaned.
+    """
+    cleaned_sink = _validate_sink_name("sanitizer", sink)
+    if arg is not None:
+        if isinstance(arg, bool) or not (
+            (isinstance(arg, int) and arg >= 0) or _is_valid_identifier(arg)
+        ):
+            raise InvalidSpecError(
+                f"@sanitizer arg must be a valid parameter name or non-negative int, got {arg!r}."
+            )
+    spec = SinkMarkerSpec(kind=GuaranteeKind.SANITIZER, sink=cleaned_sink, arg=arg)
     return lambda fn: attach_guarantee(fn, spec)
 
 
@@ -360,7 +470,7 @@ def deterministic(fn: F) -> F:
 
 def roundtrip(inverse_fn: Callable[..., Any]) -> Callable[[F], F]:
     """Prove ``inverse_fn(f(x)) == x`` across all valid inputs."""
-    if not callable(inverse_fn):
+    if not callable(inverse_fn) or isinstance(inverse_fn, type):
         raise InvalidSpecError("@roundtrip expects a callable inverse function.")
     spec = RoundtripSpec(kind=GuaranteeKind.ROUNDTRIP, inverse_fn=inverse_fn)
     return lambda fn: attach_guarantee(fn, spec)
@@ -385,13 +495,18 @@ def preserves_shape(*, arg: str | None = None) -> Callable[[F], F]: ...
 
 
 def preserves_shape(
-    fn: F | None = None, *, arg: str | None = None
+    fn: F | None = None, /, *, arg: str | None = None
 ) -> F | Callable[[F], F]:
-    """Prove symbolic output array/tensor shape matches input ``arg`` (default: first arg)."""
+    """Prove symbolic output array/tensor shape matches input ``arg`` (default: first non-receiver arg)."""
+    if arg is not None and not _is_valid_identifier(arg):
+        raise InvalidSpecError(f"@preserves_shape arg must be a valid identifier, got {arg!r}.")
     if fn is not None:
+        if arg is not None:
+            raise InvalidSpecError(
+                "@preserves_shape cannot take both a target function and arg=; "
+                "use @preserves_shape(arg=...)."
+            )
         return attach_guarantee(fn, PreservesShapeSpec(kind=GuaranteeKind.PRESERVES_SHAPE))
-    if arg is not None and (not isinstance(arg, str) or not arg.isidentifier()):
-        raise InvalidSpecError(f"@preserves_shape arg must be an identifier, got {arg!r}.")
     spec = PreservesShapeSpec(kind=GuaranteeKind.PRESERVES_SHAPE, arg=arg)
     return lambda target: attach_guarantee(target, spec)
 
@@ -426,9 +541,8 @@ def nondeterministic(fn: F) -> F:
     return attach_guarantee(fn, GuaranteeSpec(kind=GuaranteeKind.NONDETERMINISTIC))
 
 
-def sink(kind: str) -> Callable[[F], F]:
+def sink(sink: str) -> Callable[[F], F]:
     """Mark an external function as a sensitive sink (e.g., ``"sql"``, ``"html"``, ``"shell"``)."""
-    if not isinstance(kind, str) or not kind.strip():
-        raise InvalidSpecError(f"@sink kind must be a non-empty string, got {kind!r}.")
-    spec = SinkMarkerSpec(kind=GuaranteeKind.SINK, sink=kind.strip())
+    cleaned = _validate_sink_name("sink", sink)
+    spec = SinkMarkerSpec(kind=GuaranteeKind.SINK, sink=cleaned)
     return lambda fn: attach_guarantee(fn, spec)

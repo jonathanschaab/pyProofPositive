@@ -5,19 +5,74 @@ from __future__ import annotations
 import ast
 from dataclasses import dataclass
 
-from guarantees.analyzer.exceptions_hierarchy import BROAD_EXCEPTION_NAMES, normalize_exc_name
+from guarantees.analyzer.exceptions_hierarchy import (
+    BROAD_EXCEPTION_NAMES,
+    BUILTIN_EXCEPTION_NAMES,
+    normalize_exc_name,
+)
 from guarantees.analyzer.parser import ParsedFunction, ParsedModule
 from guarantees.analyzer.results import Hint, ReasonCode, SourceLocation
 from guarantees.analyzer.scope import ModuleScope, ResolvedRef
 from guarantees.analyzer.stubs import StubRegistry, format_stub_hint
 
-_DYNAMIC_EXEC_BUILTINS = frozenset({"eval", "exec", "compile", "__import__"})
-_DYNAMIC_REFLECTION_BUILTINS = frozenset(
-    {"globals", "locals", "vars", "getattr", "setattr", "delattr"}
+_DYNAMIC_EXEC_CANONICAL = frozenset(
+    {
+        "builtins.eval",
+        "builtins.exec",
+        "builtins.compile",
+        "builtins.__import__",
+        "builtins.breakpoint",
+    }
+)
+_DYNAMIC_REFLECTION_CANONICAL = frozenset(
+    {
+        "builtins.globals",
+        "builtins.locals",
+        "builtins.vars",
+        "builtins.getattr",
+        "builtins.setattr",
+        "builtins.delattr",
+        "builtins.hasattr",
+        "builtins.object.__getattribute__",
+        "builtins.object.__setattr__",
+        "builtins.object.__delattr__",
+    }
+)
+_REFLECTION_DUNDER_ATTRS = frozenset(
+    {
+        "__dict__",
+        "__class__",
+        "__bases__",
+        "__mro__",
+        "__subclasses__",
+        "__globals__",
+        "__code__",
+        "__closure__",
+        "__builtins__",
+        "__func__",
+        "__self__",
+        "__getattribute__",
+        "__setattr__",
+        "__delattr__",
+    }
+)
+_ALLOWED_NON_GUARANTEE_DECORATORS = frozenset(
+    {
+        "builtins.staticmethod",
+        "builtins.classmethod",
+        "builtins.property",
+        "typing.overload",
+        "typing.final",
+        "typing.override",
+        "typing_extensions.overload",
+        "typing_extensions.final",
+        "typing_extensions.override",
+        "abc.abstractmethod",
+    }
 )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class GatekeeperResult:
     """Outcome of checking whether a function stays inside the verifiable Python subset."""
 
@@ -35,7 +90,18 @@ def check_verifiable_subset(
     infer_private_helpers: bool = True,
 ) -> GatekeeperResult:
     """Validate ``fn`` (and auto-inferred private same-module helpers) against the subset."""
-    assert module.scope is not None
+    if module.scope is None:
+        return GatekeeperResult(
+            accepted=False,
+            hints=(
+                Hint(
+                    code=ReasonCode.SYNTAX_ERROR,
+                    message=f"Missing scope table for module `{module.module_name}`.",
+                    location=fn.location,
+                    suggestion="Fix module parse errors before analyzing.",
+                ),
+            ),
+        )
     hints: list[Hint] = []
     missing_callees: list[str] = []
     visited: set[int] = set()
@@ -53,9 +119,9 @@ def check_verifiable_subset(
         missing_callees=missing_callees,
     )
     deduped: list[Hint] = []
-    seen_keys: set[tuple[ReasonCode, str, int, int]] = set()
+    seen_keys: set[tuple[ReasonCode, str, int, int, str]] = set()
     for h in hints:
-        key = (h.code, h.location.file, h.location.line, h.location.col)
+        key = (h.code, h.location.file, h.location.line, h.location.col, h.message)
         if key not in seen_keys:
             seen_keys.add(key)
             deduped.append(h)
@@ -64,6 +130,147 @@ def check_verifiable_subset(
         hints=tuple(deduped),
         missing_callees=tuple(dict.fromkeys(missing_callees)),
     )
+
+
+def _check_header_expressions(
+    *,
+    fn: ParsedFunction,
+    scope: ModuleScope,
+    parent_scope_id: int,
+    hints: list[Hint],
+) -> None:
+    """Validate non-guarantee decorators, annotations, default expressions, and decorator payloads."""
+    filename = fn.filename
+
+    # Check non-guarantee wrapping decorators (unknown wrappers can arbitrarily change semantics).
+    for dec in fn.node.decorator_list:
+        if scope.resolve_decorator(dec, parent_scope_id) is not None:
+            _check_expr_for_shadow_or_exec(dec, parent_scope_id, scope, filename, hints, check_calls=False)
+            continue
+        target = dec.func if isinstance(dec, ast.Call) else dec
+        ref = scope.resolve_call(target, parent_scope_id)
+        if ref.canonical not in _ALLOWED_NON_GUARANTEE_DECORATORS:
+            hints.append(
+                Hint(
+                    code=ReasonCode.UNSUPPORTED_CONSTRUCT,
+                    message=(
+                        f"Unrecognized wrapping decorator `@{ast.unparse(dec)}` on `{fn.qualname}` "
+                        "may alter runtime behavior."
+                    ),
+                    location=SourceLocation.from_node(filename, dec),
+                    suggestion="Remove unverified wrapping decorators or verify the underlying undecorated function.",
+                )
+            )
+
+    # Check annotations for shadowed builtin types (e.g. `int = str`).
+    for param in fn.iter_arg_nodes():
+        if param.annotation is not None:
+            _check_annotation_shadowing(param.annotation, parent_scope_id, scope, filename, hints)
+    if fn.node.returns is not None:
+        _check_annotation_shadowing(fn.node.returns, parent_scope_id, scope, filename, hints)
+
+    # Check default argument expressions for eval/exec/reflection/shadowing.
+    for default in (*fn.node.args.defaults, *(d for d in fn.node.args.kw_defaults if d is not None)):
+        _check_expr_for_shadow_or_exec(default, parent_scope_id, scope, filename, hints, check_calls=True)
+
+
+def _check_annotation_shadowing(
+    ann: ast.AST, scope_id: int, scope: ModuleScope, filename: str, hints: list[Hint]
+) -> None:
+    for node in ast.walk(ann):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            shadow = scope.is_builtin_shadowed(node.id, scope_id)
+            if shadow is not None:
+                hints.append(
+                    Hint(
+                        code=ReasonCode.SHADOWED_BUILTIN,
+                        message=(
+                            f"Builtin type `{node.id}` in annotation is shadowed by a "
+                            f"`{shadow.kind.value}` binding at line {shadow.location.line}."
+                        ),
+                        location=SourceLocation.from_node(filename, node),
+                        suggestion=f"Rename the binding shadowing `{node.id}`.",
+                    )
+                )
+
+
+def _check_expr_for_shadow_or_exec(
+    expr: ast.AST,
+    scope_id: int,
+    scope: ModuleScope,
+    filename: str,
+    hints: list[Hint],
+    *,
+    check_calls: bool,
+) -> None:
+    for node in ast.walk(expr):
+        if isinstance(node, ast.Attribute) and node.attr in _REFLECTION_DUNDER_ATTRS:
+            hints.append(
+                Hint(
+                    code=ReasonCode.DYNAMIC_REFLECTION,
+                    message=f"Dunder reflection attribute `{node.attr}` is outside the verifiable subset.",
+                    location=SourceLocation.from_node(filename, node),
+                    suggestion="Avoid accessing low-level Python reflection attributes.",
+                )
+            )
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            shadow = scope.is_builtin_shadowed(node.id, scope_id)
+            if shadow is not None:
+                hints.append(
+                    Hint(
+                        code=ReasonCode.SHADOWED_BUILTIN,
+                        message=(
+                            f"Builtin name `{node.id}` is shadowed by a `{shadow.kind.value}` "
+                            f"binding at line {shadow.location.line}."
+                        ),
+                        location=SourceLocation.from_node(filename, node),
+                        suggestion=f"Rename the local/module symbol `{node.id}` so builtin semantics stay unambiguous.",
+                    )
+                )
+        if check_calls and isinstance(node, ast.Call):
+            ref = scope.resolve_call(node.func, scope_id)
+            _check_dynamic_builtin_call(node, ref, filename, hints)
+
+
+def _check_dynamic_builtin_call(
+    call: ast.Call, ref: ResolvedRef, filename: str, hints: list[Hint]
+) -> bool:
+    if ref.canonical is None:
+        return False
+    loc = SourceLocation.from_node(filename, call)
+    if ref.canonical in _DYNAMIC_EXEC_CANONICAL:
+        bare = ref.canonical.split(".")[-1]
+        hints.append(
+            Hint(
+                code=ReasonCode.DYNAMIC_EXEC,
+                message=f"Dynamic code execution via `{bare}()` cannot be statically verified.",
+                location=loc,
+                suggestion=f"Remove `{bare}()` and replace it with explicit typed Python logic.",
+            )
+        )
+        return True
+    if ref.canonical in _DYNAMIC_REFLECTION_CANONICAL:
+        bare = ref.canonical.split(".")[-1]
+        hints.append(
+            Hint(
+                code=ReasonCode.DYNAMIC_REFLECTION,
+                message=f"Dynamic reflection via `{bare}()` is outside the verifiable subset.",
+                location=loc,
+                suggestion=f"Replace `{bare}()` with direct static attribute/variable access.",
+            )
+        )
+        return True
+    if ref.canonical == "builtins.type" and len(call.args) == 3:
+        hints.append(
+            Hint(
+                code=ReasonCode.DYNAMIC_EXEC,
+                message="Dynamic class creation via 3-argument `type()` is outside the verifiable subset.",
+                location=loc,
+                suggestion="Define classes statically at module scope.",
+            )
+        )
+        return True
+    return False
 
 
 def _check_fn_recursive(
@@ -85,8 +292,9 @@ def _check_fn_recursive(
 
     filename = fn.filename
     fn_scope_id = id(fn.node)
+    fn_sc = scope.scopes.get(fn_scope_id)
+    parent_scope_id = fn_sc.parent_id if (fn_sc and fn_sc.parent_id is not None) else scope.module_scope_id
 
-    # 1. Stage 1 parse diagnostics on the function itself
     for diag in fn.diagnostics:
         hints.append(
             Hint(
@@ -97,7 +305,6 @@ def _check_fn_recursive(
             )
         )
 
-    # 2. Star imports in enclosing module make name resolution unsound
     for star_loc in scope.module_scope().star_imports:
         hints.append(
             Hint(
@@ -108,7 +315,6 @@ def _check_fn_recursive(
             )
         )
 
-    # 3. Signature checks: *args / **kwargs and PEP 484 type annotations
     args = fn.node.args
     if args.vararg is not None:
         hints.append(
@@ -129,10 +335,11 @@ def _check_fn_recursive(
             )
         )
 
+    _check_header_expressions(fn=fn, scope=scope, parent_scope_id=parent_scope_id, hints=hints)
+
     if is_root:
-        all_params = [*args.posonlyargs, *args.args, *args.kwonlyargs]
-        for idx, param in enumerate(all_params):
-            if fn.is_method and idx == 0 and param.arg in ("self", "cls"):
+        for idx, param in enumerate(fn.iter_arg_nodes()):
+            if fn.has_implicit_receiver() and idx == 0 and param.arg in ("self", "cls"):
                 continue
             if param.annotation is None:
                 hints.append(
@@ -153,10 +360,10 @@ def _check_fn_recursive(
                 )
             )
 
-    # 4. Walk function body in top-to-bottom source order without descending into nested defs/classes
-    stack: list[ast.AST] = list(reversed(fn.node.body))
+    # Walk function body in top-to-bottom source order with exact child scope IDs.
+    stack: list[tuple[ast.AST, int]] = [(s, fn_scope_id) for s in reversed(fn.node.body)]
     while stack:
-        node = stack.pop()
+        node, cur_sid = stack.pop()
 
         if isinstance(node, ast.ClassDef):
             hints.append(
@@ -191,20 +398,94 @@ def _check_fn_recursive(
             )
             continue
 
+        if hasattr(ast, "TryStar") and isinstance(node, ast.TryStar):
+            hints.append(
+                Hint(
+                    code=ReasonCode.UNSUPPORTED_CONSTRUCT,
+                    message="Exception-group `try ... except*` is outside the verifiable subset.",
+                    location=SourceLocation.from_node(filename, node),
+                    suggestion="Use standard `try ... except SpecificError:` blocks.",
+                )
+            )
+            continue
+
+        if isinstance(node, ast.AsyncFor):
+            hints.append(
+                Hint(
+                    code=ReasonCode.UNSUPPORTED_CONSTRUCT,
+                    message="Asynchronous iterator `async for` relies on unverified `__aiter__`/`__anext__` protocols.",
+                    location=SourceLocation.from_node(filename, node),
+                    suggestion="Materialize items into a typed collection before iterating.",
+                )
+            )
+            continue
+
+        if isinstance(node, ast.Attribute) and node.attr in _REFLECTION_DUNDER_ATTRS:
+            hints.append(
+                Hint(
+                    code=ReasonCode.DYNAMIC_REFLECTION,
+                    message=f"Dunder reflection attribute `{node.attr}` is outside the verifiable subset.",
+                    location=SourceLocation.from_node(filename, node),
+                    suggestion="Avoid accessing low-level Python reflection attributes.",
+                )
+            )
+
         if isinstance(node, ast.ExceptHandler):
-            if _is_unspecified_broad_swallow(node):
+            if _is_unspecified_broad_swallow(node, scope, cur_sid):
                 label = "bare `except:`" if node.type is None else f"broad `except {ast.unparse(node.type)}:`"
                 hints.append(
                     Hint(
                         code=ReasonCode.BROAD_EXCEPT,
-                        message=f"Unrestricted {label} swallows unexpected exceptions without re-raising.",
+                        message=f"Unrestricted {label} may swallow unexpected exceptions without re-raising.",
                         location=SourceLocation.from_node(filename, node),
-                        suggestion="Catch specific exception types (e.g. `except ValueError:`) or re-raise.",
+                        suggestion="Catch specific exception types (e.g. `except ValueError:`) or unconditionally re-raise on every path.",
                     )
                 )
 
+        if isinstance(node, ast.Lambda):
+            if node.args.vararg is not None or node.args.kwarg is not None:
+                hints.append(
+                    Hint(
+                        code=ReasonCode.STAR_ARGS,
+                        message="Variadic `*args`/`**kwargs` in `lambda` is outside the verifiable subset.",
+                        location=SourceLocation.from_node(filename, node),
+                        suggestion="Replace variadic lambda arguments with explicit parameters.",
+                    )
+                )
+            child_sid = id(node) if id(node) in scope.scopes else cur_sid
+            children: list[tuple[ast.AST, int]] = [(d, cur_sid) for d in node.args.defaults]
+            children.extend((d, cur_sid) for d in node.args.kw_defaults if d is not None)
+            children.append((node.body, child_sid))
+            stack.extend(reversed(children))
+            continue
+
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            child_sid = id(node) if id(node) in scope.scopes else cur_sid
+            children = []
+            for gi, gen in enumerate(node.generators):
+                if gen.is_async:
+                    hints.append(
+                        Hint(
+                            code=ReasonCode.UNSUPPORTED_CONSTRUCT,
+                            message="Async comprehension is outside the verifiable subset.",
+                            location=SourceLocation.from_node(filename, node),
+                            suggestion="Use a synchronous comprehension over a typed collection.",
+                        )
+                    )
+                children.append((gen.iter, cur_sid if gi == 0 else child_sid))
+                children.append((gen.target, child_sid))
+                for cond in gen.ifs:
+                    children.append((cond, child_sid))
+            if isinstance(node, ast.DictComp):
+                children.append((node.key, child_sid))
+                children.append((node.value, child_sid))
+            else:
+                children.append((node.elt, child_sid))
+            stack.extend(reversed(children))
+            continue
+
         if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
-            shadow = scope.is_builtin_shadowed(node.id, fn_scope_id)
+            shadow = scope.is_builtin_shadowed(node.id, cur_sid)
             if shadow is not None:
                 hints.append(
                     Hint(
@@ -221,6 +502,7 @@ def _check_fn_recursive(
         if isinstance(node, ast.Call):
             _check_call(
                 call=node,
+                scope_id=cur_sid,
                 caller=fn,
                 module=module,
                 scope=scope,
@@ -232,12 +514,13 @@ def _check_fn_recursive(
                 missing_callees=missing_callees,
             )
 
-        stack.extend(reversed(list(ast.iter_child_nodes(node))))
+        stack.extend((c, cur_sid) for c in reversed(list(ast.iter_child_nodes(node))))
 
 
 def _check_call(
     *,
     call: ast.Call,
+    scope_id: int,
     caller: ParsedFunction,
     module: ParsedModule,
     scope: ModuleScope,
@@ -251,7 +534,6 @@ def _check_call(
     filename = caller.filename
     loc = SourceLocation.from_node(filename, call)
 
-    # Dynamic *args / **kwargs unpacking in calls
     for arg in call.args:
         if isinstance(arg, ast.Starred):
             hints.append(
@@ -273,7 +555,7 @@ def _check_call(
                 )
             )
 
-    ref: ResolvedRef = scope.resolve_call(call.func, id(caller.node))
+    ref: ResolvedRef = scope.resolve_call(call.func, scope_id)
 
     if ref.is_shadowed_builtin and ref.shadow_binding is not None:
         raw_name = ast.unparse(call.func)
@@ -290,36 +572,16 @@ def _check_call(
         )
         return
 
-    if ref.canonical is not None:
-        bare = ref.canonical.split(".")[-1]
-        if ref.kind == "builtin" and bare in _DYNAMIC_EXEC_BUILTINS:
-            hints.append(
-                Hint(
-                    code=ReasonCode.DYNAMIC_EXEC,
-                    message=f"Dynamic code execution via `{bare}()` cannot be statically verified.",
-                    location=loc,
-                    suggestion=f"Remove `{bare}()` and replace it with explicit typed Python logic.",
-                )
-            )
-            return
-        if ref.kind == "builtin" and bare in _DYNAMIC_REFLECTION_BUILTINS:
-            hints.append(
-                Hint(
-                    code=ReasonCode.DYNAMIC_REFLECTION,
-                    message=f"Dynamic reflection via `{bare}()` is outside the verifiable subset.",
-                    location=loc,
-                    suggestion=f"Replace `{bare}()` with direct static attribute/variable access.",
-                )
-            )
-            return
+    if _check_dynamic_builtin_call(call, ref, filename, hints):
+        return
 
     # Local same-module function or method
     if ref.kind == "local_func" and ref.local_func_node_id is not None:
         callee = module.functions_by_id.get(ref.local_func_node_id)
         if callee is not None:
-            if callee.has_guarantees:
+            if callee.has_verifiable_guarantees:
                 return
-            if infer_private_helpers and callee.is_private:
+            if callee.has_guarantees or (infer_private_helpers and callee.is_private):
                 _check_fn_recursive(
                     fn=callee,
                     module=module,
@@ -332,6 +594,8 @@ def _check_call(
                     hints=hints,
                     missing_callees=missing_callees,
                 )
+                return
+            if stubs.lookup(callee.canonical_name) is not None:
                 return
             missing_callees.append(callee.qualname)
             hints.append(
@@ -346,6 +610,10 @@ def _check_call(
                 )
             )
             return
+
+    # Explicit stub entries can annotate either external OR unannotated workspace functions.
+    if stubs.lookup(ref.canonical) is not None:
+        return
 
     # Cross-module workspace function
     if ref.canonical and ref.canonical in workspace_funcs:
@@ -363,20 +631,13 @@ def _check_call(
         )
         return
 
-    # Known stub entry (includes positive contracts AND negative @io/@blocking/@sink markers)
-    if stubs.lookup(ref.canonical) is not None:
-        return
-
-    # Builtin exception constructor call (e.g. ValueError("msg") inside raise ValueError("msg"))
+    # Builtin exception constructor call (e.g. ValueError("msg"))
     if ref.kind == "builtin" and ref.canonical is not None:
-        short = normalize_exc_name(ref.canonical)
-        from guarantees.analyzer.exceptions_hierarchy import BUILTIN_EXCEPTION_NAMES
-
-        if short in BUILTIN_EXCEPTION_NAMES:
+        if normalize_exc_name(ref.canonical) in BUILTIN_EXCEPTION_NAMES:
             return
 
-    # Unresolvable indirect / dynamic call
-    if ref.canonical is None or ref.kind in ("param", "local"):
+    # Unresolvable indirect / dynamic call (including global function variables)
+    if ref.canonical is None or ref.kind in ("param", "local", "global"):
         expr_text = ast.unparse(call.func)
         hints.append(
             Hint(
@@ -391,7 +652,6 @@ def _check_call(
         )
         return
 
-    # Known symbol name lacking both decorator and .guarantees.pyi stub
     missing_callees.append(ref.canonical)
     hints.append(
         Hint(
@@ -403,17 +663,101 @@ def _check_call(
     )
 
 
-def _is_unspecified_broad_swallow(handler: ast.ExceptHandler) -> bool:
-    is_broad = handler.type is None
-    if not is_broad and handler.type is not None:
-        if isinstance(handler.type, ast.Tuple):
-            names = [ast.unparse(e).split(".")[-1] for e in handler.type.elts]
-        else:
-            names = [ast.unparse(handler.type).split(".")[-1]]
-        is_broad = any(n in BROAD_EXCEPTION_NAMES for n in names)
+def _flatten_exc_types(node: ast.expr) -> list[ast.expr]:
+    if isinstance(node, ast.Tuple):
+        out: list[ast.expr] = []
+        for elt in node.elts:
+            out.extend(_flatten_exc_types(elt))
+        return out
+    return [node]
+
+
+def _always_raises(stmts: list[ast.stmt]) -> bool:
+    """Return True iff every normal control-flow path through ``stmts`` executes ``raise``."""
+    for stmt in stmts:
+        if isinstance(stmt, ast.Raise):
+            return True
+        if isinstance(stmt, (ast.Return, ast.Break, ast.Continue)):
+            return False
+        if isinstance(stmt, ast.If):
+            if stmt.orelse and _always_raises(stmt.body) and _always_raises(stmt.orelse):
+                return True
+            if _contains_early_exit(stmt.body) or _contains_early_exit(stmt.orelse):
+                return False
+        elif isinstance(stmt, ast.Match):
+            if _contains_early_exit(stmt):
+                return False
+        elif isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
+            if _contains_return(stmt.body) or _contains_return(stmt.orelse):
+                return False
+        elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+            if _always_raises(stmt.body):
+                return True
+            if _contains_early_exit(stmt.body):
+                return False
+        elif isinstance(stmt, ast.Try):
+            if stmt.finalbody and _always_raises(stmt.finalbody):
+                return True
+            if _contains_early_exit(stmt):
+                return False
+            if (
+                _always_raises(stmt.body)
+                and stmt.handlers
+                and all(_always_raises(h.body) for h in stmt.handlers)
+                and (not stmt.orelse or _always_raises(stmt.orelse))
+            ):
+                return True
+    return False
+
+
+def _contains_early_exit(root: ast.AST | list[ast.stmt]) -> bool:
+    nodes = list(root) if isinstance(root, list) else [root]
+    stack: list[ast.AST] = nodes
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        if isinstance(cur, (ast.Return, ast.Break, ast.Continue)):
+            return True
+        if isinstance(cur, (ast.For, ast.AsyncFor, ast.While)):
+            if _contains_return(cur.body) or _contains_return(cur.orelse):
+                return True
+            continue
+        stack.extend(ast.iter_child_nodes(cur))
+    return False
+
+
+def _contains_return(stmts: list[ast.stmt]) -> bool:
+    stack: list[ast.AST] = list(stmts)
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        if isinstance(cur, ast.Return):
+            return True
+        stack.extend(ast.iter_child_nodes(cur))
+    return False
+
+
+def _is_unspecified_broad_swallow(
+    handler: ast.ExceptHandler, scope: ModuleScope, scope_id: int
+) -> bool:
+    if handler.type is None:
+        is_broad = True
+    else:
+        is_broad = False
+        for expr in _flatten_exc_types(handler.type):
+            ref = scope.resolve_call(expr, scope_id)
+            if ref.canonical is not None:
+                short = normalize_exc_name(ref.canonical)
+                if short in BROAD_EXCEPTION_NAMES:
+                    is_broad = True
+                    break
+            if ref.kind in ("param", "local", "global", "unknown"):
+                # Aliased or dynamic exception variable may hold Exception / BaseException.
+                if not (ref.canonical and ref.canonical.split(".")[-1] in scope.class_bases):
+                    is_broad = True
+                    break
     if not is_broad:
         return False
-    # Allow broad handler only if its final statement unconditionally re-raises.
-    if handler.body and isinstance(handler.body[-1], ast.Raise):
-        return False
-    return True
+    return not _always_raises(handler.body)

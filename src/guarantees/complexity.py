@@ -8,6 +8,11 @@ from fractions import Fraction
 
 from guarantees.exceptions import InvalidSpecError
 
+_LOG_OPS = frozenset({"log", "log2", "log10", "ln"})
+_RESERVED_NAMES = _LOG_OPS | frozenset({"sqrt", "O"})
+_MAX_EXPONENT = Fraction(1024)
+_MAX_EXP_BASE_BITS = 4096
+
 _TOKEN_RE = re.compile(
     r"\s*(?:"
     r"(?P<POW>\*\*|\^)"
@@ -16,6 +21,7 @@ _TOKEN_RE = re.compile(
     r"|(?P<SLASH>/)"
     r"|(?P<LPAREN>\()"
     r"|(?P<RPAREN>\))"
+    r"|(?P<SCI>\d+(?:\.\d+)?[eE][+-]?\d+)"
     r"|(?P<NUM>\d+(?:\.\d+)?)"
     r"|(?P<IDENT>[A-Za-z_][A-Za-z0-9_]*)"
     r"|(?P<BAD>.)"
@@ -23,11 +29,60 @@ _TOKEN_RE = re.compile(
 )
 
 
-@dataclass(frozen=True)
+def _validate_var_name(name: str, context: str = "") -> str:
+    if not isinstance(name, str) or not name.isidentifier() or name in _RESERVED_NAMES:
+        suffix = f" in Big-O expression {context!r}" if context else ""
+        raise InvalidSpecError(
+            f"Invalid or reserved complexity variable {name!r}{suffix}; "
+            "nested operators such as 'log log n' are unsupported."
+        )
+    return name
+
+
+def _parse_fraction_literal(raw: str, src: str) -> Fraction:
+    try:
+        return Fraction(raw)
+    except (ValueError, ZeroDivisionError) as exc:
+        raise InvalidSpecError(f"Invalid numeric literal {raw!r} in Big-O expression {src!r}.") from exc
+
+
+def _validate_entry_tuple(
+    entries: tuple[tuple[str, Fraction], ...],
+    *,
+    field: str,
+    min_exclusive: Fraction,
+) -> None:
+    prev: str | None = None
+    for item in entries:
+        if not isinstance(item, tuple) or len(item) != 2:
+            raise InvalidSpecError(f"Term.{field} entries must be (var, Fraction) pairs.")
+        var, val = item
+        _validate_var_name(var)
+        if not isinstance(val, Fraction):
+            raise InvalidSpecError(f"Term.{field}[{var!r}] must be a Fraction, got {type(val).__name__}.")
+        if val <= min_exclusive:
+            raise InvalidSpecError(
+                f"Term.{field}[{var!r}] must be > {min_exclusive}, got {val}."
+            )
+        if prev is not None and var <= prev:
+            raise InvalidSpecError(f"Term.{field} keys must be strictly sorted and unique.")
+        prev = var
+
+
+def _lookup_entry(entries: tuple[tuple[str, Fraction], ...], var: str) -> Fraction:
+    for k, v in entries:
+        if k == var:
+            return v
+        if k > var:
+            break
+    return Fraction(0)
+
+
+@dataclass(frozen=True, slots=True)
 class Term:
     """A single positive asymptotic product term (ignoring constant factors).
 
-    Each mapping holds strictly positive exponents keyed by variable name:
+    Each sorted tuple holds strictly validated exponents keyed by variable name:
     - ``exp_bases``: ``base ** var`` (base > 1)
     - ``poly_exps``: ``var ** p`` (p > 0)
     - ``log_exps``: ``(log var) ** q`` (q > 0)
@@ -36,6 +91,11 @@ class Term:
     exp_bases: tuple[tuple[str, Fraction], ...] = ()
     poly_exps: tuple[tuple[str, Fraction], ...] = ()
     log_exps: tuple[tuple[str, Fraction], ...] = ()
+
+    def __post_init__(self) -> None:
+        _validate_entry_tuple(self.exp_bases, field="exp_bases", min_exclusive=Fraction(1))
+        _validate_entry_tuple(self.poly_exps, field="poly_exps", min_exclusive=Fraction(0))
+        _validate_entry_tuple(self.log_exps, field="log_exps", min_exclusive=Fraction(0))
 
     @classmethod
     def constant(cls) -> Term:
@@ -48,10 +108,30 @@ class Term:
         poly_exps: dict[str, Fraction] | None = None,
         log_exps: dict[str, Fraction] | None = None,
     ) -> Term:
-        eb = tuple(sorted((k, v) for k, v in (exp_bases or {}).items() if v > 1))
-        pe = tuple(sorted((k, v) for k, v in (poly_exps or {}).items() if v > 0))
-        le = tuple(sorted((k, v) for k, v in (log_exps or {}).items() if v > 0))
-        return cls(exp_bases=eb, poly_exps=pe, log_exps=le)
+        eb_list: list[tuple[str, Fraction]] = []
+        for k, v in sorted((exp_bases or {}).items()):
+            _validate_var_name(k)
+            if v < 1:
+                raise InvalidSpecError(
+                    f"Exponential base for {k!r} must be >= 1 in Big-O (decaying bases are unsupported), got {v}."
+                )
+            if v > 1:
+                eb_list.append((k, v))
+        pe_list: list[tuple[str, Fraction]] = []
+        for k, v in sorted((poly_exps or {}).items()):
+            _validate_var_name(k)
+            if v < 0:
+                raise InvalidSpecError(f"Polynomial exponent for {k!r} cannot be negative, got {v}.")
+            if v > 0:
+                pe_list.append((k, v))
+        le_list: list[tuple[str, Fraction]] = []
+        for k, v in sorted((log_exps or {}).items()):
+            _validate_var_name(k)
+            if v < 0:
+                raise InvalidSpecError(f"Logarithmic exponent for {k!r} cannot be negative, got {v}.")
+            if v > 0:
+                le_list.append((k, v))
+        return cls(exp_bases=tuple(eb_list), poly_exps=tuple(pe_list), log_exps=tuple(le_list))
 
     def variables(self) -> frozenset[str]:
         return frozenset(
@@ -59,10 +139,11 @@ class Term:
         )
 
     def _var_rank(self, var: str) -> tuple[Fraction, Fraction, Fraction]:
-        eb = dict(self.exp_bases).get(var, Fraction(0))
-        pe = dict(self.poly_exps).get(var, Fraction(0))
-        le = dict(self.log_exps).get(var, Fraction(0))
-        return (eb, pe, le)
+        return (
+            _lookup_entry(self.exp_bases, var),
+            _lookup_entry(self.poly_exps, var),
+            _lookup_entry(self.log_exps, var),
+        )
 
     def is_constant(self) -> bool:
         return not (self.exp_bases or self.poly_exps or self.log_exps)
@@ -77,7 +158,10 @@ class Term:
     def mul(self, other: Term) -> Term:
         eb = dict(self.exp_bases)
         for k, v in other.exp_bases:
-            eb[k] = eb.get(k, Fraction(1)) * v
+            prod = eb.get(k, Fraction(1)) * v
+            if prod.numerator.bit_length() > _MAX_EXP_BASE_BITS or prod.denominator.bit_length() > _MAX_EXP_BASE_BITS:
+                raise InvalidSpecError(f"Exponential Big-O base for {k!r} exceeds representation limit.")
+            eb[k] = prod
         pe = dict(self.poly_exps)
         for k, v in other.poly_exps:
             pe[k] = pe.get(k, Fraction(0)) + v
@@ -89,13 +173,22 @@ class Term:
     def power(self, exp: Fraction) -> Term:
         if exp < 0:
             raise InvalidSpecError(f"Negative exponent {exp} is not valid in Big-O.")
+        if exp > _MAX_EXPONENT:
+            raise InvalidSpecError(
+                f"Exponent {exp} exceeds maximum allowed Big-O exponent {_MAX_EXPONENT}."
+            )
         if exp == 0:
             return Term.constant()
         eb: dict[str, Fraction] = {}
         for k, base in self.exp_bases:
             if exp.denominator != 1:
                 raise InvalidSpecError("Fractional powers of exponential Big-O terms are unsupported.")
-            eb[k] = base ** int(exp)
+            int_exp = int(exp)
+            if base.numerator.bit_length() * int_exp > _MAX_EXP_BASE_BITS:
+                raise InvalidSpecError(
+                    f"Exponential Big-O base {base}^{int_exp} exceeds representation limit."
+                )
+            eb[k] = base ** int_exp
         pe = {k: v * exp for k, v in self.poly_exps}
         le = {k: v * exp for k, v in self.log_exps}
         return Term.from_maps(eb, pe, le)
@@ -143,10 +236,7 @@ def _fmt_frac(val: Fraction) -> str:
 
 
 def _simplify_terms(terms: list[Term]) -> tuple[Term, ...]:
-    unique: list[Term] = []
-    for t in terms:
-        if t not in unique:
-            unique.append(t)
+    unique = list(dict.fromkeys(terms))
     kept: list[Term] = []
     for i, t in enumerate(unique):
         if any(i != j and t.le(other) for j, other in enumerate(unique)):
@@ -154,16 +244,41 @@ def _simplify_terms(terms: list[Term]) -> tuple[Term, ...]:
         kept.append(t)
     if not kept:
         return (Term.constant(),)
-    kept.sort(key=lambda t: (t.format(),))
+    kept.sort(key=lambda t: (t.exp_bases, t.poly_exps, t.log_exps))
     return tuple(kept)
 
 
-@dataclass(frozen=True)
+def _mul_simplified(lhs: list[Term], rhs: list[Term]) -> list[Term]:
+    return list(_simplify_terms([a.mul(b) for a in lhs for b in rhs]))
+
+
+def _pow_terms(terms: list[Term], exp: int) -> list[Term]:
+    base = list(_simplify_terms(terms))
+    acc = [Term.constant()]
+    n = exp
+    while n > 0:
+        if n & 1:
+            acc = _mul_simplified(acc, base)
+        n >>= 1
+        if n > 0:
+            base = _mul_simplified(base, base)
+    return acc
+
+
+@dataclass(frozen=True, slots=True)
 class BigO:
     """Canonical asymptotic upper-bound class supporting algebraic composition."""
 
     terms: tuple[Term, ...]
     raw: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.terms:
+            raise InvalidSpecError("BigO requires at least one Term.")
+        for t in self.terms:
+            if not isinstance(t, Term):
+                raise InvalidSpecError(f"BigO terms must be Term instances, got {type(t).__name__}.")
+        object.__setattr__(self, "terms", _simplify_terms(list(self.terms)))
 
     @classmethod
     def constant(cls) -> BigO:
@@ -206,7 +321,11 @@ class BigO:
         return BigO.from_terms([t.rename_vars(mapping) for t in self.terms])
 
     def dominates(self, other: BigO) -> bool:
-        """Return True iff ``other`` is provably within ``O(self)``."""
+        """Return True when ``other`` is provably within ``O(self)`` componentwise.
+
+        Sound sufficient condition: may return False for some multivariate bounds
+        such as AM-GM relations (e.g. ``O("n^2 + m^2").dominates(O("n * m"))``).
+        """
         return all(any(t.le(bound) for bound in self.terms) for t in other.terms)
 
     def __le__(self, other: object) -> bool:
@@ -261,11 +380,15 @@ def _tokenize(expr: str) -> list[tuple[str, str]]:
             break
         pos = m.end()
         kind = m.lastgroup
-        if kind is None:
-            continue
+        assert kind is not None
         val = m.group(kind)
         if kind == "BAD":
             raise InvalidSpecError(f"Invalid character {val!r} in Big-O expression {expr!r}.")
+        if kind == "SCI":
+            raise InvalidSpecError(
+                f"Scientific notation literal {val!r} is unsupported in Big-O expression {expr!r}; "
+                "write positive constants as '1' or explicit decimals."
+            )
         tokens.append((kind, val))
     if not tokens:
         raise InvalidSpecError(f"Empty Big-O expression {expr!r}.")
@@ -299,7 +422,7 @@ class _BigOParser:
         while (tok := self._peek()) is not None and tok[0] == "PLUS":
             self._consume("PLUS")
             terms.extend(self._parse_product())
-        return terms
+        return list(_simplify_terms(terms))
 
     def _parse_product(self) -> list[Term]:
         acc = self._parse_factor()
@@ -307,10 +430,10 @@ class _BigOParser:
             if tok[0] == "MUL":
                 self._consume("MUL")
                 rhs = self._parse_factor()
-                acc = [a.mul(b) for a in acc for b in rhs]
+                acc = _mul_simplified(acc, rhs)
             elif tok[0] in ("IDENT", "NUM", "LPAREN"):
                 rhs = self._parse_factor()
-                acc = [a.mul(b) for a in acc for b in rhs]
+                acc = _mul_simplified(acc, rhs)
             else:
                 break
         return acc
@@ -329,17 +452,64 @@ class _BigOParser:
             self._consume("RPAREN")
             return num
         _, raw = self._consume("NUM")
-        return Fraction(raw)
+        return _parse_fraction_literal(raw, self.src)
 
-    def _parse_var_name(self) -> str:
+    def _try_parse_paren_rational(self) -> Fraction | None:
+        """Try parsing a parenthesized rational literal ``(a/b)`` or ``(a)``."""
+        saved = self.pos
+        try:
+            self._consume("LPAREN")
+            num = self._parse_number()
+            if (nxt := self._peek()) is not None and nxt[0] == "SLASH":
+                self._consume("SLASH")
+                den = self._parse_number()
+                if den == 0:
+                    raise InvalidSpecError(f"Division by zero in Big-O base: {self.src!r}.")
+                num = num / den
+            self._consume("RPAREN")
+            return num
+        except InvalidSpecError as exc:
+            if "Division by zero" in str(exc):
+                raise
+            self.pos = saved
+            return None
+
+    def _parse_var_name(self) -> tuple[str, bool]:
+        """Parse a complexity variable name and report whether it was parenthesized."""
         tok = self._peek()
         if tok is not None and tok[0] == "LPAREN":
             self._consume("LPAREN")
             _, name = self._consume("IDENT")
             self._consume("RPAREN")
-            return name
+            return (_validate_var_name(name, self.src), True)
         _, name = self._consume("IDENT")
-        return name
+        return (_validate_var_name(name, self.src), False)
+
+    def _parse_numeric_base_power(self, num: Fraction) -> list[Term]:
+        if num <= 0:
+            raise InvalidSpecError(
+                f"Non-positive constant {num} is not valid in Big-O expression {self.src!r}."
+            )
+        if (nxt := self._peek()) is not None and nxt[0] == "POW":
+            self._consume("POW")
+            exp_tok = self._peek()
+            if exp_tok is not None and exp_tok[0] == "NUM":
+                const_exp = self._parse_number()
+                if const_exp < 0 or const_exp > _MAX_EXPONENT:
+                    raise InvalidSpecError(
+                        f"Constant exponent {const_exp} out of range in Big-O expression {self.src!r}."
+                    )
+                return [Term.constant()]
+            var, _ = self._parse_var_name()
+            if num < 1:
+                raise InvalidSpecError(
+                    f"Decaying exponential base {num}^{var} is not valid in Big-O expression {self.src!r}; "
+                    "bases must be >= 1."
+                )
+            if num == 1:
+                return [Term.constant()]
+            return [Term.from_maps(exp_bases={var: num})]
+        return [Term.constant()]
 
     def _parse_factor(self) -> list[Term]:
         tok = self._peek()
@@ -348,24 +518,17 @@ class _BigOParser:
 
         kind, val = tok
         if kind == "LPAREN":
+            rat = self._try_parse_paren_rational()
+            if rat is not None:
+                return self._parse_numeric_base_power(rat)
             self._consume("LPAREN")
             inner = self.parse_sum()
             self._consume("RPAREN")
             return self._maybe_power(inner)
 
         if kind == "NUM":
-            num = Fraction(self._consume("NUM")[1])
-            if num <= 0:
-                raise InvalidSpecError(
-                    f"Non-positive constant {val!r} is not valid in Big-O expression {self.src!r}."
-                )
-            if (nxt := self._peek()) is not None and nxt[0] == "POW":
-                self._consume("POW")
-                var = self._parse_var_name()
-                if num <= 1:
-                    return [Term.constant()]
-                return [Term.from_maps(exp_bases={var: num})]
-            return [Term.constant()]
+            num = _parse_fraction_literal(self._consume("NUM")[1], self.src)
+            return self._parse_numeric_base_power(num)
 
         if kind == "IDENT":
             if val == "O" and self.pos + 1 < len(self.tokens) and self.tokens[self.pos + 1][0] == "LPAREN":
@@ -373,20 +536,42 @@ class _BigOParser:
                     f"Pass the inner expression without wrapping in O(...): got {self.src!r}."
                 )
             self._consume("IDENT")
-            if val in ("log", "log2", "ln"):
+            if val in _LOG_OPS:
+                has_prefix_exp = False
                 exp = Fraction(1)
                 if (nxt := self._peek()) is not None and nxt[0] == "POW":
                     self._consume("POW")
                     exp = self._parse_number()
-                    if exp <= 0:
-                        raise InvalidSpecError(f"Log exponent must be positive in {self.src!r}.")
-                var = self._parse_var_name()
+                    if exp <= 0 or exp > _MAX_EXPONENT:
+                        raise InvalidSpecError(
+                            f"Log exponent must be in (0, {_MAX_EXPONENT}] in {self.src!r}."
+                        )
+                    has_prefix_exp = True
+                var, was_paren = self._parse_var_name()
                 base = [Term.from_maps(log_exps={var: exp})]
-                return self._maybe_power(base)
+                if (nxt := self._peek()) is not None and nxt[0] == "POW":
+                    if has_prefix_exp:
+                        raise InvalidSpecError(
+                            f"Ambiguous stacked exponents on log in {self.src!r}; "
+                            "write 'log^k n' or '(log n)^k'."
+                        )
+                    if not was_paren:
+                        raise InvalidSpecError(
+                            f"Ambiguous unparenthesized power after '{val} {var}' in {self.src!r}; "
+                            "write 'log^k n' or '(log n)^k' for polylog, or 'log n' for log(n^k)."
+                        )
+                    return self._maybe_power(base)
+                return base
             if val == "sqrt":
-                var = self._parse_var_name()
+                var, was_paren = self._parse_var_name()
                 base = [Term.from_maps(poly_exps={var: Fraction(1, 2)})]
+                if (nxt := self._peek()) is not None and nxt[0] == "POW" and not was_paren:
+                    raise InvalidSpecError(
+                        f"Ambiguous unparenthesized power after 'sqrt {var}' in {self.src!r}; "
+                        "write '(sqrt n)^k' or 'n^(k/2)'."
+                    )
                 return self._maybe_power(base)
+            _validate_var_name(val, self.src)
             base = [Term.from_maps(poly_exps={val: Fraction(1)})]
             return self._maybe_power(base)
 
@@ -396,14 +581,21 @@ class _BigOParser:
         if (nxt := self._peek()) is not None and nxt[0] == "POW":
             self._consume("POW")
             exp = self._parse_number()
-            if len(terms) == 1:
-                return [terms[0].power(exp)]
-            if exp.denominator != 1 or exp < 1:
+            if exp <= 0:
+                raise InvalidSpecError(
+                    f"Exponent must be positive in Big-O expression {self.src!r}; write '1' for O(1)."
+                )
+            if exp > _MAX_EXPONENT:
+                raise InvalidSpecError(
+                    f"Exponent {exp} exceeds maximum allowed Big-O exponent {_MAX_EXPONENT} "
+                    f"in {self.src!r}."
+                )
+            simplified = list(_simplify_terms(terms))
+            if len(simplified) == 1:
+                return [simplified[0].power(exp)]
+            if exp.denominator != 1:
                 raise InvalidSpecError(
                     f"Sum powers must be positive integers in Big-O expression {self.src!r}."
                 )
-            out = list(terms)
-            for _ in range(int(exp) - 1):
-                out = [a.mul(b) for a in out for b in terms]
-            return out
+            return _pow_terms(simplified, int(exp))
         return terms

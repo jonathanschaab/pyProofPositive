@@ -2,13 +2,12 @@
 
 @pure
 @terminates
-@no_raise(allowed=(TypeError, ValueError))
-@complexity(O("n"))
+@no_raise(allowed=(TypeError, ValueError, RecursionError))
 def dumps(obj: object) -> str: ...
 
 @pure
 @terminates
-@no_raise(allowed=(ValueError, TypeError))
+@no_raise(allowed=(ValueError, TypeError, RecursionError))
 @complexity(O("n"))
 def loads(s: str) -> object: ...
 
