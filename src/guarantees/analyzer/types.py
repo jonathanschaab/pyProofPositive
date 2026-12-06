@@ -424,6 +424,8 @@ def strict_types_compatible(actual: StaticType, expected: StaticType) -> bool | 
             return False if any(x is False for x in sub) else (True if all(x is True for x in sub) else None)
         if isinstance(actual, StrType):
             return strict_types_compatible(STR_T, expected.elem)
+        if isinstance(actual, BytesType):
+            return strict_types_compatible(INT_T, expected.elem)
         return False
     if isinstance(expected, DictType):
         if isinstance(actual, EmptyDictType):

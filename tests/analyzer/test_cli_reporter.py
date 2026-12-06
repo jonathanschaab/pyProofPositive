@@ -918,3 +918,26 @@ def test_format_text_empty_singular_synthetic_prefix_and_console_encodings(
     decoded = buf.getvalue().decode("cp437")
     assert "[VERIFIED]" in decoded
     assert "Summary: 1 check -- 1 verified" in decoded
+
+
+@pytest.mark.parametrize(
+    ("mapping", "expected"),
+    [
+        (
+            {1: "integer", "1": "string", "int:1": "literal"},
+            {"int:1#1": "integer", "str:1": "string", "int:1": "literal"},
+        ),
+        (
+            {"int:1": "literal", 1: "integer", "1": "string"},
+            {"int:1": "literal", "int:1#1": "integer", "str:1": "string"},
+        ),
+        ({1: "integer", "1": "string"}, {"int:1": "integer", "str:1": "string"}),
+    ],
+    ids=["literal_after", "literal_before", "no_literal_conflict"],
+)
+def test_json_disambiguated_keys_never_overwrite_literal_keys(
+    mapping: dict[Any, str], expected: dict[str, str]
+) -> None:
+    serialized = Counterexample(inputs=mapping).to_dict()["inputs"]
+    assert serialized == expected
+    assert len(serialized) == len(mapping)

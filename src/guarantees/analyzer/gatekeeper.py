@@ -81,6 +81,30 @@ class GatekeeperResult:
     missing_callees: tuple[str, ...] = ()
 
 
+def _append_invalid_stub_hint(
+    stubs: StubRegistry,
+    canonical: str | None,
+    loc: SourceLocation,
+    hints: list[Hint],
+) -> bool:
+    """Reject calls through a malformed stub instead of trusting its surviving decorators.
+
+    Returns ``True`` when an ``INVALID_SPEC`` hint was appended.
+    """
+    reason = stubs.invalid_reason(canonical)
+    if reason is None:
+        return False
+    hints.append(
+        Hint(
+            code=ReasonCode.INVALID_SPEC,
+            message=f"Stub contract for `{canonical}` is malformed and is not trusted: {reason}",
+            location=loc,
+            suggestion="Fix the reported decorator diagnostics in the `.guarantees.pyi` stub.",
+        )
+    )
+    return True
+
+
 def check_verifiable_subset(
     fn: ParsedFunction,
     module: ParsedModule,
@@ -597,6 +621,8 @@ def _check_call(
                 return
             if stubs.lookup(callee.canonical_name) is not None:
                 return
+            if _append_invalid_stub_hint(stubs, callee.canonical_name, loc, hints):
+                return
             missing_callees.append(callee.qualname)
             hints.append(
                 Hint(
@@ -613,6 +639,8 @@ def _check_call(
 
     # Explicit stub entries can annotate either external OR unannotated workspace functions.
     if stubs.lookup(ref.canonical) is not None:
+        return
+    if _append_invalid_stub_hint(stubs, ref.canonical, loc, hints):
         return
 
     # Cross-module workspace function

@@ -970,3 +970,85 @@ def f(xs: list[int]) -> int:
         if h.code is ReasonCode.SHADOWED_BUILTIN
     }
     assert len(same_pos_msgs) == 2
+
+
+# ---------------------------------------------------------------------------
+# Malformed stub contracts and trusted stdlib exception sets
+# ---------------------------------------------------------------------------
+
+_EXT_CALLER_SRC = (
+    "import ext\n"
+    "from guarantees import returns\n\n"
+    "@returns(type=int, ge=0)\n"
+    "def f(x: int) -> int:\n"
+    "    return ext.g(x)\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("stub_src", "outcome", "basis", "reason"),
+    [
+        (
+            "@requires(42)\n@returns(type=int, ge=0)\n@no_raise\ndef g(x: int) -> int: ...\n",
+            Outcome.INCONCLUSIVE,
+            ProofBasis.GATEKEEPER_REJECTED,
+            ReasonCode.INVALID_SPEC,
+        ),
+        (
+            "@returns(type=int, ge=0)\n@no_raise\ndef g(x: int) -> int: ...\n",
+            Outcome.VERIFIED,
+            ProofBasis.DEDUCTIVE_SMT,
+            None,
+        ),
+    ],
+    ids=["malformed_requires_rejected", "well_formed_stub_trusted"],
+)
+def test_malformed_stub_contract_is_not_trusted_by_callers(
+    tmp_path: Path,
+    stub_src: str,
+    outcome: Outcome,
+    basis: ProofBasis,
+    reason: ReasonCode | None,
+) -> None:
+    (tmp_path / "ext.guarantees.pyi").write_text(stub_src, encoding="utf-8")
+    caller = tmp_path / "m.py"
+    caller.write_text(_EXT_CALLER_SRC, encoding="utf-8")
+    res = find_check(analyze_file(caller), "returns", function="f")
+    assert res.outcome is outcome
+    assert res.proof_basis is basis
+    assert res.reason_code is reason
+
+
+def test_malformed_stub_override_shadows_lower_precedence_stub(tmp_path: Path) -> None:
+    assert StubRegistry.load().lookup("math.sqrt") is not None
+    (tmp_path / "math.guarantees.pyi").write_text(
+        "@requires(42)\n@pure\ndef sqrt(x: float) -> float: ...\n",
+        encoding="utf-8",
+    )
+    reg = StubRegistry.load(sibling_dirs=(tmp_path,))
+    assert reg.lookup("math.sqrt") is None
+    reason = reg.invalid_reason("math.sqrt")
+    assert reason is not None and "@requires" in reason
+
+
+@pytest.mark.parametrize(
+    ("allowed", "outcome", "reason"),
+    [
+        ("re.PatternError, TypeError", Outcome.REFUTED, ReasonCode.UNHANDLED_RAISE),
+        ("re.PatternError, TypeError, IndexError", Outcome.VERIFIED, None),
+    ],
+    ids=["unknown_group_index_error_escapes", "index_error_allowed"],
+)
+def test_re_sub_stub_declares_unknown_group_index_error(
+    allowed: str, outcome: Outcome, reason: ReasonCode | None
+) -> None:
+    src = (
+        "import re\n"
+        "from guarantees import no_raise\n\n"
+        f"@no_raise(allowed=({allowed}))\n"
+        "def f(s: str) -> str:\n"
+        '    return re.sub("(a)", "b", s)\n'
+    )
+    res = find_check(analyze_source(src), "no_raise", function="f")
+    assert res.outcome is outcome
+    assert res.reason_code is reason

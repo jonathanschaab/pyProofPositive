@@ -1471,3 +1471,20 @@ def test_concurrent_runtime_wrapping_thread_safety(monkeypatch: pytest.MonkeyPat
         raise errors[0]
     assert sorted(results) == list(range(1, 9))
     assert get_guarantees(base) == ()
+
+
+def test_list_dist_singleton_element_pmf_builds_long_list_directly() -> None:
+    dist = ListDist(DiscreteUniform(0, 0), DiscreteUniform(100_000, 100_000))
+    pmf = dist.enumerate_pmf()
+    assert pmf is not None
+    assert len(pmf) == 1
+    values, prob = pmf[0]
+    assert values == [0] * 100_000
+    assert prob == 1.0
+
+
+def test_list_dist_singleton_element_pmf_keeps_length_weights() -> None:
+    dist = ListDist(DiscreteUniform(7, 7), Categorical({0: 1.0, 2: 3.0}))
+    pmf = dist.enumerate_pmf()
+    assert pmf is not None
+    assert sorted((tuple(v), p) for v, p in pmf) == [((), 0.25), ((7, 7), 0.75)]

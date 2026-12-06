@@ -15,7 +15,7 @@ All notable changes to `pyProofPositive` (`guarantees`) are documented here.
   - Tri-state reporting (`VERIFIED`, `REFUTED`, `INCONCLUSIVE`) with immutable `CheckResult` and `Counterexample` records, `FailOn` (`StrEnum`), `ConfigError`, explicit `ProofBasis`, `ReasonCode`, and actionable `Hint` entries in ASCII-safe text and strict RFC 8259 JSON (`schema_version: "1.0"`).
   - Token-based `# decreases:` and `# invariant:` comment parser with single-owner innermost-first loop alignment and PEP 263 source encoding support.
   - Lexical scope analysis backed by `symtable` with symmetric binding tracking and builtin/decorator shadowing guards across all Python binding constructs, comprehensions, lambdas, and package-relative imports.
-  - `.guarantees.pyi` stub loader with strict precedence (CLI `--stubs` > `pyproject.toml` > sibling > 16 bundled stdlib stubs) and per-function diagnostic propagation.
+  - `.guarantees.pyi` stub loader with strict precedence (CLI `--stubs` > `pyproject.toml` > sibling > 16 bundled stdlib stubs) and per-function diagnostic propagation; malformed stub declarations are never trusted and calls through them are reported `INCONCLUSIVE` (`INVALID_SPEC`).
   - Stage 2 verifiable subset gatekeeper enforcing dunder/reflection guards, exception-swallow checks, decorator/annotation validation, and automatic same-module inference for undecorated private `_helper` functions.
   - Stage 3 immutable SSA control-flow graph (`SSACFG`) lowering with explicit normal/exceptional/cleanup edges, loop and exit phi-nodes, non-mutating lexical renaming for self-composition, and lazy-aware ghost resource instrumentation consumed directly by all Stage 4 backends.
   - Stage 4 verification backends:

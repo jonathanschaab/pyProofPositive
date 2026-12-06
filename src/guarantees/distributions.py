@@ -319,6 +319,12 @@ class ListDist(Distribution):
             count = k ** length_val
             if len(out) + count > max_points:
                 return None
+            if k == 1:
+                # Singleton element support: one outcome per length, built directly
+                # (avoids copying every prefix on each of `length_val` iterations).
+                ev, pe = elem_pmf[0]
+                out.append(([ev] * length_val, p_len * pe**length_val))
+                continue
             acc: list[tuple[list[Any], float]] = [([], p_len)]
             for _ in range(length_val):
                 nxt: list[tuple[list[Any], float]] = []

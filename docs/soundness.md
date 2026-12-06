@@ -52,7 +52,7 @@ Every verification check returns one of three `Outcome` values paired with a mac
 
 ## 4. Trust Assumptions & Residual Unsoundness
 
-1. **Trusted `.guarantees.pyi` stubs**: Stub annotations are assumed as axioms. An inaccurate stub (user-supplied or bundled) can cause unsound proofs. Stub lookup uses strict precedence: CLI `--stubs` > `pyproject.toml` `[tool.guarantees].stub_paths` > sibling `*.guarantees.pyi` > bundled stdlib stubs.
+1. **Trusted `.guarantees.pyi` stubs**: Stub annotations are assumed as axioms. An inaccurate stub (user-supplied or bundled) can cause unsound proofs. Stub lookup uses strict precedence: CLI `--stubs` > `pyproject.toml` `[tool.guarantees].stub_paths` > sibling `*.guarantees.pyi` > bundled stdlib stubs. A stub declaration with any decorator diagnostic (for example a malformed `@requires`) is never trusted: calls through it are rejected as `INCONCLUSIVE` (`INVALID_SPEC`), and the malformed entry still shadows lower-precedence stubs so it cannot silently fall back to a different contract.
 2. **Context-sensitive sanitizer caveats in bundled stubs**:
    - `html.escape` (`@sanitizer(sink="html")`) escapes HTML text/quoted-attribute metacharacters only when `quote=True` (the default); it does **not** sanitize unquoted HTML attributes, `href="javascript:..."` URLs, inline `<script>` blocks, or CSS contexts.
    - `shlex.quote` (`@sanitizer(sink="shell")`) quotes strictly for POSIX shells and is **unsafe** on Windows `cmd.exe` command lines.

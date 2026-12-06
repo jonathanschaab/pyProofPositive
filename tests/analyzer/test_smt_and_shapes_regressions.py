@@ -25,6 +25,14 @@ from guarantees.analyzer.backends.smt_single import (
 from guarantees.analyzer.ir import INT_T, NONE_T, OptionalType, TupleType
 from guarantees.analyzer.parser import parse_source
 from guarantees.analyzer.stubs import StubRegistry
+from guarantees.analyzer.types import (
+    STR_T,
+    BytesType,
+    SequenceType,
+    StaticType,
+    StrType,
+    strict_types_compatible,
+)
 from tests.conftest import find_check
 
 
@@ -2070,3 +2078,19 @@ def test_shapes_ops_and_dim_validation(
     assert res.outcome is outcome
     assert res.proof_basis is basis
     assert res.reason_code is reason
+
+
+@pytest.mark.parametrize(
+    ("actual", "expected", "compatible"),
+    [
+        (BytesType(), SequenceType(INT_T), True),
+        (BytesType(), SequenceType(STR_T), False),
+        (StrType(), SequenceType(STR_T), True),
+        (StrType(), SequenceType(INT_T), False),
+    ],
+    ids=["bytes_is_sequence_of_int", "bytes_not_sequence_of_str", "str_is_sequence_of_str", "str_not_sequence_of_int"],
+)
+def test_sequence_compatibility_for_str_and_bytes(
+    actual: StaticType, expected: StaticType, compatible: bool
+) -> None:
+    assert strict_types_compatible(actual, expected) is compatible

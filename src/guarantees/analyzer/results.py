@@ -442,7 +442,9 @@ def _json_safe_mapping(mapping: Mapping[Any, Any], seen: set[int]) -> dict[str, 
         for bk in base_keys:
             counts[bk] = counts.get(bk, 0) + 1
         out: dict[str, Any] = {}
-        used: set[str] = set()
+        # Reserve every unambiguous serialized key up front so generated
+        # disambiguation names can never overwrite a literal key.
+        used: set[str] = {bk for bk in base_keys if counts[bk] == 1}
         for (orig_k, orig_v), bk in zip(raw_items, base_keys):
             if counts[bk] == 1:
                 final_k = bk
@@ -452,7 +454,7 @@ def _json_safe_mapping(mapping: Mapping[Any, Any], seen: set[int]) -> dict[str, 
                 while final_k in used:
                     final_k = f"{type(orig_k).__name__}:{bk}#{suffix}"
                     suffix += 1
-            used.add(final_k)
+                used.add(final_k)
             out[final_k] = _json_safe(orig_v, _seen=seen)
         return out
     finally:

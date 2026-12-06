@@ -15,12 +15,20 @@ _BUILTINS_STUBS_DIR = Path(__file__).parent / "builtins_stubs"
 
 @dataclass(frozen=True, slots=True)
 class StubEntry:
-    """Trusted external guarantee signature loaded from a ``.guarantees.pyi`` file."""
+    """Trusted external guarantee signature loaded from a ``.guarantees.pyi`` file.
+
+    ``invalid_reason`` is set when the stub declaration produced parse
+    diagnostics (for example a malformed decorator that the parser dropped).
+    Such entries are never trusted as axioms: :meth:`StubRegistry.lookup`
+    returns ``None`` for them, while still shadowing lower-precedence stubs so
+    a broken override cannot silently fall back to a weaker contract.
+    """
 
     canonical_name: str
     function: ParsedFunction
     source_file: str
     precedence_tier: str  # "cli" | "project" | "sibling" | "builtin"
+    invalid_reason: str | None = None
 
     @property
     def guarantees(self) -> tuple[ParsedGuarantee, ...]:
@@ -104,6 +112,7 @@ class StubRegistry:
             self._diagnostics.append(msg)
         seen_in_file: set[str] = set()
         for fn in parsed.functions:
+            fn_msgs: list[str] = []
             for diag in fn.diagnostics:
                 msg = (
                     f"Stub diagnostic in {path.name}:{diag.location.line} "
@@ -111,6 +120,7 @@ class StubRegistry:
                 )
                 _LOG.info(msg)
                 self._diagnostics.append(msg)
+                fn_msgs.append(msg)
             canonical = f"{parsed.module_name}.{fn.qualname}"
             if canonical in seen_in_file:
                 msg = (
@@ -126,6 +136,7 @@ class StubRegistry:
                 function=fn,
                 source_file=str(path),
                 precedence_tier=tier,
+                invalid_reason="; ".join(fn_msgs) if fn_msgs else None,
             )
             if canonical not in self._entries:
                 self._entries[canonical] = entry
@@ -138,7 +149,7 @@ class StubRegistry:
                 if b_key not in self._entries:
                     self._entries[b_key] = entry
 
-    def lookup(self, canonical_name: str | None) -> StubEntry | None:
+    def _resolve(self, canonical_name: str | None) -> StubEntry | None:
         if not canonical_name:
             return None
         direct = self._entries.get(canonical_name)
@@ -148,6 +159,18 @@ class StubRegistry:
             return self._entries.get(f"builtins.{canonical_name}")
         short = canonical_name[len("builtins.") :]
         return self._entries.get(short)
+
+    def lookup(self, canonical_name: str | None) -> StubEntry | None:
+        """Return the trusted stub for ``canonical_name``, or ``None`` if absent or invalid."""
+        entry = self._resolve(canonical_name)
+        if entry is None or entry.invalid_reason is not None:
+            return None
+        return entry
+
+    def invalid_reason(self, canonical_name: str | None) -> str | None:
+        """Return the diagnostic text when the highest-precedence stub is malformed."""
+        entry = self._resolve(canonical_name)
+        return entry.invalid_reason if entry is not None else None
 
     @property
     def diagnostics(self) -> tuple[str, ...]:
