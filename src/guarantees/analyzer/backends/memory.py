@@ -1,0 +1,3855 @@
+"""Peak ghost memory allocation verification backend over Stage 3 SSA CFGs."""
+
+from __future__ import annotations
+
+import ast
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+from guarantees.analyzer.backends._smt_try_loop import safe_solver_check
+from guarantees.analyzer.backends.complexity import _max_same_path_rec_calls
+from guarantees.analyzer.backends.smt_expr import (
+    EncodeContext,
+    SymVal,
+    conjoin,
+    const_int,
+    encode_expr,
+    extract_inputs,
+    extract_symval,
+    flatten_optional_type,
+    make_solver,
+    merge_symvals,
+    require_z3,
+    truthy_bool,
+)
+from guarantees.analyzer.backends.termination import (
+    bind_call_args_smt,
+    build_alias_map,
+    build_param_pre,
+    check_single_decreases,
+    collect_guarded_calls,
+    encode_expr_checked,
+    explicit_param_nodes,
+    fmt_inputs,
+    has_loop_exit,
+    havoc_symval,
+    infer_loop_entry_states,
+    is_unbound_container_call,
+    iter_body_nodes,
+    load_names,
+    lookup_cfg,
+    make_callee_mutates_fn,
+    make_encode_context,
+    root_name,
+    unsupported_cfg_hints,
+    verify_callee_requires_at_site,
+    verify_recursion_termination,
+    verify_while_termination,
+)
+from guarantees.analyzer.callgraph import CallGraph
+from guarantees.analyzer.cost_model import DEFAULT_MEMORY_MODEL, MemoryModel
+from guarantees.analyzer.exceptions_hierarchy import BUILTIN_EXCEPTION_NAMES, normalize_exc_name
+from guarantees.analyzer.ir import (
+    INT_T,
+    AssignInstr,
+    AugAssignInstr,
+    BoolType,
+    BytesType,
+    DictType,
+    EmptyDictType,
+    EmptyListType,
+    FloatType,
+    FrozenSetType,
+    IntType,
+    ListType,
+    MappingType,
+    NoneType,
+    OptionalType,
+    SSACFG,
+    SequenceType,
+    SetType,
+    StaticType,
+    StrType,
+    TupleType,
+    parse_type_annotation,
+)
+from guarantees.analyzer.lowering import collect_modified_vars
+from guarantees.analyzer.parser import ParsedFunction, ParsedGuarantee, ParsedModule
+from guarantees.analyzer.results import (
+    CheckResult,
+    Counterexample,
+    Hint,
+    Outcome,
+    ProofBasis,
+    ReasonCode,
+    SourceLocation,
+)
+from guarantees.analyzer.scope import collect_pattern_names, collect_target_names
+from guarantees.analyzer.stubs import StubRegistry
+from guarantees.specs import GuaranteeKind
+
+_MAX_SAFE_SHIFT_BITS = 50
+_MAX_SAFE_MODULUS = 1 << 58
+_BYTEARRAY_HEADER_BYTES = 56
+_ZERO_ALLOC_CALLS: frozenset[str] = frozenset(
+    {
+        "builtins.len",
+        "builtins.abs",
+        "builtins.bool",
+        "builtins.isinstance",
+        "builtins.issubclass",
+        "builtins.ord",
+        "builtins.id",
+        "builtins.hash",
+        "builtins.callable",
+        "builtins.range",
+        "builtins.enumerate",
+        "builtins.zip",
+        "builtins.reversed",
+        "builtins.all",
+        "builtins.any",
+        "builtins.min",
+        "builtins.max",
+        "list.pop",
+        "list.clear",
+        "list.reverse",
+        "list.count",
+        "list.index",
+        "dict.get",
+        "dict.keys",
+        "dict.values",
+        "dict.items",
+        "dict.pop",
+        "dict.popitem",
+        "dict.clear",
+        "set.discard",
+        "set.remove",
+        "set.pop",
+        "set.clear",
+        "str.startswith",
+        "str.endswith",
+        "str.find",
+        "str.isdigit",
+        "str.isalpha",
+        "math.sqrt",
+        "math.floor",
+        "math.ceil",
+        "math.fabs",
+        "math.log",
+        "math.log2",
+        "math.isnan",
+        "math.isinf",
+        "math.isfinite",
+        "math.sin",
+        "math.cos",
+        "math.exp",
+        "math.gcd",
+        "random.random",
+        "random.randint",
+        "random.choice",
+        "random.shuffle",
+        "time.time",
+        "time.monotonic",
+        "time.perf_counter",
+    }
+)
+_SEQ_KINDS: frozenset[str] = frozenset({"list", "tuple", "str", "bytes", "bytearray"})
+_IMMUTABLE_SEQ_KINDS: frozenset[str] = frozenset({"tuple", "str", "bytes"})
+
+
+@dataclass(frozen=True, slots=True)
+class _AllocBound:
+    """Symbolic upper and lower allocation byte counts (Z3 Int expressions)."""
+
+    upper: Any
+    lower: Any
+
+
+@dataclass
+class _MemState:
+    """Flow-sensitive symbolic environment, container lengths, and inferred kinds."""
+
+    env: dict[str, SymVal]
+    lengths: dict[str, Any]  # var_name -> Z3 Int length (even when array value isn't encoded)
+    types: dict[str, str]  # var_name -> kind string ("int"|"float"|"bool"|"str"|"bytes"|"bytearray"|"list"|"dict"|"set"|"tuple"|...)
+
+    def copy(self) -> _MemState:
+        return _MemState(dict(self.env), dict(self.lengths), dict(self.types))
+
+
+# ---------------------------------------------------------------------------
+# Public entrypoint
+# ---------------------------------------------------------------------------
+
+
+def check_max_memory(
+    fn: ParsedFunction,
+    mod: ParsedModule,
+    spec: ParsedGuarantee,
+    callgraph: CallGraph,
+    stubs: StubRegistry,
+    *,
+    timeout_ms: int = 5_000,
+    bmc_depth: int = 16,
+    memory_model: MemoryModel = DEFAULT_MEMORY_MODEL,
+    cfg: SSACFG | None = None,
+    cfgs: Mapping[str, SSACFG] | None = None,
+) -> CheckResult:
+    """Verify peak ghost ``__bytes_allocated`` never exceeds static or parametric limit."""
+    z3 = require_z3()
+    if mod.scope is None:
+        return _mem_inconclusive(
+            fn,
+            spec.location,
+            [
+                Hint(
+                    code=ReasonCode.SYNTAX_ERROR,
+                    message=f"Module scope is unavailable for `{fn.qualname}`.",
+                    location=fn.location,
+                    suggestion="Fix syntax errors before verifying `@max_memory`.",
+                )
+            ],
+        )
+
+    active_cfg = cfg if cfg is not None else lookup_cfg(fn, mod, cfgs, memory_model=memory_model)
+    unsup = unsupported_cfg_hints(active_cfg)
+    if unsup:
+        return _mem_inconclusive(fn, spec.location, unsup)
+
+    ctx = make_encode_context(fn, mod, stubs, callgraph)
+    param_syms, pre, sh = build_param_pre(fn, ctx)
+    if sh:
+        return _mem_inconclusive(fn, spec.location, sh)
+
+    limit_expr, lim_hint = _encode_memory_limit(fn, spec, param_syms, ctx, pre)
+    if limit_expr is None:
+        assert lim_hint is not None
+        return _mem_inconclusive(fn, lim_hint.location, [lim_hint])
+
+    hints: list[Hint] = []
+    fn_key = callgraph.key_for_function(fn)
+    frame_bytes = _compute_frame_bytes(fn, mod, active_cfg, memory_model)
+    peak_bound = _compute_function_total_alloc(
+        fn=fn,
+        mod=mod,
+        cfg=active_cfg,
+        cfgs=cfgs,
+        fn_key=fn_key,
+        param_syms=param_syms,
+        pre=pre,
+        ctx=ctx,
+        callgraph=callgraph,
+        stubs=stubs,
+        timeout_ms=timeout_ms,
+        bmc_depth=bmc_depth,
+        mem=memory_model,
+        hints=hints,
+        active=frozenset(),
+        frame_bytes_override=frame_bytes,
+    )
+    if peak_bound is None:
+        return _mem_inconclusive(fn, spec.location, hints)
+
+    # Check upper bound against limit: UNSAT => VERIFIED.
+    s_up = make_solver(timeout_ms)
+    for ax in ctx.axioms:
+        s_up.add(ax)
+    s_up.add(pre, peak_bound.upper > limit_expr)
+    v_up, unk_rc, unk_msg = safe_solver_check(s_up, z3)
+    if v_up == z3.unsat:
+        return CheckResult(
+            function=fn.name,
+            qualname=fn.qualname,
+            guarantee="max_memory",
+            outcome=Outcome.VERIFIED,
+            proof_basis=ProofBasis.DEDUCTIVE_SMT,
+            message=f"Verified @max_memory for `{fn.qualname}` (frame={frame_bytes}B).",
+            location=spec.location,
+            details={"frame_bytes": frame_bytes, "peak_expr": str(z3.simplify(peak_bound.upper))},
+        )
+    if v_up == z3.unknown:
+        rc = unk_rc or ReasonCode.SOLVER_UNKNOWN
+        return CheckResult(
+            function=fn.name,
+            qualname=fn.qualname,
+            guarantee="max_memory",
+            outcome=Outcome.INCONCLUSIVE,
+            proof_basis=ProofBasis.SOLVER_TIMEOUT if rc is ReasonCode.SOLVER_TIMEOUT else ProofBasis.SOLVER_UNKNOWN,
+            reason_code=rc,
+            message=f"Cannot verify @max_memory for `{fn.qualname}`: {unk_msg}",
+            location=spec.location,
+        )
+
+    # Upper bound can exceed limit: refute ONLY when the exact/lower bound also exceeds limit!
+    s_lo = make_solver(timeout_ms)
+    for ax in ctx.axioms:
+        s_lo.add(ax)
+    s_lo.add(pre, peak_bound.lower > limit_expr)
+    v_lo, _, _ = safe_solver_check(s_lo, z3)
+    if v_lo == z3.sat:
+        model = s_lo.model()
+        inputs = extract_inputs(model, param_syms)
+        peak_val = extract_symval(model, SymVal(INT_T, peak_bound.lower))
+        lim_val = extract_symval(model, SymVal(INT_T, limit_expr))
+        return CheckResult(
+            function=fn.name,
+            qualname=fn.qualname,
+            guarantee="max_memory",
+            outcome=Outcome.REFUTED,
+            proof_basis=ProofBasis.COUNTEREXAMPLE_SMT,
+            reason_code=ReasonCode.MEMORY_EXCEEDED,
+            message=(
+                f"Refuted @max_memory: peak allocation {peak_val}B exceeds limit {lim_val}B "
+                f"when {fmt_inputs(inputs)}."
+            ),
+            location=spec.location,
+            counterexample=Counterexample(
+                inputs=inputs, violating_value={"peak_bytes": peak_val, "limit_bytes": lim_val}
+            ),
+        )
+
+    model_u = s_up.model()
+    est_val = extract_symval(model_u, SymVal(INT_T, peak_bound.upper))
+    lim_val = extract_symval(model_u, SymVal(INT_T, limit_expr))
+    return _mem_inconclusive(
+        fn,
+        spec.location,
+        [
+            Hint(
+                code=ReasonCode.MEMORY_UNPROVEN,
+                message=(
+                    f"Conservative peak memory upper bound ({est_val}B) exceeds limit ({lim_val}B), "
+                    "but no guaranteed over-budget execution path was established."
+                ),
+                location=spec.location,
+                suggestion="Strengthen `@requires`/loop bounds or raise the `@max_memory` budget.",
+            )
+        ],
+    )
+
+
+def _mem_inconclusive(
+    fn: ParsedFunction, loc: SourceLocation, hints: Sequence[Hint]
+) -> CheckResult:
+    if not hints:
+        hints = [
+            Hint(
+                code=ReasonCode.MEMORY_UNPROVEN,
+                message="Allocation inside function cannot be bounded statically.",
+                location=loc,
+                suggestion="Add `# decreases: <expr>` or pre-allocate a bounded container.",
+            )
+        ]
+    first = hints[0]
+    basis = (
+        ProofBasis.SOLVER_TIMEOUT
+        if first.code is ReasonCode.SOLVER_TIMEOUT
+        else ProofBasis.SOLVER_UNKNOWN
+        if first.code is ReasonCode.SOLVER_UNKNOWN
+        else ProofBasis.UNPROVEN_SUBSET
+    )
+    return CheckResult(
+        function=fn.name,
+        qualname=fn.qualname,
+        guarantee="max_memory",
+        outcome=Outcome.INCONCLUSIVE,
+        proof_basis=basis,
+        reason_code=first.code,
+        message=f"Cannot verify @max_memory: {first.message}",
+        location=first.location,
+        hints=tuple(hints),
+    )
+
+
+def _encode_memory_limit(
+    fn: ParsedFunction,
+    spec: ParsedGuarantee,
+    param_syms: Mapping[str, SymVal],
+    ctx: EncodeContext,
+    pre: Any,
+) -> tuple[Any | None, Hint | None]:
+    """Encode static or callable ``@max_memory(bytes=...)`` with positional lambda remapping."""
+    z3 = require_z3()
+    if spec.memory_bytes is not None:
+        return (z3.IntVal(spec.memory_bytes), None)
+    if spec.memory_callable_ast is None:
+        return (
+            None,
+            Hint(
+                code=ReasonCode.INVALID_SPEC,
+                message="Missing `bytes=` specification in `@max_memory`.",
+                location=spec.location,
+                suggestion="Pass an integer byte cap or lambda, e.g. `@max_memory(bytes=1024)`.",
+            ),
+        )
+    lam = spec.memory_callable_ast
+    if lam.args.vararg is not None or lam.args.kwarg is not None:
+        return (
+            None,
+            Hint(
+                code=ReasonCode.INVALID_SPEC,
+                message="Variadic `*args`/`**kwargs` in `@max_memory` lambda is unsupported.",
+                location=spec.location,
+                suggestion="List explicit parameter names in the `@max_memory` lambda.",
+            ),
+        )
+    lam_params = [a.arg for a in (*lam.args.posonlyargs, *lam.args.args, *lam.args.kwonlyargs)]
+    ordered_fn_params = [a.arg for a in explicit_param_nodes(fn)]
+
+    if all(lp in param_syms for lp in lam_params):
+        lam_env = dict(param_syms)
+    elif len(lam_params) == len(ordered_fn_params):
+        lam_env = {}
+        for lp, fp in zip(lam_params, ordered_fn_params):
+            if fp not in param_syms:
+                return (
+                    None,
+                    Hint(
+                        code=ReasonCode.UNSUPPORTED_CONSTRUCT,
+                        message=f"Parameter `{fp}` mapped to `@max_memory` lambda parameter `{lp}` cannot be encoded in Z3.",
+                        location=spec.location,
+                        suggestion="Use SMT-encodable parameter types in parametric `@max_memory` bounds.",
+                    ),
+                )
+            lam_env[lp] = param_syms[fp]
+    else:
+        return (
+            None,
+            Hint(
+                code=ReasonCode.UNKNOWN_PARAM,
+                message=(
+                    f"`@max_memory` lambda parameters `{lam_params}` do not match "
+                    f"`{fn.qualname}` parameters `{ordered_fn_params}` by name or arity."
+                ),
+                location=spec.location,
+                suggestion=f"Use parameter names from `{ordered_fn_params}` or match the full parameter count.",
+            ),
+        )
+
+    lsv, l_hints = encode_expr_checked(lam.body, lam_env, ctx, pre)
+    if lsv is None or l_hints or not isinstance(lsv.typ, IntType):
+        return (
+            None,
+            l_hints[0]
+            if l_hints
+            else Hint(
+                code=ReasonCode.INVALID_SPEC,
+                message="Parametric `@max_memory` lambda limit could not be encoded as `int`.",
+                location=spec.location,
+                suggestion="Return an integer arithmetic expression from the `@max_memory` lambda.",
+            ),
+        )
+    return (lsv.val, None)
+
+
+def _scalar_slot_weight(typ: StaticType, mem: MemoryModel) -> int:
+    """Return conservative per-local frame slot + scalar value bytes for ``typ``."""
+    flat = flatten_optional_type(typ)
+    if isinstance(flat, OptionalType):
+        return max(
+            _scalar_slot_weight(flat.inner, mem),
+            mem.none_bytes + mem.ref_slot_bytes,
+        )
+    if isinstance(flat, BoolType):
+        return mem.bool_bytes + mem.ref_slot_bytes
+    if isinstance(flat, NoneType):
+        return mem.none_bytes + mem.ref_slot_bytes
+    if isinstance(flat, FloatType):
+        return mem.float_bytes + mem.ref_slot_bytes
+    if isinstance(flat, IntType):
+        return mem.int_bytes + mem.ref_slot_bytes
+    if isinstance(
+        flat,
+        (
+            ListType,
+            EmptyListType,
+            DictType,
+            EmptyDictType,
+            SetType,
+            FrozenSetType,
+            TupleType,
+            StrType,
+            BytesType,
+            SequenceType,
+            MappingType,
+        ),
+    ):
+        # Container/string heap storage is accounted separately at allocation sites.
+        return mem.ref_slot_bytes
+    return mem.int_bytes + mem.ref_slot_bytes
+
+
+def _compute_frame_bytes(
+    fn: ParsedFunction, mod: ParsedModule, cfg: SSACFG, mem: MemoryModel
+) -> int:
+    """Compute type-weighted call frame overhead for ``fn`` using ``cfg`` and ``mem``."""
+    assert mod.scope is not None
+    fn_sc = mod.scope.get_scope(fn.node)
+    param_names = {a.arg for a in fn.iter_arg_nodes()}
+    total = mem.base_frame_bytes + len(param_names) * mem.ref_slot_bytes
+
+    ssa_types: dict[str, StaticType] = {}
+    for _, ins in cfg.iter_instructions(reachable_only=False):
+        if isinstance(ins, AssignInstr) and not ins.is_synthetic:
+            nm = ins.target.name
+            if ins.annotation is not None:
+                ssa_types[nm] = ins.annotation
+            elif nm not in ssa_types:
+                ssa_types[nm] = ins.target.typ
+        elif isinstance(ins, AugAssignInstr) and ins.target_var is not None:
+            ssa_types.setdefault(ins.target_var.name, ins.target_var.typ)
+
+    for name in sorted(fn_sc.bindings):
+        if name in param_names:
+            continue
+        typ = ssa_types.get(name)
+        if typ is None or _kind_from_static_type(typ) is None:
+            raw = fn_sc.var_types.get(name)
+            if raw and raw != "<ambiguous>":
+                try:
+                    typ = parse_type_annotation(ast.parse(raw, mode="eval").body)
+                except SyntaxError:
+                    typ = None
+        if typ is not None:
+            total += _scalar_slot_weight(typ, mem)
+        else:
+            total += mem.int_bytes + mem.ref_slot_bytes
+    return total
+
+
+def _init_mem_state(
+    fn: ParsedFunction,
+    mod: ParsedModule,
+    cfg: SSACFG,
+    param_syms: Mapping[str, SymVal],
+) -> _MemState:
+    lengths: dict[str, Any] = {}
+    types: dict[str, str] = {}
+    for pname, sv in param_syms.items():
+        if sv.length is not None:
+            lengths[pname] = sv.length
+        k = _kind_from_static_type(sv.typ)
+        if k is not None:
+            types[pname] = k
+    for pname, pt in cfg.param_types.items():
+        if pname not in types and (k := _kind_from_static_type(pt)) is not None:
+            types[pname] = k
+    if mod.scope is not None:
+        fn_sc = mod.scope.get_scope(fn.node)
+        for nm, raw in fn_sc.param_types.items():
+            if nm not in types and (k := _kind_from_raw(raw)) is not None:
+                types[nm] = k
+        for nm, raw in fn_sc.var_types.items():
+            if nm not in types and (k := _kind_from_raw(raw)) is not None:
+                types[nm] = k
+    return _MemState(dict(param_syms), lengths, types)
+
+
+def _kind_from_static_type(typ: StaticType) -> str | None:
+    flat = flatten_optional_type(typ)
+    if isinstance(flat, (ListType, EmptyListType)):
+        return "list"
+    if isinstance(flat, (DictType, EmptyDictType)):
+        return "dict"
+    if isinstance(flat, SetType):
+        return "set"
+    if isinstance(flat, FrozenSetType):
+        return "frozenset"
+    if isinstance(flat, TupleType):
+        return "tuple"
+    if isinstance(flat, StrType):
+        return "str"
+    if isinstance(flat, BytesType):
+        return "bytes"
+    if isinstance(flat, IntType):
+        return "int"
+    if isinstance(flat, FloatType):
+        return "float"
+    if isinstance(flat, BoolType):
+        return "bool"
+    if isinstance(flat, NoneType):
+        return "none"
+    return None
+
+
+def _kind_from_raw(raw: str | None) -> str | None:
+    if not raw or raw == "<ambiguous>":
+        return None
+    base = raw.split("[", 1)[0].strip().split(".")[-1]
+    return {
+        "list": "list",
+        "List": "list",
+        "bytearray": "bytearray",
+        "dict": "dict",
+        "Dict": "dict",
+        "set": "set",
+        "Set": "set",
+        "frozenset": "frozenset",
+        "FrozenSet": "frozenset",
+        "tuple": "tuple",
+        "Tuple": "tuple",
+        "str": "str",
+        "bytes": "bytes",
+        "int": "int",
+        "float": "float",
+        "bool": "bool",
+        "None": "none",
+    }.get(base)
+
+
+def _compute_function_total_alloc(
+    *,
+    fn: ParsedFunction,
+    mod: ParsedModule,
+    cfg: SSACFG,
+    cfgs: Mapping[str, SSACFG] | None,
+    fn_key: str,
+    param_syms: Mapping[str, SymVal],
+    pre: Any,
+    ctx: EncodeContext,
+    callgraph: CallGraph,
+    stubs: StubRegistry,
+    timeout_ms: int,
+    bmc_depth: int,
+    mem: MemoryModel,
+    hints: list[Hint],
+    active: frozenset[str],
+    frame_bytes_override: int | None = None,
+) -> _AllocBound | None:
+    """Compute total peak allocation (frame + heap + verified recursion depth) for ``fn``."""
+    z3 = require_z3()
+    if mod.scope is None:
+        return None
+    frame_bytes = (
+        frame_bytes_override
+        if frame_bytes_override is not None
+        else _compute_frame_bytes(fn, mod, cfg, mem)
+    )
+    init_state = _init_mem_state(fn, mod, cfg, param_syms)
+
+    # 1. Check unbounded bigint / sequence-doubling growth across loops and non-loop shifts/powers.
+    bg_hint = _find_unbounded_bigint_growth(
+        fn=fn,
+        mod=mod,
+        stmts=fn.node.body,
+        state=init_state,
+        path_cond=pre,
+        ctx=ctx,
+        timeout_ms=timeout_ms,
+        mem=mem,
+    )
+    if bg_hint is not None:
+        hints.append(bg_hint)
+        return None
+
+    is_rec = callgraph.is_recursive(fn_key)
+    scc = callgraph.scc_of(fn_key)
+    scc_set = set(scc)
+    next_active = active | {fn_key}
+
+    if is_rec:
+        # Verify recursive termination FIRST before trusting any `# decreases:` expression!
+        term_hints: list[Hint] = []
+        term_ref = verify_recursion_termination(
+            fn=fn,
+            mod=mod,
+            scc=scc,
+            callgraph=callgraph,
+            stubs=stubs,
+            timeout_ms=timeout_ms,
+            hints=term_hints,
+            allow_refute=False,
+        )
+        if term_ref is not None:
+            hints.append(
+                Hint(
+                    code=term_ref.reason_code or ReasonCode.NON_TERMINATING,
+                    message=term_ref.message,
+                    location=term_ref.location,
+                    suggestion="Ensure recursive function terminates with a valid `# decreases:` rank.",
+                )
+            )
+            return None
+        if term_hints:
+            hints.extend(term_hints)
+            return None
+
+        dup_err = check_single_decreases(fn.fn_decreases, f"recursive function `{fn.qualname}`")
+        if dup_err is not None:
+            hints.append(dup_err)
+            return None
+        r0, r0_hints = encode_expr_checked(fn.fn_decreases[0].expr, param_syms, ctx, pre)
+        if r0 is None or r0_hints or not isinstance(r0.typ, IntType):
+            hints.extend(
+                r0_hints
+                or [
+                    Hint(
+                        code=ReasonCode.MEMORY_UNPROVEN,
+                        message="Could not encode recursive `# decreases:` expression as `int`.",
+                        location=fn.fn_decreases[0].location,
+                        suggestion="Express `# decreases:` as an integer expression over parameters.",
+                    )
+                ]
+            )
+            return None
+
+        # Compute per-frame local heap alloc (skipping recursive SCC calls themselves).
+        scc_call_ids = frozenset(
+            id(s.call_node) for s in callgraph.call_sites(fn_key) if s.callee_key in scc_set
+        )
+        heap_b = _stmts_alloc_bytes(
+            fn.node.body,
+            init_state.copy(),
+            pre,
+            ctx,
+            fn,
+            mod,
+            cfg,
+            cfgs,
+            callgraph,
+            stubs,
+            timeout_ms,
+            bmc_depth,
+            mem,
+            hints,
+            next_active,
+            skip_call_ids=scc_call_ids,
+        )
+        if heap_b is None:
+            return None
+
+        max_frame_val = frame_bytes
+        max_heap_up = heap_b.upper
+        # Verify depth bound tightness (`r0 == 0` base case vs `r0 < 0` base case) & non-growing args.
+        rec_sites = {
+            id(s.call_node): s
+            for s in callgraph.call_sites(fn_key)
+            if s.callee_key in scc_set
+        }
+        guarded_recs, g_hints = collect_guarded_calls(
+            fn=fn,
+            mod=mod,
+            target_sites=rec_sites,
+            param_syms=param_syms,
+            pre=pre,
+            ctx=ctx,
+            callgraph=callgraph,
+            stubs=stubs,
+        )
+        if g_hints:
+            hints.extend(g_hints)
+            return None
+
+        # Check recursive bigint growth (`return n * f(n - 1)`, `f(n - 1, acc * 2)`, etc.).
+        depth_const = _const_upper_bound_z3(r0.val, pre, ctx.axioms, timeout_ms)
+        rec_bg = _find_recursive_bigint_growth(
+            fn=fn,
+            mod=mod,
+            rec_call_ids=scc_call_ids,
+            guarded_recs=guarded_recs,
+            depth_const=depth_const,
+            mem=mem,
+        )
+        if rec_bg is not None:
+            hints.append(rec_bg)
+            return None
+
+        # Check all SCC peers' unsupported stmts, bigint growth, frames, and non-growing args.
+        can_recurse_at_zero = False
+        for m_key in scc:
+            m_fn, m_mod = callgraph.functions[m_key]
+            m_cfg = cfg if m_key == fn_key else lookup_cfg(m_fn, m_mod, cfgs, memory_model=mem)
+            if m_mod.scope is None:
+                return None
+            m_unsup = unsupported_cfg_hints(m_cfg)
+            if m_unsup:
+                hints.extend(m_unsup)
+                return None
+            m_frame = frame_bytes if m_key == fn_key else _compute_frame_bytes(m_fn, m_mod, m_cfg, mem)
+            max_frame_val = max(max_frame_val, m_frame)
+
+            m_ctx = ctx if m_key == fn_key else make_encode_context(m_fn, m_mod, stubs, callgraph)
+            if m_key == fn_key:
+                m_ps, m_pre = param_syms, pre
+                m_guarded = guarded_recs
+            else:
+                m_ps, m_pre, m_sh = build_param_pre(m_fn, m_ctx)
+                if m_sh:
+                    hints.extend(m_sh)
+                    return None
+                m_st = _init_mem_state(m_fn, m_mod, m_cfg, m_ps)
+                m_bg = _find_unbounded_bigint_growth(
+                    fn=m_fn,
+                    mod=m_mod,
+                    stmts=m_fn.node.body,
+                    state=m_st,
+                    path_cond=m_pre,
+                    ctx=m_ctx,
+                    timeout_ms=timeout_ms,
+                    mem=mem,
+                )
+                if m_bg is not None:
+                    hints.append(m_bg)
+                    return None
+                m_scc_ids = frozenset(
+                    id(s.call_node) for s in callgraph.call_sites(m_key) if s.callee_key in scc_set
+                )
+                m_heap = _stmts_alloc_bytes(
+                    m_fn.node.body,
+                    m_st,
+                    m_pre,
+                    m_ctx,
+                    m_fn,
+                    m_mod,
+                    m_cfg,
+                    cfgs,
+                    callgraph,
+                    stubs,
+                    timeout_ms,
+                    bmc_depth,
+                    mem,
+                    hints,
+                    next_active | {m_key},
+                    skip_call_ids=m_scc_ids,
+                )
+                if m_heap is None:
+                    return None
+                simp_m = z3.simplify(m_heap.upper)
+                if not z3.is_int_value(simp_m):
+                    hints.append(
+                        Hint(
+                            code=ReasonCode.MEMORY_UNPROVEN,
+                            message=(
+                                f"Mutually recursive peer `{m_fn.qualname}` has parametric heap "
+                                "allocation that cannot be composed across SCC frames."
+                            ),
+                            location=m_fn.location,
+                            suggestion=f"Annotate `{m_fn.qualname}` with a constant `@max_memory` cap or remove per-frame allocations.",
+                        )
+                    )
+                    return None
+                max_heap_up = z3.If(simp_m > max_heap_up, simp_m, max_heap_up)
+                m_sites = {
+                    id(s.call_node): s
+                    for s in callgraph.call_sites(m_key)
+                    if s.callee_key in scc_set
+                }
+                m_guarded, mg_hints = collect_guarded_calls(
+                    fn=m_fn,
+                    mod=m_mod,
+                    target_sites=m_sites,
+                    param_syms=m_ps,
+                    pre=m_pre,
+                    ctx=m_ctx,
+                    callgraph=callgraph,
+                    stubs=stubs,
+                )
+                if mg_hints:
+                    hints.extend(mg_hints)
+                    return None
+
+            m_sid = id(m_fn.node)
+            for gc in m_guarded:
+                callee_fn, callee_mod = callgraph.functions[gc.callee_key]
+                bound, b_err = bind_call_args_smt(
+                    gc.call_node, callee_fn, callee_mod, m_mod, m_sid, gc.env, m_ctx, gc.path_cond
+                )
+                if bound is None:
+                    hints.append(
+                        Hint(
+                            code=ReasonCode.MEMORY_UNPROVEN,
+                            message=f"Could not bind recursive call `{ast.unparse(gc.call_node)}` on line {gc.call_node.lineno}: {b_err}.",
+                            location=SourceLocation.from_node(m_fn.filename, gc.call_node),
+                            suggestion="Pass SMT-encodable arguments in recursive calls.",
+                        )
+                    )
+                    return None
+                # Reject recursive calls that grow sequence/container arguments (e.g. `f(n - 1, s + s)`).
+                for pname, asv in bound.items():
+                    if asv.length is not None:
+                        caller_sv = m_ps.get(pname)
+                        if caller_sv is None or caller_sv.length is None:
+                            hints.append(
+                                Hint(
+                                    code=ReasonCode.MEMORY_UNPROVEN,
+                                    message=(
+                                        f"Container/string argument `{pname}` passed to `{callee_fn.qualname}` "
+                                        f"on line {gc.call_node.lineno} could grow across recursion."
+                                    ),
+                                    location=SourceLocation.from_node(m_fn.filename, gc.call_node),
+                                    suggestion="Avoid growing strings or containers across recursive calls.",
+                                )
+                            )
+                            return None
+                        sg = make_solver(timeout_ms)
+                        for ax in m_ctx.axioms:
+                            sg.add(ax)
+                        sg.add(gc.path_cond, asv.length > caller_sv.length)
+                        vg, _, _ = safe_solver_check(sg, z3)
+                        if vg != z3.unsat:
+                            hints.append(
+                                Hint(
+                                    code=ReasonCode.MEMORY_UNPROVEN,
+                                    message=(
+                                        f"Argument `{pname}` may grow across recursive call "
+                                        f"`{ast.unparse(gc.call_node)}` on line {gc.call_node.lineno}."
+                                    ),
+                                    location=SourceLocation.from_node(m_fn.filename, gc.call_node),
+                                    suggestion="Keep sequence/container argument lengths non-increasing across recursive calls.",
+                                )
+                            )
+                            return None
+                    elif isinstance(asv.typ, IntType) and not _is_z3_zero(max_heap_up):
+                        # If per-frame heap allocation is parametric, ensure int params don't grow either.
+                        caller_sv = m_ps.get(pname)
+                        if caller_sv is not None and isinstance(caller_sv.typ, IntType):
+                            ca = z3.If(caller_sv.val >= 0, caller_sv.val, -caller_sv.val)
+                            aa = z3.If(asv.val >= 0, asv.val, -asv.val)
+                            sg = make_solver(timeout_ms)
+                            for ax in m_ctx.axioms:
+                                sg.add(ax)
+                            sg.add(gc.path_cond, aa > ca)
+                            vg, _, _ = safe_solver_check(sg, z3)
+                            if vg != z3.unsat:
+                                hints.append(
+                                    Hint(
+                                        code=ReasonCode.MEMORY_UNPROVEN,
+                                        message=(
+                                            f"Integer argument `{pname}` may grow across allocating recursive call "
+                                            f"`{ast.unparse(gc.call_node)}` on line {gc.call_node.lineno}."
+                                        ),
+                                        location=SourceLocation.from_node(m_fn.filename, gc.call_node),
+                                        suggestion="Prevent unbounded growth of allocation-driving parameters in recursion.",
+                                    )
+                                )
+                                return None
+
+                if m_key == fn_key and not can_recurse_at_zero:
+                    sz0 = make_solver(timeout_ms)
+                    for ax in ctx.axioms:
+                        sz0.add(ax)
+                    sz0.add(gc.path_cond, r0.val == 0)
+                    vz0, _, _ = safe_solver_check(sz0, z3)
+                    if vz0 != z3.unsat:
+                        can_recurse_at_zero = True
+
+        # Branching recursion with non-zero per-frame heap allocation has exponential cumulative alloc.
+        if not _is_z3_zero(max_heap_up):
+            for m_key in scc:
+                m_fn, _ = callgraph.functions[m_key]
+                m_ids = frozenset(
+                    id(s.call_node) for s in callgraph.call_sites(m_key) if s.callee_key in scc_set
+                )
+                mb = _max_same_path_rec_calls(m_fn.node.body, m_ids)
+                if mb is None or mb >= 2:
+                    hints.append(
+                        Hint(
+                            code=ReasonCode.MEMORY_UNPROVEN,
+                            message=(
+                                f"Branching recursive function `{m_fn.qualname}` allocates heap memory "
+                                "per call; cumulative allocation is not linear in stack depth."
+                            ),
+                            location=m_fn.location,
+                            suggestion="Eliminate heap allocations inside branching recursive functions.",
+                        )
+                    )
+                    return None
+
+        extra_frame = 2 if (can_recurse_at_zero or len(scc) > 1) else 1
+        depth = z3.If(r0.val >= 0, r0.val + extra_frame, z3.IntVal(1))
+        total_up = depth * (z3.IntVal(max_frame_val) + max_heap_up)
+        # Conservative lower bound: at least the root frame + its guaranteed local allocation.
+        total_lo = z3.IntVal(frame_bytes) + heap_b.lower
+        return _AllocBound(total_up, total_lo)
+
+    heap_b = _stmts_alloc_bytes(
+        fn.node.body,
+        init_state,
+        pre,
+        ctx,
+        fn,
+        mod,
+        cfg,
+        cfgs,
+        callgraph,
+        stubs,
+        timeout_ms,
+        bmc_depth,
+        mem,
+        hints,
+        next_active,
+        skip_call_ids=frozenset(),
+    )
+    if heap_b is None:
+        return None
+    return _AllocBound(
+        upper=z3.IntVal(frame_bytes) + heap_b.upper,
+        lower=z3.IntVal(frame_bytes) + heap_b.lower,
+    )
+
+
+def _const_upper_bound_z3(
+    val: Any, pre: Any, axioms: Sequence[Any], timeout_ms: int
+) -> int | None:
+    z3 = require_z3()
+    for cap in (3, 8, 16, 50):
+        s = make_solver(min(timeout_ms, 1_000))
+        for ax in axioms:
+            s.add(ax)
+        s.add(pre, val > cap)
+        v, _, _ = safe_solver_check(s, z3)
+        if v == z3.unsat:
+            return cap
+    return None
+
+
+def _is_sat_under(axioms: Sequence[Any], pc: Any, timeout_ms: int) -> bool:
+    """Return False ONLY when ``axioms AND pc`` is provably UNSAT."""
+    z3 = require_z3()
+    if z3.is_false(pc):
+        return False
+    s = make_solver(min(timeout_ms, 1_500))
+    for ax in axioms:
+        s.add(ax)
+    s.add(pc)
+    v, _, _ = safe_solver_check(s, z3)
+    return v != z3.unsat
+
+
+def _z3_max(a: Any, b: Any) -> Any:
+    z3 = require_z3()
+    if _is_z3_zero(a):
+        return b
+    if _is_z3_zero(b):
+        return a
+    return z3.If(a >= b, a, b)
+
+
+def _z3_min(a: Any, b: Any) -> Any:
+    z3 = require_z3()
+    if _is_z3_zero(a) or _is_z3_zero(b):
+        return z3.IntVal(0)
+    return z3.If(a <= b, a, b)
+
+
+def _nonneg(v: Any) -> Any:
+    z3 = require_z3()
+    return z3.If(v > 0, v, z3.IntVal(0))
+
+
+def _is_z3_zero(expr: Any) -> bool:
+    z3 = require_z3()
+    simp = z3.simplify(expr)
+    return z3.is_int_value(simp) and simp.as_long() == 0
+
+
+# ---------------------------------------------------------------------------
+# Statement-level allocation accounting (full Python AST coverage)
+# ---------------------------------------------------------------------------
+
+
+def _stmts_alloc_bytes(
+    stmts: Sequence[ast.stmt],
+    state: _MemState,
+    path_cond: Any,
+    ctx: EncodeContext,
+    fn: ParsedFunction,
+    mod: ParsedModule,
+    cfg: SSACFG,
+    cfgs: Mapping[str, SSACFG] | None,
+    callgraph: CallGraph,
+    stubs: StubRegistry,
+    timeout_ms: int,
+    bmc_depth: int,
+    mem: MemoryModel,
+    hints: list[Hint],
+    active: frozenset[str],
+    *,
+    skip_call_ids: frozenset[int],
+) -> _AllocBound | None:
+    res = _stmts_alloc_impl(
+        stmts=stmts,
+        state=state,
+        path_cond=path_cond,
+        root_param_syms=state.env,
+        root_pre=path_cond,
+        ctx=ctx,
+        fn=fn,
+        mod=mod,
+        cfg=cfg,
+        cfgs=cfgs,
+        callgraph=callgraph,
+        stubs=stubs,
+        timeout_ms=timeout_ms,
+        bmc_depth=bmc_depth,
+        mem=mem,
+        hints=hints,
+        active=active,
+        skip_call_ids=skip_call_ids,
+    )
+    return res[0] if res is not None else None
+
+
+def _stmts_alloc_impl(
+    *,
+    stmts: Sequence[ast.stmt],
+    state: _MemState,
+    path_cond: Any,
+    root_param_syms: Mapping[str, SymVal],
+    root_pre: Any,
+    ctx: EncodeContext,
+    fn: ParsedFunction,
+    mod: ParsedModule,
+    cfg: SSACFG,
+    cfgs: Mapping[str, SSACFG] | None,
+    callgraph: CallGraph,
+    stubs: StubRegistry,
+    timeout_ms: int,
+    bmc_depth: int,
+    mem: MemoryModel,
+    hints: list[Hint],
+    active: frozenset[str],
+    skip_call_ids: frozenset[int],
+) -> tuple[_AllocBound, _MemState, Any, bool] | None:
+    z3 = require_z3()
+    zero = z3.IntVal(0)
+    up: Any = zero
+    lo: Any = zero
+    cur = state.copy()
+    cur_pc = path_cond
+    fn_sid = id(fn.node)
+    callee_mut = make_callee_mutates_fn(fn, mod, callgraph, stubs)
+
+    def _ea(expr: ast.expr, st_override: _MemState | None = None, pc_override: Any = None) -> _AllocBound | None:
+        return _expr_alloc_bytes(
+            expr,
+            cur if st_override is None else st_override,
+            cur_pc if pc_override is None else pc_override,
+            ctx,
+            fn,
+            mod,
+            cfgs,
+            callgraph,
+            stubs,
+            timeout_ms,
+            bmc_depth,
+            mem,
+            hints,
+            active,
+            skip_call_ids=skip_call_ids,
+            scope_id=fn_sid,
+        )
+
+    def _target_alloc(tgt: ast.AST, rhs: ast.expr | None = None) -> _AllocBound | None:
+        if isinstance(tgt, (ast.Tuple, ast.List)):
+            tu, tl = zero, zero
+            for elt in tgt.elts:
+                eb = _target_alloc(elt)
+                if eb is None:
+                    return None
+                tu, tl = tu + eb.upper, tl + eb.lower
+            return _AllocBound(tu, tl)
+        if isinstance(tgt, ast.Starred):
+            return _target_alloc(tgt.value)
+        if isinstance(tgt, ast.Attribute):
+            return _ea(tgt.value)
+        if isinstance(tgt, ast.Subscript):
+            vb = _ea(tgt.value)
+            sb = _ea(tgt.slice) if not isinstance(tgt.slice, ast.Slice) else _slice_parts_alloc(tgt.slice)
+            if vb is None or sb is None:
+                return None
+            tu, tl = vb.upper + sb.upper, vb.lower + sb.lower
+            vk = _infer_kind(tgt.value, cur, mod, fn_sid)
+            if isinstance(tgt.slice, ast.Slice):
+                if rhs is None:
+                    return None
+                rcnt = _iter_len_z3(rhs, cur, cur_pc, ctx, mod, fn_sid)
+                if rcnt is None:
+                    hints.append(
+                        Hint(
+                            code=ReasonCode.MEMORY_UNPROVEN,
+                            message=f"Cannot bound slice assignment `{ast.unparse(tgt)} = ...` on line {tgt.lineno}.",
+                            location=SourceLocation.from_node(fn.filename, tgt),
+                            suggestion="Assign a sequence with a statically known length.",
+                        )
+                    )
+                    return None
+                extra = rcnt * mem.list_append_slot_bytes + mem.list_append_overhead_bytes
+                tu = tu + extra
+            elif vk == "dict":
+                # Inserting a new key may allocate a hash table entry (upper only; overwriting existing key is 0).
+                tu = tu + mem.dict_entry_bytes + mem.int_bytes
+            elif vk not in ("list", "bytearray"):
+                # Unknown subscript container could be a dict.
+                tu = tu + mem.dict_entry_bytes + mem.int_bytes
+            return _AllocBound(tu, tl)
+        return _AllocBound(zero, zero)
+
+    def _slice_parts_alloc(sl: ast.Slice) -> _AllocBound | None:
+        tu, tl = zero, zero
+        for p in (sl.lower, sl.upper, sl.step):
+            if p is not None:
+                pb = _ea(p)
+                if pb is None:
+                    return None
+                tu, tl = tu + pb.upper, tl + pb.lower
+        return _AllocBound(tu, tl)
+
+    def _havoc_mem_state(st: _MemState, names: set[str] | frozenset[str]) -> None:
+        for nm in sorted(names):
+            if nm in st.env:
+                fr = havoc_symval(ctx, f"mem_{nm}", st.env[nm])
+                if fr is not None:
+                    st.env[nm] = fr
+                else:
+                    st.env.pop(nm, None)
+            st.lengths.pop(nm, None)
+
+    def _update_binding(tgt: ast.AST, rhs: ast.expr) -> None:
+        if isinstance(tgt, ast.Name):
+            rk = _infer_kind(rhs, cur, mod, fn_sid)
+            if rk is not None:
+                cur.types[tgt.id] = rk
+            else:
+                cur.types.pop(tgt.id, None)
+            rlen = _expr_result_len_z3(rhs, cur, cur_pc, ctx, mod, fn_sid)
+            unsup_b = len(ctx.unsupported)
+            sv = encode_expr(rhs, cur.env, ctx, cur_pc, record_checks=False)
+            ok = sv is not None and len(ctx.unsupported) == unsup_b
+            del ctx.unsupported[unsup_b:]
+            if ok and sv is not None:
+                cur.env[tgt.id] = sv
+                if sv.length is not None:
+                    cur.lengths[tgt.id] = sv.length
+                elif rlen is not None:
+                    cur.lengths[tgt.id] = rlen
+                else:
+                    cur.lengths.pop(tgt.id, None)
+            else:
+                cur.env.pop(tgt.id, None)
+                if rlen is not None:
+                    cur.lengths[tgt.id] = rlen
+                else:
+                    cur.lengths.pop(tgt.id, None)
+            return
+        if (
+            isinstance(tgt, (ast.Tuple, ast.List))
+            and isinstance(rhs, (ast.Tuple, ast.List))
+            and len(tgt.elts) == len(rhs.elts)
+            and not any(isinstance(e, ast.Starred) for e in (*tgt.elts, *rhs.elts))
+        ):
+            snap = cur.copy()
+            for te, re in zip(tgt.elts, rhs.elts):
+                if isinstance(te, ast.Name):
+                    rk = _infer_kind(re, snap, mod, fn_sid)
+                    if rk is not None:
+                        cur.types[te.id] = rk
+                    rlen = _expr_result_len_z3(re, snap, cur_pc, ctx, mod, fn_sid)
+                    unsup_b = len(ctx.unsupported)
+                    sv = encode_expr(re, snap.env, ctx, cur_pc, record_checks=False)
+                    ok = sv is not None and len(ctx.unsupported) == unsup_b
+                    del ctx.unsupported[unsup_b:]
+                    if ok and sv is not None:
+                        cur.env[te.id] = sv
+                    else:
+                        cur.env.pop(te.id, None)
+                    if rlen is not None:
+                        cur.lengths[te.id] = rlen
+                    elif ok and sv is not None and sv.length is not None:
+                        cur.lengths[te.id] = sv.length
+                    else:
+                        cur.lengths.pop(te.id, None)
+                else:
+                    _havoc_mem_state(cur, {nm for nm, _ in collect_target_names(te)})
+            return
+        mv = collect_modified_vars(
+            [ast.Assign(targets=[tgt], value=rhs)] if isinstance(tgt, ast.expr) else [],
+            alias_map=build_alias_map(cur.env, fn.node.body, include_syntactic=True),
+            callee_mutates_arg=callee_mut,
+        )
+        _havoc_mem_state(cur, mv)
+
+    def _sub(sub_stmts: Sequence[ast.stmt], st_in: _MemState, pc_in: Any) -> tuple[_AllocBound, _MemState, Any, bool] | None:
+        return _stmts_alloc_impl(
+            stmts=sub_stmts,
+            state=st_in,
+            path_cond=pc_in,
+            root_param_syms=root_param_syms,
+            root_pre=root_pre,
+            ctx=ctx,
+            fn=fn,
+            mod=mod,
+            cfg=cfg,
+            cfgs=cfgs,
+            callgraph=callgraph,
+            stubs=stubs,
+            timeout_ms=timeout_ms,
+            bmc_depth=bmc_depth,
+            mem=mem,
+            hints=hints,
+            active=active,
+            skip_call_ids=skip_call_ids,
+        )
+
+    for stmt in stmts:
+        if isinstance(stmt, (ast.Pass, ast.Global, ast.Nonlocal)):
+            continue
+        if isinstance(stmt, (ast.Break, ast.Continue)):
+            return (_AllocBound(up, lo), cur, cur_pc, True)
+        if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            for al in stmt.names:
+                if al.name != "*":
+                    nm = al.asname or al.name.split(".", 1)[0]
+                    cur.env.pop(nm, None)
+                    cur.lengths.pop(nm, None)
+            continue
+        if isinstance(stmt, ast.TypeAlias):
+            if isinstance(stmt.name, ast.Name):
+                cur.env.pop(stmt.name.id, None)
+                cur.lengths.pop(stmt.name.id, None)
+            continue
+        if isinstance(stmt, ast.Expr):
+            if isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str):
+                continue
+            eb = _ea(stmt.value)
+            if eb is None:
+                return None
+            up, lo = up + eb.upper, lo + eb.lower
+            _apply_expr_length_mutation(stmt.value, cur, cur_pc, ctx, mod, fn_sid)
+        elif isinstance(stmt, ast.Assign):
+            eb = _ea(stmt.value)
+            if eb is None:
+                return None
+            up, lo = up + eb.upper, lo + eb.lower
+            for tgt in stmt.targets:
+                tb = _target_alloc(tgt, stmt.value)
+                if tb is None:
+                    return None
+                up, lo = up + tb.upper, lo + tb.lower
+            for tgt in stmt.targets:
+                _update_binding(tgt, stmt.value)
+        elif isinstance(stmt, ast.AnnAssign):
+            tb = _target_alloc(stmt.target, stmt.value)
+            if tb is None:
+                return None
+            up, lo = up + tb.upper, lo + tb.lower
+            if stmt.value is not None:
+                eb = _ea(stmt.value)
+                if eb is None:
+                    return None
+                up, lo = up + eb.upper, lo + eb.lower
+                _update_binding(stmt.target, stmt.value)
+            if isinstance(stmt.target, ast.Name):
+                ak = _kind_from_static_type(parse_type_annotation(stmt.annotation))
+                if ak is not None:
+                    cur.types[stmt.target.id] = ak
+        elif isinstance(stmt, ast.AugAssign):
+            tb = _target_alloc(stmt.target)
+            eb = _ea(stmt.value)
+            if tb is None or eb is None:
+                return None
+            up, lo = up + tb.upper + eb.upper, lo + tb.lower + eb.lower
+            if isinstance(stmt.target, ast.Name):
+                nm = stmt.target.id
+                tk = cur.types.get(nm) or _infer_kind(stmt.value, cur, mod, fn_sid)
+                if isinstance(stmt.op, ast.Add) and tk in _IMMUTABLE_SEQ_KINDS:
+                    ll = _var_len_z3(nm, cur)
+                    rl = _expr_result_len_z3(stmt.value, cur, cur_pc, ctx, mod, fn_sid)
+                    if ll is None or rl is None:
+                        hints.append(
+                            Hint(
+                                code=ReasonCode.MEMORY_UNPROVEN,
+                                message=f"Cannot bound `{nm} += ...` allocation on line {stmt.lineno}.",
+                                location=SourceLocation.from_node(fn.filename, stmt),
+                                suggestion="Ensure both concatenated sequences have statically known lengths.",
+                            )
+                        )
+                        return None
+                    hdr, item_b = _seq_alloc_unit(tk, mem)
+                    new_len = ll + rl
+                    alloc = z3.IntVal(hdr) + new_len * item_b
+                    up, lo = up + alloc, lo + alloc
+                    cur.lengths[nm] = new_len
+                    cur.env.pop(nm, None)
+                elif isinstance(stmt.op, ast.Add) and tk in ("list", "bytearray"):
+                    rl = _iter_len_z3(stmt.value, cur, cur_pc, ctx, mod, fn_sid)
+                    if rl is None:
+                        return None
+                    item_b = 1 if tk == "bytearray" else mem.list_append_slot_bytes
+                    up = up + rl * item_b + mem.list_append_overhead_bytes
+                    lo = lo + rl * (1 if tk == "bytearray" else mem.list_slot_bytes)
+                    ll = _var_len_z3(nm, cur)
+                    if ll is not None:
+                        cur.lengths[nm] = ll + rl
+                    else:
+                        cur.lengths.pop(nm, None)
+                    cur.env.pop(nm, None)
+                elif isinstance(stmt.op, ast.Mult) and tk in _SEQ_KINDS:
+                    ll = _var_len_z3(nm, cur)
+                    rsv, r_err = encode_expr_checked(stmt.value, cur.env, ctx, cur_pc)
+                    if ll is None or rsv is None or r_err or not isinstance(rsv.typ, IntType):
+                        return None
+                    hdr, item_b = _seq_alloc_unit(tk, mem)
+                    new_len = _nonneg(rsv.val) * ll
+                    alloc = z3.IntVal(hdr) + new_len * item_b
+                    up, lo = up + alloc, lo + alloc
+                    cur.lengths[nm] = new_len
+                    cur.env.pop(nm, None)
+                elif isinstance(stmt.op, ast.BitOr) and tk in ("set", "dict"):
+                    rl = _iter_len_z3(stmt.value, cur, cur_pc, ctx, mod, fn_sid)
+                    if rl is None:
+                        return None
+                    eb_u = mem.set_entry_bytes if tk == "set" else mem.dict_entry_bytes
+                    up = up + rl * eb_u
+                    ll = _var_len_z3(nm, cur)
+                    if ll is not None:
+                        cur.lengths[nm] = ll + rl
+                    cur.env.pop(nm, None)
+                else:
+                    synth = ast.BinOp(
+                        left=ast.Name(id=nm, ctx=ast.Load()), op=stmt.op, right=stmt.value
+                    )
+                    _update_binding(stmt.target, synth)
+            else:
+                rn = root_name(stmt.target)
+                if rn is not None:
+                    _havoc_mem_state(cur, {rn})
+        elif isinstance(stmt, ast.Return):
+            if stmt.value is not None:
+                eb = _ea(stmt.value)
+                if eb is None:
+                    return None
+                up, lo = up + eb.upper, lo + eb.lower
+            return (_AllocBound(up, lo), cur, cur_pc, True)
+        elif isinstance(stmt, ast.Raise):
+            if stmt.exc is not None:
+                eb = _ea(stmt.exc)
+                if eb is None:
+                    return None
+                up, lo = up + eb.upper, lo + eb.lower
+            if stmt.cause is not None:
+                cb = _ea(stmt.cause)
+                if cb is None:
+                    return None
+                up, lo = up + cb.upper, lo + cb.lower
+            return (_AllocBound(up, lo), cur, cur_pc, True)
+        elif isinstance(stmt, ast.Assert):
+            tb = _ea(stmt.test)
+            if tb is None:
+                return None
+            up, lo = up + tb.upper, lo + tb.lower
+            unsup_b = len(ctx.unsupported)
+            tsv = encode_expr(stmt.test, cur.env, ctx, cur_pc, record_checks=False)
+            ok = tsv is not None and len(ctx.unsupported) == unsup_b
+            del ctx.unsupported[unsup_b:]
+            cond_b = truthy_bool(tsv) if (ok and tsv is not None) else None
+            if stmt.msg is not None:
+                if cond_b is not None:
+                    fail_pc = conjoin(cur_pc, z3.Not(cond_b))
+                    if _is_sat_under(ctx.axioms, fail_pc, timeout_ms):
+                        mb = _ea(stmt.msg, pc_override=fail_pc)
+                        if mb is None:
+                            return None
+                        up = up + z3.If(z3.Not(cond_b), mb.upper, zero)
+                        lo = lo + z3.If(z3.Not(cond_b), mb.lower, zero)
+                else:
+                    mb = _ea(stmt.msg)
+                    if mb is None:
+                        return None
+                    up = up + mb.upper
+            if cond_b is not None:
+                cur_pc = conjoin(cur_pc, cond_b)
+        elif isinstance(stmt, ast.Delete):
+            for tgt in stmt.targets:
+                if isinstance(tgt, ast.Subscript):
+                    vb = _ea(tgt.value)
+                    sb = _ea(tgt.slice) if not isinstance(tgt.slice, ast.Slice) else _slice_parts_alloc(tgt.slice)
+                    if vb is None or sb is None:
+                        return None
+                    up, lo = up + vb.upper + sb.upper, lo + vb.lower + sb.lower
+                    rn = root_name(tgt.value)
+                    if rn is not None:
+                        _havoc_mem_state(cur, {rn})
+                elif isinstance(tgt, ast.Attribute):
+                    vb = _ea(tgt.value)
+                    if vb is None:
+                        return None
+                    up, lo = up + vb.upper, lo + vb.lower
+                elif isinstance(tgt, ast.Name):
+                    cur.env.pop(tgt.id, None)
+                    cur.lengths.pop(tgt.id, None)
+                    cur.types.pop(tgt.id, None)
+        elif isinstance(stmt, ast.If):
+            tb_alloc = _ea(stmt.test)
+            if tb_alloc is None:
+                return None
+            up, lo = up + tb_alloc.upper, lo + tb_alloc.lower
+
+            unsup_b = len(ctx.unsupported)
+            tsv = encode_expr(stmt.test, cur.env, ctx, cur_pc, record_checks=False)
+            ok = tsv is not None and len(ctx.unsupported) == unsup_b
+            del ctx.unsupported[unsup_b:]
+            cond_b = truthy_bool(tsv) if (ok and tsv is not None) else None
+
+            if cond_b is not None:
+                t_pc = conjoin(cur_pc, cond_b)
+                f_pc = conjoin(cur_pc, z3.Not(cond_b))
+                t_reach = _is_sat_under(ctx.axioms, t_pc, timeout_ms)
+                f_reach = _is_sat_under(ctx.axioms, f_pc, timeout_ms)
+                if not t_reach and not f_reach:
+                    return (_AllocBound(up, lo), cur, cur_pc, True)
+                if t_reach and not f_reach:
+                    tr = _sub(stmt.body, cur.copy(), t_pc)
+                    if tr is None:
+                        return None
+                    tb_b, cur, cur_pc, t_term = tr
+                    up, lo = up + tb_b.upper, lo + tb_b.lower
+                    if t_term:
+                        return (_AllocBound(up, lo), cur, cur_pc, True)
+                    continue
+                if f_reach and not t_reach:
+                    er = _sub(stmt.orelse, cur.copy(), f_pc)
+                    if er is None:
+                        return None
+                    eb_b, cur, cur_pc, e_term = er
+                    up, lo = up + eb_b.upper, lo + eb_b.lower
+                    if e_term:
+                        return (_AllocBound(up, lo), cur, cur_pc, True)
+                    continue
+
+                tr = _sub(stmt.body, cur.copy(), t_pc)
+                er = _sub(stmt.orelse, cur.copy(), f_pc)
+                if tr is None or er is None:
+                    return None
+                tb_b, t_st, t_out_pc, t_term = tr
+                eb_b, e_st, e_out_pc, e_term = er
+                up = up + z3.If(cond_b, tb_b.upper, eb_b.upper)
+                lo = lo + z3.If(cond_b, tb_b.lower, eb_b.lower)
+                if t_term and e_term:
+                    return (_AllocBound(up, lo), cur, cur_pc, True)
+                if t_term:
+                    cur, cur_pc = e_st, e_out_pc
+                elif e_term:
+                    cur, cur_pc = t_st, t_out_pc
+                else:
+                    cur = _merge_mem_states(cur, cond_b, t_st, e_st, ctx)
+            else:
+                tr = _sub(stmt.body, cur.copy(), cur_pc)
+                er = _sub(stmt.orelse, cur.copy(), cur_pc)
+                if tr is None or er is None:
+                    return None
+                tb_b, _, _, t_term = tr
+                eb_b, _, _, e_term = er
+                up = up + _z3_max(tb_b.upper, eb_b.upper)
+                lo = lo + (_z3_min(tb_b.lower, eb_b.lower) if stmt.orelse else zero)
+                if t_term and e_term:
+                    return (_AllocBound(up, lo), cur, cur_pc, True)
+                mv = collect_modified_vars(
+                    [stmt],
+                    alias_map=build_alias_map(cur.env, fn.node.body, include_syntactic=True),
+                    callee_mutates_arg=callee_mut,
+                )
+                _havoc_mem_state(cur, mv)
+        elif isinstance(stmt, ast.For):
+            ib = _ea(stmt.iter)
+            if ib is None:
+                return None
+            up, lo = up + ib.upper, lo + ib.lower
+            iters = _iter_len_z3(stmt.iter, cur, cur_pc, ctx, mod, fn_sid)
+            if iters is not None and _is_z3_zero(iters):
+                # 0-iteration loop: execute only `orelse`!
+                if stmt.orelse:
+                    orr = _sub(stmt.orelse, cur.copy(), cur_pc)
+                    if orr is None:
+                        return None
+                    ob, cur, cur_pc, o_term = orr
+                    up, lo = up + ob.upper, lo + ob.lower
+                    if o_term:
+                        return (_AllocBound(up, lo), cur, cur_pc, True)
+                continue
+
+            loop_st, concat_extra_up = _prepare_loop_mem_state(
+                stmt.body, cur, iters, cur_pc, ctx, fn, mod, callgraph, stubs, mem
+            )
+            if loop_st is None:
+                hints.append(
+                    Hint(
+                        code=ReasonCode.MEMORY_UNPROVEN,
+                        message=f"Unbounded container/string growth inside `for` loop on line {stmt.lineno}.",
+                        location=SourceLocation.from_node(fn.filename, stmt),
+                        suggestion="Pre-allocate or avoid repeated self-concatenation inside loops.",
+                    )
+                )
+                return None
+            # Constrain simple `for i in range(...)` target if helpful inside body.
+            body_pc = cur_pc
+            if isinstance(stmt.target, ast.Name):
+                loop_st.env.pop(stmt.target.id, None)
+                loop_st.lengths.pop(stmt.target.id, None)
+                if _is_range_node(stmt.iter, mod, fn_sid):
+                    loop_st.types[stmt.target.id] = "int"
+                    idx_v = z3.Int(ctx.fresh_name(f"fi_{stmt.target.id}"))
+                    loop_st.env[stmt.target.id] = SymVal(INT_T, idx_v)
+                    if len(stmt.iter.args) == 1:  # type: ignore[attr-defined]
+                        hv = _encode_int_z3(stmt.iter.args[0], cur.env, ctx, cur_pc)  # type: ignore[attr-defined]
+                        if hv is not None:
+                            body_pc = conjoin(body_pc, z3.And(idx_v >= 0, idx_v < hv))
+
+            tgt_b = _target_alloc(stmt.target)
+            br = _sub(stmt.body, loop_st.copy(), body_pc)
+            if tgt_b is None or br is None:
+                return None
+            bb, _, _, _ = br
+            per_iter_up = tgt_b.upper + bb.upper
+            if not _is_z3_zero(per_iter_up) or not _is_z3_zero(concat_extra_up):
+                if iters is None:
+                    hints.append(
+                        Hint(
+                            code=ReasonCode.MEMORY_UNPROVEN,
+                            message=f"Cannot bound allocation count in `for` loop on line {stmt.lineno}.",
+                            location=SourceLocation.from_node(fn.filename, stmt),
+                            suggestion="Avoid heap allocations inside loops with unmodeled iterables.",
+                        )
+                    )
+                    return None
+                up = up + iters * per_iter_up + concat_extra_up
+                if not has_loop_exit(stmt.body):
+                    lo = lo + iters * (tgt_b.lower + bb.lower)
+
+            cur = loop_st
+            if stmt.orelse:
+                orr = _sub(stmt.orelse, cur.copy(), cur_pc)
+                if orr is None:
+                    return None
+                ob, o_st, _, _ = orr
+                up = up + ob.upper
+                if not has_loop_exit(stmt.body):
+                    lo = lo + ob.lower
+                mv = collect_modified_vars(
+                    stmt.orelse,
+                    alias_map=build_alias_map(cur.env, fn.node.body, include_syntactic=True),
+                    callee_mutates_arg=callee_mut,
+                )
+                _havoc_mem_state(cur, mv)
+                del o_st
+        elif isinstance(stmt, ast.AsyncFor):
+            hints.append(
+                Hint(
+                    code=ReasonCode.UNSUPPORTED_CONSTRUCT,
+                    message=f"`async for` loop on line {stmt.lineno} cannot be bounded for `@max_memory`.",
+                    location=SourceLocation.from_node(fn.filename, stmt),
+                    suggestion="Bound iteration count explicitly.",
+                )
+            )
+            return None
+        elif isinstance(stmt, ast.While):
+            loop_ir = cfg.loop_by_node_id(id(stmt))
+            if loop_ir is None:
+                hints.append(
+                    Hint(
+                        code=ReasonCode.UNSUPPORTED_CONSTRUCT,
+                        message=f"Could not locate lowered header for `while` loop on line {stmt.lineno}.",
+                        location=SourceLocation.from_node(fn.filename, stmt),
+                        suggestion="Rewrite the loop in structured form.",
+                    )
+                )
+                return None
+
+            # Check whether loop entry condition is provably false (0-iter loop).
+            unsup_b = len(ctx.unsupported)
+            tsv = encode_expr(stmt.test, cur.env, ctx, cur_pc, record_checks=False)
+            ok = tsv is not None and len(ctx.unsupported) == unsup_b
+            del ctx.unsupported[unsup_b:]
+            entry_cond = truthy_bool(tsv) if (ok and tsv is not None) else None
+            entry_test_b = _ea(stmt.test)
+            if entry_test_b is None:
+                return None
+            if entry_cond is not None and not _is_sat_under(ctx.axioms, conjoin(cur_pc, entry_cond), timeout_ms):
+                up, lo = up + entry_test_b.upper, lo + entry_test_b.lower
+                if stmt.orelse:
+                    orr = _sub(stmt.orelse, cur.copy(), cur_pc)
+                    if orr is None:
+                        return None
+                    ob, cur, cur_pc, o_term = orr
+                    up, lo = up + ob.upper, lo + ob.lower
+                    if o_term:
+                        return (_AllocBound(up, lo), cur, cur_pc, True)
+                continue
+
+            # Preliminary havoced state to check if body/test performs any allocation at all.
+            havoc_st = cur.copy()
+            mv_w = collect_modified_vars(
+                stmt.body,
+                alias_map=build_alias_map(cur.env, fn.node.body, include_syntactic=True),
+                callee_mutates_arg=callee_mut,
+            )
+            _havoc_mem_state(havoc_st, mv_w)
+            test_iter_b = _ea(stmt.test, st_override=havoc_st)
+            br_probe = _sub(stmt.body, havoc_st.copy(), cur_pc)
+            if test_iter_b is None or br_probe is None:
+                # Could be because a container length grew inside the loop; proceed if `# decreases:` proves iters.
+                probe_zero = False
+            else:
+                probe_zero = _is_z3_zero(test_iter_b.upper) and _is_z3_zero(br_probe[0].upper)
+
+            if probe_zero:
+                up, lo = up + entry_test_b.upper, lo + entry_test_b.lower
+                cur = havoc_st
+            else:
+                anns = fn.loop_annotations.get(id(stmt))
+                if anns is None or not anns.decreases:
+                    hints.append(
+                        Hint(
+                            code=ReasonCode.MISSING_DECREASES,
+                            message=f"`while` loop allocating heap memory on line {stmt.lineno} lacks `# decreases:`.",
+                            location=SourceLocation.from_node(fn.filename, stmt),
+                            suggestion="Add `# decreases: <int_expr>` or move allocations outside the loop.",
+                        )
+                    )
+                    return None
+                dup_err = check_single_decreases(anns.decreases, f"`while` loop on line {stmt.lineno}")
+                if dup_err is not None:
+                    hints.append(dup_err)
+                    return None
+                term_hints: list[Hint] = []
+                term_ref = verify_while_termination(
+                    fn=fn,
+                    mod=mod,
+                    cfg=cfg,
+                    cfgs=cfgs,
+                    loop_ir=loop_ir,
+                    callgraph=callgraph,
+                    stubs=stubs,
+                    timeout_ms=timeout_ms,
+                    bmc_depth=min(bmc_depth, 8),
+                    hints=term_hints,
+                    allow_refute=False,
+                )
+                if term_ref is not None:
+                    hints.append(
+                        Hint(
+                            code=term_ref.reason_code or ReasonCode.NON_DECREASING_RANK,
+                            message=term_ref.message,
+                            location=term_ref.location,
+                            suggestion="Ensure the allocating `while` loop strictly decreases its `# decreases:` rank.",
+                        )
+                    )
+                    return None
+                if term_hints:
+                    hints.extend(term_hints)
+                    return None
+
+                entry_states = infer_loop_entry_states(
+                    fn=fn,
+                    mod=mod,
+                    cfg=cfg,
+                    target_loop=loop_ir,
+                    param_syms=root_param_syms,
+                    pre=root_pre,
+                    ctx=ctx,
+                    callgraph=callgraph,
+                    stubs=stubs,
+                    timeout_ms=timeout_ms,
+                    bmc_depth=min(bmc_depth, 8),
+                    cfgs=cfgs,
+                )
+                if not entry_states:
+                    up, lo = up + entry_test_b.upper, lo + entry_test_b.lower
+                    continue
+                r0_max: Any = None
+                for es in entry_states:
+                    r0_sv, r0_err = encode_expr_checked(anns.decreases[0].expr, es.env, ctx, es.path_cond)
+                    if r0_sv is None or r0_err or not isinstance(r0_sv.typ, IntType):
+                        hints.append(
+                            Hint(
+                                code=ReasonCode.MEMORY_UNPROVEN,
+                                message=f"Could not bound heap allocation iterations for `while` loop on line {stmt.lineno}.",
+                                location=SourceLocation.from_node(fn.filename, stmt),
+                                suggestion="Express `# decreases:` in terms of function parameters.",
+                            )
+                        )
+                        return None
+                    cand = z3.If(r0_sv.val >= 0, r0_sv.val + 1, zero)
+                    r0_max = cand if r0_max is None else _z3_max(r0_max, cand)
+                assert r0_max is not None
+                iters_w = z3.If(entry_cond, r0_max, zero) if entry_cond is not None else r0_max
+
+                loop_st, concat_extra_up = _prepare_loop_mem_state(
+                    stmt.body, cur, iters_w, cur_pc, ctx, fn, mod, callgraph, stubs, mem
+                )
+                if loop_st is None:
+                    hints.append(
+                        Hint(
+                            code=ReasonCode.MEMORY_UNPROVEN,
+                            message=f"Unbounded container/string growth inside `while` loop on line {stmt.lineno}.",
+                            location=SourceLocation.from_node(fn.filename, stmt),
+                            suggestion="Avoid self-doubling container growth inside `while` loops.",
+                        )
+                    )
+                    return None
+                test_b2 = _ea(stmt.test, st_override=loop_st)
+                br2 = _sub(stmt.body, loop_st.copy(), cur_pc)
+                if test_b2 is None or br2 is None:
+                    return None
+                up = up + entry_test_b.upper + iters_w * (test_b2.upper + br2[0].upper) + concat_extra_up
+                lo = lo + entry_test_b.lower
+                cur = loop_st
+
+            if stmt.orelse:
+                orr = _sub(stmt.orelse, cur.copy(), cur_pc)
+                if orr is None:
+                    return None
+                up = up + orr[0].upper
+                mv_o = collect_modified_vars(
+                    stmt.orelse,
+                    alias_map=build_alias_map(cur.env, fn.node.body, include_syntactic=True),
+                    callee_mutates_arg=callee_mut,
+                )
+                _havoc_mem_state(cur, mv_o)
+        elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+            for item in stmt.items:
+                cb = _ea(item.context_expr)
+                if cb is None:
+                    return None
+                up, lo = up + cb.upper, lo + cb.lower
+                if item.optional_vars is not None:
+                    tb = _target_alloc(item.optional_vars)
+                    if tb is None:
+                        return None
+                    up, lo = up + tb.upper, lo + tb.lower
+                    _havoc_mem_state(cur, {nm for nm, _ in collect_target_names(item.optional_vars)})
+            wr = _sub(stmt.body, cur, cur_pc)
+            if wr is None:
+                return None
+            wb, cur, cur_pc, w_term = wr
+            up, lo = up + wb.upper, lo + wb.lower
+            if w_term:
+                return (_AllocBound(up, lo), cur, cur_pc, True)
+        elif isinstance(stmt, (ast.Try, ast.TryStar)):
+            br = _sub(stmt.body, cur.copy(), cur_pc)
+            if br is None:
+                return None
+            bb, b_st, b_pc, b_term = br
+            exc_st = cur.copy()
+            _havoc_mem_state(
+                exc_st,
+                collect_modified_vars(
+                    stmt.body,
+                    alias_map=build_alias_map(cur.env, fn.node.body, include_syntactic=True),
+                    callee_mutates_arg=callee_mut,
+                ),
+            )
+            h_max_up: Any = zero
+            for h in stmt.handlers:
+                if h.type is not None:
+                    htb = _ea(h.type, st_override=exc_st)
+                    if htb is None:
+                        return None
+                    h_max_up = _z3_max(h_max_up, htb.upper)
+                h_st = exc_st.copy()
+                if h.name is not None:
+                    h_st.env.pop(h.name, None)
+                    h_st.lengths.pop(h.name, None)
+                hr = _sub(h.body, h_st, cur_pc)
+                if hr is None:
+                    return None
+                h_max_up = _z3_max(h_max_up, hr[0].upper)
+            o_up: Any = zero
+            if stmt.orelse and not b_term:
+                orr = _sub(stmt.orelse, b_st.copy(), b_pc)
+                if orr is None:
+                    return None
+                o_up = orr[0].upper
+            # Body may allocate before raising into a handler, OR complete and enter `orelse`.
+            up = up + bb.upper + _z3_max(h_max_up, o_up)
+            fin_st = cur.copy()
+            _havoc_mem_state(
+                fin_st,
+                collect_modified_vars(
+                    [stmt],
+                    alias_map=build_alias_map(cur.env, fn.node.body, include_syntactic=True),
+                    callee_mutates_arg=callee_mut,
+                ),
+            )
+            if stmt.finalbody:
+                fr = _sub(stmt.finalbody, fin_st, cur_pc)
+                if fr is None:
+                    return None
+                fb, fin_st, _, f_term = fr
+                up, lo = up + fb.upper, lo + fb.lower
+                if f_term:
+                    return (_AllocBound(up, lo), fin_st, cur_pc, True)
+            cur = fin_st
+        elif isinstance(stmt, ast.Match):
+            sb = _ea(stmt.subject)
+            if sb is None:
+                return None
+            up, lo = up + sb.upper, lo + sb.lower
+            c_max_up: Any = zero
+            for case in stmt.cases:
+                c_st = cur.copy()
+                for pname, _ in collect_pattern_names(case.pattern):
+                    c_st.env.pop(pname, None)
+                    c_st.lengths.pop(pname, None)
+                g_up: Any = zero
+                if case.guard is not None:
+                    gb = _ea(case.guard, st_override=c_st)
+                    if gb is None:
+                        return None
+                    g_up = gb.upper
+                cr = _sub(case.body, c_st, cur_pc)
+                if cr is None:
+                    return None
+                c_max_up = _z3_max(c_max_up, g_up + cr[0].upper)
+            up = up + c_max_up
+            _havoc_mem_state(
+                cur,
+                collect_modified_vars(
+                    [stmt],
+                    alias_map=build_alias_map(cur.env, fn.node.body, include_syntactic=True),
+                    callee_mutates_arg=callee_mut,
+                ),
+            )
+        elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for dec in stmt.decorator_list:
+                db = _ea(dec)
+                if db is None:
+                    return None
+                up, lo = up + db.upper, lo + db.lower
+            for d in stmt.args.defaults:
+                db = _ea(d)
+                if db is None:
+                    return None
+                up, lo = up + db.upper, lo + db.lower
+            for d in stmt.args.kw_defaults:
+                if d is not None:
+                    db = _ea(d)
+                    if db is None:
+                        return None
+                    up, lo = up + db.upper, lo + db.lower
+            up = up + mem.base_frame_bytes
+            cur.env.pop(stmt.name, None)
+            cur.lengths.pop(stmt.name, None)
+        elif isinstance(stmt, ast.ClassDef):
+            for dec in stmt.decorator_list:
+                db = _ea(dec)
+                if db is None:
+                    return None
+                up, lo = up + db.upper, lo + db.lower
+            for base in stmt.bases:
+                bb_e = _ea(base)
+                if bb_e is None:
+                    return None
+                up, lo = up + bb_e.upper, lo + bb_e.lower
+            for kw in stmt.keywords:
+                kb = _ea(kw.value)
+                if kb is None:
+                    return None
+                up, lo = up + kb.upper, lo + kb.lower
+            up = up + mem.dict_header_bytes
+            cur.env.pop(stmt.name, None)
+            cur.lengths.pop(stmt.name, None)
+        else:
+            hints.append(
+                Hint(
+                    code=ReasonCode.UNSUPPORTED_CONSTRUCT,
+                    message=f"Unsupported statement `{type(stmt).__name__}` on line {stmt.lineno} in `@max_memory` analysis.",
+                    location=SourceLocation.from_node(fn.filename, stmt),
+                    suggestion="Rewrite using supported structured statements.",
+                )
+            )
+            return None
+
+    return (_AllocBound(up, lo), cur, cur_pc, False)
+
+
+def _merge_mem_states(
+    base: _MemState, cond: Any, t_st: _MemState, e_st: _MemState, ctx: EncodeContext
+) -> _MemState:
+    z3 = require_z3()
+    env: dict[str, SymVal] = {}
+    for k in sorted(set(base.env) | set(t_st.env) | set(e_st.env)):
+        tv = t_st.env.get(k)
+        ev = e_st.env.get(k)
+        if tv is ev and tv is not None:
+            env[k] = tv
+        elif tv is not None and ev is not None:
+            mg = merge_symvals(cond, tv, ev)
+            if mg is not None:
+                env[k] = mg
+            elif flatten_optional_type(tv.typ) == flatten_optional_type(ev.typ):
+                fr = havoc_symval(ctx, f"mm_{k}", tv)
+                if fr is not None:
+                    env[k] = fr
+    lengths: dict[str, Any] = {}
+    for k in sorted(set(t_st.lengths) & set(e_st.lengths)):
+        tl = t_st.lengths[k]
+        el = e_st.lengths[k]
+        lengths[k] = tl if tl is el else z3.If(cond, tl, el)
+    types = {k: v for k, v in t_st.types.items() if e_st.types.get(k) == v}
+    return _MemState(env, lengths, types)
+
+
+def _prepare_loop_mem_state(
+    body: Sequence[ast.stmt],
+    base: _MemState,
+    iters: Any | None,
+    path_cond: Any,
+    ctx: EncodeContext,
+    fn: ParsedFunction,
+    mod: ParsedModule,
+    callgraph: CallGraph,
+    stubs: StubRegistry,
+    mem: MemoryModel,
+) -> tuple[_MemState | None, Any]:
+    """Build worst-case container lengths inside a loop to account for quadratic concat growth."""
+    z3 = require_z3()
+    fn_sid = id(fn.node)
+    out = base.copy()
+    callee_mut = make_callee_mutates_fn(fn, mod, callgraph, stubs)
+    mv = collect_modified_vars(
+        body,
+        alias_map=build_alias_map(base.env, fn.node.body, include_syntactic=True),
+        callee_mutates_arg=callee_mut,
+    )
+    chunk_lens: dict[str, Any | None] = {}
+    bad_vars: set[str] = set()
+
+    def _add_chunk(nm: str, c: Any | None) -> None:
+        if nm in bad_vars:
+            return
+        if c is None:
+            chunk_lens[nm] = None
+            return
+        prev = chunk_lens.get(nm)
+        if nm in chunk_lens and prev is None:
+            return
+        chunk_lens[nm] = c if prev is None else prev + c
+
+    for node in iter_body_nodes(body):
+        if isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
+            nm = node.target.id
+            kind = base.types.get(nm) or _infer_kind(node.value, base, mod, fn_sid)
+            if kind in _SEQ_KINDS or kind in ("set", "dict"):
+                if isinstance(node.op, ast.Mult) or nm in load_names(node.value):
+                    bad_vars.add(nm)
+                elif isinstance(node.op, (ast.Add, ast.BitOr)):
+                    cl = _expr_result_len_z3(node.value, base, path_cond, ctx, mod, fn_sid)
+                    _add_chunk(nm, cl)
+                    if kind:
+                        out.types[nm] = kind
+        elif isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            nm = node.targets[0].id
+            v = node.value
+            kind = base.types.get(nm) or _infer_kind(v, base, mod, fn_sid)
+            if kind in _SEQ_KINDS and isinstance(v, ast.BinOp) and isinstance(v.op, ast.Add):
+                in_l = nm in load_names(v.left)
+                in_r = nm in load_names(v.right)
+                if in_l and in_r:
+                    bad_vars.add(nm)
+                elif isinstance(v.left, ast.Name) and v.left.id == nm and not in_r:
+                    _add_chunk(nm, _expr_result_len_z3(v.right, base, path_cond, ctx, mod, fn_sid))
+                    out.types[nm] = kind
+                elif isinstance(v.right, ast.Name) and v.right.id == nm and not in_l:
+                    _add_chunk(nm, _expr_result_len_z3(v.left, base, path_cond, ctx, mod, fn_sid))
+                    out.types[nm] = kind
+                elif in_l or in_r:
+                    bad_vars.add(nm)
+            elif kind in _SEQ_KINDS and isinstance(v, ast.BinOp) and isinstance(v.op, ast.Mult):
+                if nm in load_names(v):
+                    bad_vars.add(nm)
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            attr = node.func.attr
+            unbound = is_unbound_container_call(node, mod, fn_sid)
+            recv = (node.args[0] if node.args else None) if unbound else node.func.value
+            args = node.args[1:] if unbound else node.args
+            rn = root_name(recv) if recv is not None else None
+            if rn is None:
+                continue
+            if attr in ("append", "insert", "add", "setdefault"):
+                _add_chunk(rn, z3.IntVal(1))
+            elif attr in ("extend", "update", "symmetric_difference_update"):
+                if args and rn in load_names(args[0]):
+                    bad_vars.add(rn)
+                elif args:
+                    _add_chunk(rn, _iter_len_z3(args[0], base, path_cond, ctx, mod, fn_sid))
+
+    if bad_vars:
+        return (None, z3.IntVal(0))
+
+    for nm in sorted(mv):
+        if nm in out.env:
+            fr = havoc_symval(ctx, f"lp_{nm}", out.env[nm])
+            if fr is not None:
+                out.env[nm] = fr
+            else:
+                out.env.pop(nm, None)
+        if nm in chunk_lens and iters is not None:
+            init_l = _var_len_z3(nm, base)
+            ch_l = chunk_lens[nm]
+            if init_l is not None and ch_l is not None:
+                # Set worst-case end-of-loop length so each iteration's copy/concat pays full size.
+                out.lengths[nm] = init_l + iters * ch_l
+                out.env.pop(nm, None)
+            else:
+                out.lengths.pop(nm, None)
+        else:
+            out.lengths.pop(nm, None)
+    del mem
+    return (out, z3.IntVal(0))
+
+
+def _apply_expr_length_mutation(
+    expr: ast.expr,
+    state: _MemState,
+    path_cond: Any,
+    ctx: EncodeContext,
+    mod: ParsedModule,
+    scope_id: int,
+) -> None:
+    if not isinstance(expr, ast.Call) or not isinstance(expr.func, ast.Attribute):
+        return
+    z3 = require_z3()
+    attr = expr.func.attr
+    unbound = is_unbound_container_call(expr, mod, scope_id)
+    recv = (expr.args[0] if expr.args else None) if unbound else expr.func.value
+    args = expr.args[1:] if unbound else expr.args
+    rn = root_name(recv) if recv is not None else None
+    if rn is None:
+        return
+    if attr in ("append", "insert", "add", "setdefault"):
+        cur_l = _var_len_z3(rn, state)
+        if cur_l is not None:
+            state.lengths[rn] = cur_l + 1
+        state.env.pop(rn, None)
+    elif attr in ("extend", "update", "symmetric_difference_update"):
+        cur_l = _var_len_z3(rn, state)
+        al = _iter_len_z3(args[0], state, path_cond, ctx, mod, scope_id) if args else z3.IntVal(0)
+        if cur_l is not None and al is not None:
+            state.lengths[rn] = cur_l + al
+        else:
+            state.lengths.pop(rn, None)
+        state.env.pop(rn, None)
+    elif attr == "clear":
+        state.lengths[rn] = z3.IntVal(0)
+        state.env.pop(rn, None)
+    elif attr in ("pop", "popitem", "remove", "discard"):
+        cur_l = _var_len_z3(rn, state)
+        if cur_l is not None:
+            state.lengths[rn] = _nonneg(cur_l - 1)
+        state.env.pop(rn, None)
+
+
+# ---------------------------------------------------------------------------
+# Recursive expression allocation model & callee heap/stack accounting
+# ---------------------------------------------------------------------------
+
+
+def _seq_alloc_unit(kind: str, mem: MemoryModel) -> tuple[int, int]:
+    if kind == "str":
+        return (mem.str_header_bytes, mem.str_char_bytes)
+    if kind == "bytes":
+        return (mem.bytes_header_bytes, 1)
+    if kind == "bytearray":
+        return (_BYTEARRAY_HEADER_BYTES, 1)
+    if kind == "tuple":
+        return (mem.tuple_header_bytes, mem.tuple_slot_bytes)
+    return (mem.list_header_bytes, mem.list_slot_bytes)
+
+
+def _var_len_z3(name: str, state: _MemState) -> Any | None:
+    if name in state.lengths:
+        return state.lengths[name]
+    sv = state.env.get(name)
+    if sv is not None and sv.length is not None:
+        return sv.length
+    return None
+
+
+def _encode_int_z3(
+    expr: ast.expr, env: Mapping[str, SymVal], ctx: EncodeContext, path_cond: Any
+) -> Any | None:
+    c = const_int(expr)
+    if c is not None:
+        return require_z3().IntVal(c)
+    unsup_b = len(ctx.unsupported)
+    sv = encode_expr(expr, dict(env), ctx, path_cond, record_checks=False)
+    ok = sv is not None and len(ctx.unsupported) == unsup_b
+    del ctx.unsupported[unsup_b:]
+    if ok and sv is not None and isinstance(sv.typ, IntType):
+        return sv.val
+    return None
+
+
+def _is_range_node(expr: ast.expr, mod: ParsedModule, scope_id: int) -> bool:
+    if not isinstance(expr, ast.Call) or mod.scope is None or scope_id not in mod.scope.scopes:
+        return False
+    ref = mod.scope.resolve_call(expr.func, scope_id)
+    return (not ref.is_shadowed_builtin) and ref.canonical == "builtins.range"
+
+
+def _infer_kind(
+    expr: ast.expr, state: _MemState, mod: ParsedModule, scope_id: int
+) -> str | None:
+    if isinstance(expr, ast.Name):
+        return state.types.get(expr.id) or (
+            _kind_from_static_type(state.env[expr.id].typ) if expr.id in state.env else None
+        )
+    if isinstance(expr, ast.Constant):
+        if type(expr.value) is bool:
+            return "bool"
+        if type(expr.value) is int:
+            return "int"
+        if type(expr.value) is float:
+            return "float"
+        if isinstance(expr.value, str):
+            return "str"
+        if isinstance(expr.value, bytes):
+            return "bytes"
+        if expr.value is None:
+            return "none"
+    if isinstance(expr, (ast.List, ast.ListComp)):
+        return "list"
+    if isinstance(expr, ast.Tuple):
+        return "tuple"
+    if isinstance(expr, (ast.Set, ast.SetComp)):
+        return "set"
+    if isinstance(expr, (ast.Dict, ast.DictComp)):
+        return "dict"
+    if isinstance(expr, ast.JoinedStr):
+        return "str"
+    if isinstance(expr, ast.Subscript) and isinstance(expr.slice, ast.Slice):
+        return _infer_kind(expr.value, state, mod, scope_id)
+    if isinstance(expr, ast.BinOp):
+        lk = _infer_kind(expr.left, state, mod, scope_id)
+        rk = _infer_kind(expr.right, state, mod, scope_id)
+        if isinstance(expr.op, ast.Add):
+            if lk in _SEQ_KINDS:
+                return lk
+            if rk in _SEQ_KINDS:
+                return rk
+            if lk == "int" and rk == "int":
+                return "int"
+            if lk == "float" or rk == "float":
+                return "float"
+        elif isinstance(expr.op, ast.Mult):
+            if lk in _SEQ_KINDS:
+                return lk
+            if rk in _SEQ_KINDS:
+                return rk
+            if lk == "int" and rk == "int":
+                return "int"
+        elif isinstance(expr.op, (ast.Sub, ast.FloorDiv, ast.Mod, ast.LShift, ast.RShift)):
+            if lk == "int" and rk == "int":
+                return "int"
+        elif isinstance(expr.op, ast.Div):
+            return "float"
+    if isinstance(expr, ast.Call) and mod.scope is not None and scope_id in mod.scope.scopes:
+        ref = mod.scope.resolve_call(expr.func, scope_id)
+        if not ref.is_shadowed_builtin and ref.canonical:
+            c = ref.canonical
+            return {
+                "builtins.list": "list",
+                "builtins.sorted": "list",
+                "list.copy": "list",
+                "str.split": "list",
+                "builtins.tuple": "tuple",
+                "builtins.dict": "dict",
+                "dict.copy": "dict",
+                "builtins.set": "set",
+                "set.copy": "set",
+                "builtins.frozenset": "frozenset",
+                "builtins.str": "str",
+                "builtins.repr": "str",
+                "builtins.chr": "str",
+                "str.lower": "str",
+                "str.upper": "str",
+                "str.strip": "str",
+                "str.lstrip": "str",
+                "str.rstrip": "str",
+                "str.replace": "str",
+                "str.join": "str",
+                "str.format": "str",
+                "builtins.bytes": "bytes",
+                "str.encode": "bytes",
+                "builtins.bytearray": "bytearray",
+                "builtins.int": "int",
+                "builtins.len": "int",
+                "builtins.ord": "int",
+                "builtins.float": "float",
+                "builtins.bool": "bool",
+            }.get(c)
+    return None
+
+
+def _expr_result_len_z3(
+    expr: ast.expr,
+    state: _MemState,
+    path_cond: Any,
+    ctx: EncodeContext,
+    mod: ParsedModule,
+    scope_id: int,
+) -> Any | None:
+    """Return a sound Z3 Int upper bound on ``len(expr)``, or ``None`` if unknown."""
+    z3 = require_z3()
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, (str, bytes)):
+        return z3.IntVal(len(expr.value))
+    if isinstance(expr, ast.Name):
+        return _var_len_z3(expr.id, state)
+    if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+        total: Any = z3.IntVal(0)
+        for e in expr.elts:
+            if isinstance(e, ast.Starred):
+                sl = _iter_len_z3(e.value, state, path_cond, ctx, mod, scope_id)
+                if sl is None:
+                    return None
+                total = total + sl
+            else:
+                total = total + 1
+        return total
+    if isinstance(expr, ast.Dict):
+        total = z3.IntVal(0)
+        for k, v in zip(expr.keys, expr.values):
+            if k is None:
+                vl = _expr_result_len_z3(v, state, path_cond, ctx, mod, scope_id)
+                if vl is None:
+                    return None
+                total = total + vl
+            else:
+                total = total + 1
+        return total
+    if isinstance(expr, ast.BinOp):
+        lk = _infer_kind(expr.left, state, mod, scope_id)
+        rk = _infer_kind(expr.right, state, mod, scope_id)
+        if isinstance(expr.op, ast.Add) and (lk in _SEQ_KINDS or rk in _SEQ_KINDS):
+            ll = _expr_result_len_z3(expr.left, state, path_cond, ctx, mod, scope_id)
+            rl = _expr_result_len_z3(expr.right, state, path_cond, ctx, mod, scope_id)
+            return (ll + rl) if (ll is not None and rl is not None) else None
+        if isinstance(expr.op, ast.Mult):
+            if lk in _SEQ_KINDS:
+                ll = _expr_result_len_z3(expr.left, state, path_cond, ctx, mod, scope_id)
+                rv = _encode_int_z3(expr.right, state.env, ctx, path_cond)
+                return (_nonneg(rv) * ll) if (ll is not None and rv is not None) else None
+            if rk in _SEQ_KINDS:
+                rl = _expr_result_len_z3(expr.right, state, path_cond, ctx, mod, scope_id)
+                lv = _encode_int_z3(expr.left, state.env, ctx, path_cond)
+                return (_nonneg(lv) * rl) if (rl is not None and lv is not None) else None
+    if isinstance(expr, ast.Subscript) and isinstance(expr.slice, ast.Slice):
+        return _expr_result_len_z3(expr.value, state, path_cond, ctx, mod, scope_id)
+    if isinstance(expr, (ast.ListComp, ast.SetComp, ast.DictComp)):
+        return _comp_count_z3(expr, state, path_cond, ctx, mod, scope_id)
+    if isinstance(expr, ast.JoinedStr):
+        total = z3.IntVal(0)
+        for p in expr.values:
+            if isinstance(p, ast.Constant) and isinstance(p.value, str):
+                total = total + len(p.value)
+            elif isinstance(p, ast.FormattedValue):
+                pk = _infer_kind(p.value, state, mod, scope_id)
+                if pk == "str":
+                    pl = _expr_result_len_z3(p.value, state, path_cond, ctx, mod, scope_id)
+                    if pl is None:
+                        return None
+                    total = total + pl
+                elif isinstance(p.value, ast.Constant):
+                    total = total + len(str(p.value.value))
+                else:
+                    return None
+        return total
+    if isinstance(expr, ast.Call) and mod.scope is not None and scope_id in mod.scope.scopes:
+        ref = mod.scope.resolve_call(expr.func, scope_id)
+        if ref.is_shadowed_builtin:
+            return None
+        c = ref.canonical
+        if c in ("builtins.list", "builtins.tuple", "builtins.sorted", "builtins.set", "builtins.frozenset", "builtins.dict"):
+            if not expr.args:
+                return z3.IntVal(len(expr.keywords)) if c == "builtins.dict" else z3.IntVal(0)
+            if len(expr.args) == 1 and not isinstance(expr.args[0], ast.Starred):
+                return _iter_len_z3(expr.args[0], state, path_cond, ctx, mod, scope_id)
+        if c in ("builtins.bytes", "builtins.bytearray"):
+            if not expr.args:
+                return z3.IntVal(0)
+            if len(expr.args) == 1:
+                ak = _infer_kind(expr.args[0], state, mod, scope_id)
+                if ak == "int":
+                    nv = _encode_int_z3(expr.args[0], state.env, ctx, path_cond)
+                    return _nonneg(nv) if nv is not None else None
+                al = _iter_len_z3(expr.args[0], state, path_cond, ctx, mod, scope_id)
+                if al is not None:
+                    return al * 4 if ak == "str" else al
+        if isinstance(expr.func, ast.Attribute) and not expr.args and not expr.keywords:
+            if expr.func.attr in ("copy", "keys", "values", "items", "lower", "strip", "lstrip", "rstrip"):
+                return _expr_result_len_z3(expr.func.value, state, path_cond, ctx, mod, scope_id)
+            if expr.func.attr == "upper":
+                rl = _expr_result_len_z3(expr.func.value, state, path_cond, ctx, mod, scope_id)
+                return rl * 3 if rl is not None else None
+    unsup_b = len(ctx.unsupported)
+    sv = encode_expr(expr, state.env, ctx, path_cond, record_checks=False)
+    ok = sv is not None and len(ctx.unsupported) == unsup_b
+    del ctx.unsupported[unsup_b:]
+    if ok and sv is not None and sv.length is not None:
+        return sv.length
+    return None
+
+
+def _iter_len_z3(
+    iter_node: ast.expr,
+    state: _MemState,
+    path_cond: Any,
+    ctx: EncodeContext,
+    mod: ParsedModule,
+    scope_id: int,
+) -> Any | None:
+    """Return a sound Z3 Int count for ``iter_node`` (including 1/2/3-arg ``range``)."""
+    z3 = require_z3()
+    if isinstance(iter_node, ast.Call) and mod.scope is not None and scope_id in mod.scope.scopes:
+        ref = mod.scope.resolve_call(iter_node.func, scope_id)
+        if ref.is_shadowed_builtin:
+            return None
+        c = ref.canonical
+        if c == "builtins.range" and not iter_node.keywords and not any(
+            isinstance(a, ast.Starred) for a in iter_node.args
+        ):
+            rargs = iter_node.args
+            if len(rargs) == 1:
+                hv = _encode_int_z3(rargs[0], state.env, ctx, path_cond)
+                return _nonneg(hv) if hv is not None else None
+            if len(rargs) == 2:
+                lv = _encode_int_z3(rargs[0], state.env, ctx, path_cond)
+                hv = _encode_int_z3(rargs[1], state.env, ctx, path_cond)
+                return _nonneg(hv - lv) if (lv is not None and hv is not None) else None
+            if len(rargs) == 3:
+                lv = _encode_int_z3(rargs[0], state.env, ctx, path_cond)
+                hv = _encode_int_z3(rargs[1], state.env, ctx, path_cond)
+                step_c = const_int(rargs[2])
+                if lv is not None and hv is not None and step_c is not None and step_c != 0:
+                    if step_c > 0:
+                        return z3.If(hv > lv, (hv - lv + step_c - 1) / step_c, z3.IntVal(0))
+                    neg_s = -step_c
+                    return z3.If(lv > hv, (lv - hv + neg_s - 1) / neg_s, z3.IntVal(0))
+            return None
+        if c in ("builtins.enumerate", "builtins.reversed", "builtins.sorted", "builtins.list", "builtins.tuple", "builtins.set", "builtins.frozenset"):
+            if iter_node.args and not isinstance(iter_node.args[0], ast.Starred):
+                return _iter_len_z3(iter_node.args[0], state, path_cond, ctx, mod, scope_id)
+            if not iter_node.args and c != "builtins.enumerate" and c != "builtins.reversed" and c != "builtins.sorted":
+                return z3.IntVal(0)
+            return None
+        if c == "builtins.zip":
+            if any(isinstance(a, ast.Starred) for a in iter_node.args):
+                return None
+            if not iter_node.args:
+                return z3.IntVal(0)
+            lens = [_iter_len_z3(a, state, path_cond, ctx, mod, scope_id) for a in iter_node.args]
+            known = [l for l in lens if l is not None]
+            if not known:
+                return None
+            acc = known[0]
+            for l in known[1:]:
+                acc = _z3_min(acc, l)
+            return acc
+    if isinstance(iter_node, ast.GeneratorExp):
+        return _comp_count_z3(iter_node, state, path_cond, ctx, mod, scope_id)
+    return _expr_result_len_z3(iter_node, state, path_cond, ctx, mod, scope_id)
+
+
+def _comp_count_z3(
+    comp: ast.ListComp | ast.SetComp | ast.DictComp | ast.GeneratorExp,
+    state: _MemState,
+    path_cond: Any,
+    ctx: EncodeContext,
+    mod: ParsedModule,
+    scope_id: int,
+) -> Any | None:
+    """Compute exact or upper-bound iteration product across all comprehension generators."""
+    z3 = require_z3()
+    inner = state.copy()
+    inner_pc = path_cond
+    total: Any = z3.IntVal(1)
+    for gi, gen in enumerate(comp.generators):
+        st_use = state if gi == 0 else inner
+        cnt = _iter_len_z3(gen.iter, st_use, inner_pc, ctx, mod, scope_id)
+        if cnt is None:
+            # Handle triangular `for i in range(n) for j in range(i)` where `i < upper_n`.
+            if (
+                gi > 0
+                and _is_range_node(gen.iter, mod, scope_id)
+                and len(gen.iter.args) == 1  # type: ignore[attr-defined]
+                and isinstance(gen.iter.args[0], ast.Name)  # type: ignore[attr-defined]
+                and gen.iter.args[0].id in inner.lengths  # type: ignore[attr-defined]
+            ):
+                cnt = inner.lengths[gen.iter.args[0].id]
+            else:
+                return None
+        total = total * cnt
+        for tname, _ in collect_target_names(gen.target):
+            inner.env.pop(tname, None)
+            inner.lengths.pop(tname, None)
+            if _is_range_node(gen.iter, mod, scope_id) and isinstance(gen.target, ast.Name):
+                inner.types[tname] = "int"
+                # Store upper bound of loop var in `lengths` for nested triangular ranges.
+                inner.lengths[tname] = cnt
+    return total
+
+
+def _expr_alloc_bytes(
+    expr: ast.AST,
+    state: _MemState,
+    path_cond: Any,
+    ctx: EncodeContext,
+    fn: ParsedFunction,
+    mod: ParsedModule,
+    cfgs: Mapping[str, SSACFG] | None,
+    callgraph: CallGraph,
+    stubs: StubRegistry,
+    timeout_ms: int,
+    bmc_depth: int,
+    mem: MemoryModel,
+    hints: list[Hint],
+    active: frozenset[str],
+    *,
+    skip_call_ids: frozenset[int],
+    scope_id: int,
+) -> _AllocBound | None:
+    """Recursively compute symbolic upper/lower heap allocation bytes for ``expr``."""
+    z3 = require_z3()
+    zero = z3.IntVal(0)
+    assert mod.scope is not None
+    scope = mod.scope
+
+    def _note(code: ReasonCode, msg: str, node: ast.AST, sugg: str) -> None:
+        hints.append(Hint(code, msg, SourceLocation.from_node(fn.filename, node), sugg))
+
+    def _rec(node: ast.AST, st: _MemState = state, pc: Any = path_cond, sid: int = scope_id) -> _AllocBound | None:
+        if isinstance(node, (ast.Constant, ast.Name)):
+            return _AllocBound(zero, zero)
+
+        if isinstance(node, ast.Lambda):
+            tu, tl = z3.IntVal(mem.base_frame_bytes), zero
+            for d in node.args.defaults:
+                db = _rec(d, st, pc, sid)
+                if db is None:
+                    return None
+                tu, tl = tu + db.upper, tl + db.lower
+            for d in node.args.kw_defaults:
+                if d is not None:
+                    db = _rec(d, st, pc, sid)
+                    if db is None:
+                        return None
+                    tu, tl = tu + db.upper, tl + db.lower
+            return _AllocBound(tu, tl)
+
+        if isinstance(node, ast.GeneratorExp):
+            # Lazy generator allocates only its first iterable + frame object eagerly.
+            tu, tl = z3.IntVal(mem.base_frame_bytes), zero
+            if node.generators:
+                ib = _rec(node.generators[0].iter, st, pc, sid)
+                if ib is None:
+                    return None
+                tu, tl = tu + ib.upper, tl + ib.lower
+            return _AllocBound(tu, tl)
+
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp)):
+            return _eval_comp_alloc(node, st, pc, sid)
+
+        if isinstance(node, ast.IfExp):
+            tb = _rec(node.test, st, pc, sid)
+            if tb is None:
+                return None
+            unsup_b = len(ctx.unsupported)
+            tsv = encode_expr(node.test, st.env, ctx, pc, record_checks=False)
+            ok = tsv is not None and len(ctx.unsupported) == unsup_b
+            del ctx.unsupported[unsup_b:]
+            cond_b = truthy_bool(tsv) if (ok and tsv is not None) else None
+            if cond_b is not None:
+                t_pc = conjoin(pc, cond_b)
+                f_pc = conjoin(pc, z3.Not(cond_b))
+                t_r = _is_sat_under(ctx.axioms, t_pc, timeout_ms)
+                f_r = _is_sat_under(ctx.axioms, f_pc, timeout_ms)
+                if t_r and not f_r:
+                    bb = _rec(node.body, st, t_pc, sid)
+                    return _AllocBound(tb.upper + bb.upper, tb.lower + bb.lower) if bb is not None else None
+                if f_r and not t_r:
+                    ob = _rec(node.orelse, st, f_pc, sid)
+                    return _AllocBound(tb.upper + ob.upper, tb.lower + ob.lower) if ob is not None else None
+                bb = _rec(node.body, st, t_pc, sid)
+                ob = _rec(node.orelse, st, f_pc, sid)
+                if bb is None or ob is None:
+                    return None
+                return _AllocBound(
+                    tb.upper + z3.If(cond_b, bb.upper, ob.upper),
+                    tb.lower + z3.If(cond_b, bb.lower, ob.lower),
+                )
+            bb = _rec(node.body, st, pc, sid)
+            ob = _rec(node.orelse, st, pc, sid)
+            if bb is None or ob is None:
+                return None
+            return _AllocBound(
+                tb.upper + _z3_max(bb.upper, ob.upper),
+                tb.lower + _z3_min(bb.lower, ob.lower),
+            )
+
+        if isinstance(node, ast.BoolOp):
+            tu, tl = zero, zero
+            is_and = isinstance(node.op, ast.And)
+            cur_g: Any = z3.BoolVal(True)
+            cur_p = pc
+            exact_g = True
+            for idx, val in enumerate(node.values):
+                vb = _rec(val, st, cur_p, sid)
+                if vb is None:
+                    return None
+                if idx == 0:
+                    tu, tl = tu + vb.upper, tl + vb.lower
+                elif exact_g:
+                    tu = tu + z3.If(cur_g, vb.upper, zero)
+                    tl = tl + z3.If(cur_g, vb.lower, zero)
+                else:
+                    tu = tu + vb.upper
+                unsup_b = len(ctx.unsupported)
+                vsv = encode_expr(val, st.env, ctx, cur_p, record_checks=False)
+                ok = vsv is not None and len(ctx.unsupported) == unsup_b
+                del ctx.unsupported[unsup_b:]
+                v_b = truthy_bool(vsv) if (ok and vsv is not None) else None
+                if v_b is not None:
+                    step = v_b if is_and else z3.Not(v_b)
+                    cur_g = conjoin(cur_g, step)
+                    cur_p = conjoin(cur_p, step)
+                else:
+                    exact_g = False
+            return _AllocBound(tu, tl)
+
+        if isinstance(node, ast.BinOp):
+            lk = _infer_kind(node.left, st, mod, sid)
+            rk = _infer_kind(node.right, st, mod, sid)
+            if isinstance(node.op, ast.Mult) and (lk in _SEQ_KINDS or rk in _SEQ_KINDS):
+                seq_node, rep_node, sk = (
+                    (node.left, node.right, lk)
+                    if lk in _SEQ_KINDS
+                    else (node.right, node.left, rk)
+                )
+                assert sk is not None
+                rb = _rec(rep_node, st, pc, sid)
+                if rb is None:
+                    return None
+                # Avoid double-counting the small outer literal header of `[0] * n` while still billing its elements.
+                if isinstance(seq_node, (ast.List, ast.Tuple)) and not any(
+                    isinstance(e, ast.Starred) for e in seq_node.elts
+                ):
+                    su, sl = zero, zero
+                    for elt in seq_node.elts:
+                        eb = _rec(elt, st, pc, sid)
+                        if eb is None:
+                            return None
+                        su, sl = su + eb.upper, sl + eb.lower
+                    seq_len: Any = z3.IntVal(len(seq_node.elts))
+                else:
+                    sb = _rec(seq_node, st, pc, sid)
+                    if sb is None:
+                        return None
+                    su, sl = sb.upper, sb.lower
+                    seq_len = _expr_result_len_z3(seq_node, st, pc, ctx, mod, sid)
+                rep_v = _encode_int_z3(rep_node, st.env, ctx, pc)
+                if seq_len is None or rep_v is None:
+                    _note(
+                        ReasonCode.MEMORY_UNPROVEN,
+                        f"Cannot bound sequence repetition `{ast.unparse(node)}` on line {node.lineno}.",
+                        node,
+                        "Use statically bounded lengths and integer repeat counts.",
+                    )
+                    return None
+                hdr, item_b = _seq_alloc_unit(sk, mem)
+                rep_alloc = z3.IntVal(hdr) + _nonneg(rep_v) * seq_len * item_b
+                return _AllocBound(su + rb.upper + rep_alloc, sl + rb.lower + rep_alloc)
+
+            lb = _rec(node.left, st, pc, sid)
+            rb = _rec(node.right, st, pc, sid)
+            if lb is None or rb is None:
+                return None
+            tu, tl = lb.upper + rb.upper, lb.lower + rb.lower
+            if isinstance(node.op, ast.Add) and (lk in _SEQ_KINDS or rk in _SEQ_KINDS):
+                sk = lk if lk in _SEQ_KINDS else rk
+                assert sk is not None
+                ll = _expr_result_len_z3(node.left, st, pc, ctx, mod, sid)
+                rl = _expr_result_len_z3(node.right, st, pc, ctx, mod, sid)
+                if ll is None or rl is None:
+                    _note(
+                        ReasonCode.MEMORY_UNPROVEN,
+                        f"Cannot bound sequence concatenation `{ast.unparse(node)}` on line {node.lineno}.",
+                        node,
+                        "Concatenate only sequences with statically known lengths.",
+                    )
+                    return None
+                hdr, item_b = _seq_alloc_unit(sk, mem)
+                cat = z3.IntVal(hdr) + (ll + rl) * item_b
+                tu, tl = tu + cat, tl + cat
+            elif isinstance(node.op, (ast.BitOr, ast.BitAnd, ast.Sub, ast.BitXor)) and lk in ("set", "frozenset", "dict"):
+                ll = _expr_result_len_z3(node.left, st, pc, ctx, mod, sid)
+                rl = _expr_result_len_z3(node.right, st, pc, ctx, mod, sid)
+                if ll is None or rl is None:
+                    return None
+                if lk == "dict":
+                    tu = tu + mem.dict_header_bytes + (ll + rl) * mem.dict_entry_bytes
+                else:
+                    tu = tu + mem.set_header_bytes + (ll + rl) * mem.set_entry_bytes
+            return _AllocBound(tu, tl)
+
+        if isinstance(node, ast.List):
+            tu, tl = z3.IntVal(mem.list_header_bytes), z3.IntVal(mem.list_header_bytes)
+            for e in node.elts:
+                if isinstance(e, ast.Starred):
+                    eb = _rec(e.value, st, pc, sid)
+                    el = _iter_len_z3(e.value, st, pc, ctx, mod, sid)
+                    if eb is None or el is None:
+                        _note(
+                            ReasonCode.MEMORY_UNPROVEN,
+                            f"Cannot bound starred list unpacking `{ast.unparse(node)}` on line {node.lineno}.",
+                            node,
+                            "Unpack only containers with statically known lengths.",
+                        )
+                        return None
+                    tu = tu + eb.upper + el * mem.list_slot_bytes
+                    tl = tl + eb.lower + el * mem.list_slot_bytes
+                else:
+                    eb = _rec(e, st, pc, sid)
+                    if eb is None:
+                        return None
+                    tu = tu + eb.upper + mem.list_slot_bytes
+                    tl = tl + eb.lower + mem.list_slot_bytes
+            return _AllocBound(tu, tl)
+
+        if isinstance(node, ast.Tuple):
+            if not node.elts:
+                return _AllocBound(zero, zero)
+            tu, tl = z3.IntVal(mem.tuple_header_bytes), z3.IntVal(mem.tuple_header_bytes)
+            for e in node.elts:
+                if isinstance(e, ast.Starred):
+                    eb = _rec(e.value, st, pc, sid)
+                    el = _iter_len_z3(e.value, st, pc, ctx, mod, sid)
+                    if eb is None or el is None:
+                        return None
+                    tu = tu + eb.upper + el * mem.tuple_slot_bytes
+                    tl = tl + eb.lower + el * mem.tuple_slot_bytes
+                else:
+                    eb = _rec(e, st, pc, sid)
+                    if eb is None:
+                        return None
+                    tu = tu + eb.upper + mem.tuple_slot_bytes
+                    tl = tl + eb.lower + mem.tuple_slot_bytes
+            return _AllocBound(tu, tl)
+
+        if isinstance(node, ast.Dict):
+            has_unpack = any(k is None for k in node.keys)
+            base_b = mem.dict_empty_bytes if (not node.keys and not has_unpack) else mem.dict_header_bytes
+            tu, tl = z3.IntVal(base_b), z3.IntVal(base_b)
+            for k, v in zip(node.keys, node.values):
+                if k is None:
+                    vb = _rec(v, st, pc, sid)
+                    vl = _expr_result_len_z3(v, st, pc, ctx, mod, sid)
+                    if vb is None or vl is None:
+                        _note(
+                            ReasonCode.MEMORY_UNPROVEN,
+                            f"Cannot bound dict unpacking `{ast.unparse(node)}` on line {node.lineno}.",
+                            node,
+                            "Unpack only dicts with statically known lengths.",
+                        )
+                        return None
+                    tu = tu + vb.upper + vl * mem.dict_entry_bytes
+                    tl = tl + vb.lower
+                else:
+                    kb = _rec(k, st, pc, sid)
+                    vb = _rec(v, st, pc, sid)
+                    if kb is None or vb is None:
+                        return None
+                    tu = tu + kb.upper + vb.upper + mem.dict_entry_bytes
+                    tl = tl + kb.lower + vb.lower + mem.dict_entry_bytes
+            return _AllocBound(tu, tl)
+
+        if isinstance(node, ast.Set):
+            tu, tl = z3.IntVal(mem.set_header_bytes), z3.IntVal(mem.set_header_bytes)
+            for e in node.elts:
+                if isinstance(e, ast.Starred):
+                    eb = _rec(e.value, st, pc, sid)
+                    el = _iter_len_z3(e.value, st, pc, ctx, mod, sid)
+                    if eb is None or el is None:
+                        return None
+                    tu = tu + eb.upper + el * mem.set_entry_bytes
+                    tl = tl + eb.lower
+                else:
+                    eb = _rec(e, st, pc, sid)
+                    if eb is None:
+                        return None
+                    tu = tu + eb.upper + mem.set_entry_bytes
+                    tl = tl + eb.lower + mem.set_entry_bytes
+            return _AllocBound(tu, tl)
+
+        if isinstance(node, ast.JoinedStr):
+            tu, tl = z3.IntVal(mem.str_header_bytes), z3.IntVal(mem.str_header_bytes)
+            for part in node.values:
+                if isinstance(part, ast.Constant) and isinstance(part.value, str):
+                    add_b = len(part.value) * mem.str_char_bytes
+                    tu, tl = tu + add_b, tl + add_b
+                elif isinstance(part, ast.FormattedValue):
+                    vb = _rec(part.value, st, pc, sid)
+                    if vb is None:
+                        return None
+                    tu, tl = tu + vb.upper, tl + vb.lower
+                    pk = _infer_kind(part.value, st, mod, sid)
+                    if pk == "str":
+                        pl = _expr_result_len_z3(part.value, st, pc, ctx, mod, sid)
+                        if pl is None:
+                            _note(
+                                ReasonCode.MEMORY_UNPROVEN,
+                                f"Cannot bound interpolated string `{ast.unparse(part.value)}` in f-string on line {node.lineno}.",
+                                node,
+                                "Use strings with statically known lengths inside f-strings.",
+                            )
+                            return None
+                        tu = tu + pl * mem.str_char_bytes
+                        tl = tl + pl * mem.str_char_bytes
+                    elif isinstance(part.value, ast.Constant):
+                        add_b = len(str(part.value.value)) * mem.str_char_bytes
+                        tu, tl = tu + add_b, tl + add_b
+                    else:
+                        _note(
+                            ReasonCode.MEMORY_UNPROVEN,
+                            f"Cannot bound formatted value `{ast.unparse(part.value)}` in f-string on line {node.lineno}.",
+                            node,
+                            "Format only bounded strings or literal constants under `@max_memory`.",
+                        )
+                        return None
+            return _AllocBound(tu, tl)
+
+        if isinstance(node, ast.Subscript):
+            vb = _rec(node.value, st, pc, sid)
+            if vb is None:
+                return None
+            if isinstance(node.slice, ast.Slice):
+                su, sl = zero, zero
+                for p in (node.slice.lower, node.slice.upper, node.slice.step):
+                    if p is not None:
+                        pb = _rec(p, st, pc, sid)
+                        if pb is None:
+                            return None
+                        su, sl = su + pb.upper, sl + pb.lower
+                vlen = _expr_result_len_z3(node.value, st, pc, ctx, mod, sid)
+                vk = _infer_kind(node.value, st, mod, sid)
+                if vlen is None or vk not in _SEQ_KINDS:
+                    _note(
+                        ReasonCode.MEMORY_UNPROVEN,
+                        f"Cannot bound slice copy `{ast.unparse(node)}` on line {node.lineno}.",
+                        node,
+                        "Slice only typed sequences with statically known lengths.",
+                    )
+                    return None
+                hdr, item_b = _seq_alloc_unit(vk, mem)
+                return _AllocBound(
+                    vb.upper + su + hdr + vlen * item_b,
+                    vb.lower + sl,
+                )
+            sb = _rec(node.slice, st, pc, sid)
+            if sb is None:
+                return None
+            return _AllocBound(vb.upper + sb.upper, vb.lower + sb.lower)
+
+        if isinstance(node, ast.Call):
+            return _eval_call_alloc(node, st, pc, sid)
+
+        tu, tl = zero, zero
+        for ch in ast.iter_child_nodes(node):
+            cb = _rec(ch, st, pc, sid)
+            if cb is None:
+                return None
+            tu, tl = tu + cb.upper, tl + cb.lower
+        return _AllocBound(tu, tl)
+
+    def _eval_comp_alloc(
+        node: ast.ListComp | ast.SetComp | ast.DictComp,
+        st: _MemState,
+        pc: Any,
+        sid: int,
+    ) -> _AllocBound | None:
+        child_sid = id(node) if id(node) in scope.scopes else sid
+        inner = st.copy()
+        iter_alloc_up: Any = zero
+        iter_alloc_lo: Any = zero
+        mult: Any = z3.IntVal(1)
+        all_unfiltered = True
+
+        for gi, gen in enumerate(node.generators):
+            use_st = st if gi == 0 else inner
+            use_sid = sid if gi == 0 else child_sid
+            ib = _rec(gen.iter, use_st, pc, use_sid)
+            if ib is None:
+                return None
+            cnt = _iter_len_z3(gen.iter, use_st, pc, ctx, mod, use_sid)
+            if cnt is None:
+                if (
+                    gi > 0
+                    and _is_range_node(gen.iter, mod, use_sid)
+                    and len(gen.iter.args) == 1  # type: ignore[attr-defined]
+                    and isinstance(gen.iter.args[0], ast.Name)  # type: ignore[attr-defined]
+                    and gen.iter.args[0].id in inner.lengths  # type: ignore[attr-defined]
+                ):
+                    cnt = inner.lengths[gen.iter.args[0].id]
+                else:
+                    _note(
+                        ReasonCode.MEMORY_UNPROVEN,
+                        f"Cannot bound comprehension iterable `{ast.unparse(gen.iter)}` on line {node.lineno}.",
+                        node,
+                        "Iterate over `range(...)` or statically sized containers.",
+                    )
+                    return None
+            iter_alloc_up = iter_alloc_up + mult * ib.upper
+            if gi == 0:
+                iter_alloc_lo = iter_alloc_lo + ib.lower
+            mult = mult * cnt
+            for tname, _ in collect_target_names(gen.target):
+                inner.env.pop(tname, None)
+                inner.lengths.pop(tname, None)
+                if _is_range_node(gen.iter, mod, use_sid) and isinstance(gen.target, ast.Name):
+                    inner.types[tname] = "int"
+                    inner.lengths[tname] = cnt
+            for cond in gen.ifs:
+                all_unfiltered = False
+                fb = _rec(cond, inner, pc, child_sid)
+                if fb is None:
+                    return None
+                iter_alloc_up = iter_alloc_up + mult * fb.upper
+
+        if isinstance(node, ast.DictComp):
+            kb = _rec(node.key, inner, pc, child_sid)
+            vb = _rec(node.value, inner, pc, child_sid)
+            if kb is None or vb is None:
+                return None
+            body_up = kb.upper + vb.upper
+            body_lo = kb.lower + vb.lower
+            hdr = mem.dict_header_bytes
+            item_up = mem.dict_entry_bytes + mem.int_bytes
+            item_lo = mem.dict_entry_bytes
+        elif isinstance(node, ast.SetComp):
+            eb = _rec(node.elt, inner, pc, child_sid)
+            if eb is None:
+                return None
+            body_up, body_lo = eb.upper, eb.lower
+            hdr = mem.set_header_bytes
+            item_up = mem.set_entry_bytes + mem.int_bytes
+            item_lo = 0  # duplicates can collapse set size
+        else:
+            eb = _rec(node.elt, inner, pc, child_sid)
+            if eb is None:
+                return None
+            body_up, body_lo = eb.upper, eb.lower
+            hdr = mem.list_header_bytes
+            item_up = mem.list_append_slot_bytes + mem.int_bytes
+            item_lo = mem.list_slot_bytes
+
+        tu = iter_alloc_up + hdr + mult * (item_up + body_up)
+        tl = iter_alloc_lo + hdr + (mult * (item_lo + body_lo) if all_unfiltered else zero)
+        return _AllocBound(tu, tl)
+
+    def _eval_call_alloc(
+        node: ast.Call, st: _MemState, pc: Any, sid: int
+    ) -> _AllocBound | None:
+        fb = _rec(node.func, st, pc, sid)
+        if fb is None:
+            return None
+        tu, tl = fb.upper, fb.lower
+        for a in node.args:
+            ab = _rec(a.value if isinstance(a, ast.Starred) else a, st, pc, sid)
+            if ab is None:
+                return None
+            tu, tl = tu + ab.upper, tl + ab.lower
+        for kw in node.keywords:
+            kb = _rec(kw.value, st, pc, sid)
+            if kb is None:
+                return None
+            tu, tl = tu + kb.upper, tl + kb.lower
+
+        if id(node) in skip_call_ids:
+            return _AllocBound(tu, tl)
+
+        ref = scope.resolve_call(node.func, sid)
+        if ref.is_shadowed_builtin:
+            _note(
+                ReasonCode.SHADOWED_BUILTIN,
+                f"Call `{ast.unparse(node)}` shadows a builtin on line {node.lineno}.",
+                node,
+                "Avoid shadowing builtins inside `@max_memory` functions.",
+            )
+            return None
+        canon = ref.canonical
+
+        if canon in _ZERO_ALLOC_CALLS:
+            if any(kw.arg == "key" for kw in node.keywords):
+                _note(
+                    ReasonCode.MEMORY_UNPROVEN,
+                    f"Callback `key=` argument in `{ast.unparse(node)}` on line {node.lineno} cannot be memory-bounded.",
+                    node,
+                    "Remove the callback or replace with an explicit loop.",
+                )
+                return None
+            return _AllocBound(tu, tl)
+
+        # Scalar-returning builtins with size caveats.
+        if canon == "builtins.int":
+            if not node.args:
+                return _AllocBound(tu + mem.int_bytes, tl)
+            ak = _infer_kind(node.args[0], st, mod, sid)
+            if ak in ("int", "bool", "float"):
+                return _AllocBound(tu + mem.int_bytes, tl)
+            _note(
+                ReasonCode.MEMORY_UNPROVEN,
+                f"`int(...)` conversion from `{ak or 'unknown'}` on line {node.lineno} may allocate a large arbitrary-precision integer.",
+                node,
+                "Restrict `int(...)` inputs to bounded scalars.",
+            )
+            return None
+        if canon in ("builtins.float", "builtins.round"):
+            return _AllocBound(tu + mem.float_bytes, tl)
+        if canon == "builtins.chr":
+            return _AllocBound(tu + mem.str_header_bytes + mem.str_char_bytes, tl)
+        if canon == "builtins.divmod":
+            return _AllocBound(tu + mem.tuple_header_bytes + 2 * (mem.tuple_slot_bytes + mem.int_bytes), tl)
+        if canon in ("builtins.str", "builtins.repr"):
+            if not node.args:
+                return _AllocBound(tu + mem.str_header_bytes, tl)
+            if canon == "builtins.str" and _infer_kind(node.args[0], st, mod, sid) == "str":
+                return _AllocBound(tu, tl)
+            if isinstance(node.args[0], ast.Constant):
+                nch = len(str(node.args[0].value) if canon == "builtins.str" else repr(node.args[0].value))
+                add_b = mem.str_header_bytes + nch * mem.str_char_bytes
+                return _AllocBound(tu + add_b, tl + add_b)
+            _note(
+                ReasonCode.MEMORY_UNPROVEN,
+                f"`{canon}` allocation on line {node.lineno} depends on dynamic value formatting.",
+                node,
+                "Avoid dynamic `str()`/`repr()` formatting under `@max_memory`.",
+            )
+            return None
+        if canon == "builtins.sum":
+            if len(node.args) == 1 and not node.keywords:
+                if _is_range_node(node.args[0], mod, sid) or _infer_kind(node.args[0], st, mod, sid) in ("list", "tuple", "set", "frozenset"):
+                    # Only safe for scalar numeric sums; reject `sum(lists, [])`.
+                    return _AllocBound(tu + mem.int_bytes, tl)
+            return None
+
+        # Builtin container constructors.
+        if canon in ("builtins.list", "builtins.sorted", "builtins.tuple", "builtins.set", "builtins.frozenset", "builtins.dict"):
+            if any(isinstance(a, ast.Starred) for a in node.args) or any(kw.arg is None for kw in node.keywords):
+                return None
+            if canon == "builtins.sorted" and any(kw.arg == "key" for kw in node.keywords):
+                _note(
+                    ReasonCode.MEMORY_UNPROVEN,
+                    f"`sorted(..., key=...)` on line {node.lineno} has unmodeled callback allocations.",
+                    node,
+                    "Avoid `key=` callbacks under `@max_memory`.",
+                )
+                return None
+            if not node.args:
+                if canon == "builtins.dict":
+                    hdr = mem.dict_empty_bytes if not node.keywords else mem.dict_header_bytes
+                    add = hdr + len(node.keywords) * mem.dict_entry_bytes
+                    return _AllocBound(tu + add, tl + add)
+                if canon == "builtins.tuple":
+                    return _AllocBound(tu, tl)
+                if canon in ("builtins.set", "builtins.frozenset"):
+                    return _AllocBound(tu + mem.set_header_bytes, tl + mem.set_header_bytes)
+                return _AllocBound(tu + mem.list_header_bytes, tl + mem.list_header_bytes)
+            if len(node.args) == 1:
+                if isinstance(node.args[0], ast.GeneratorExp):
+                    _note(
+                        ReasonCode.MEMORY_UNPROVEN,
+                        f"Materializing generator expression via `{canon}` on line {node.lineno} has unmodeled per-element allocations.",
+                        node,
+                        "Use a list/set/dict comprehension directly so element allocations are tracked.",
+                    )
+                    return None
+                cnt = _iter_len_z3(node.args[0], st, pc, ctx, mod, sid)
+                if cnt is None:
+                    _note(
+                        ReasonCode.MEMORY_UNPROVEN,
+                        f"Cannot bound `{canon}({ast.unparse(node.args[0])})` allocation on line {node.lineno}.",
+                        node,
+                        "Pass a statically sized iterable.",
+                    )
+                    return None
+                extra_elem = mem.int_bytes if _is_range_node(node.args[0], mod, sid) else 0
+                if canon == "builtins.list":
+                    add_u = mem.list_header_bytes + cnt * (mem.list_slot_bytes + extra_elem)
+                    return _AllocBound(tu + add_u, tl + add_u)
+                if canon == "builtins.sorted":
+                    # Output list plus Timsort temporary run-merge buffer (<= n/2 pointers).
+                    out_b = mem.list_header_bytes + cnt * (mem.list_slot_bytes + extra_elem)
+                    tmp_b = ((cnt + 1) / 2) * mem.list_slot_bytes
+                    return _AllocBound(tu + out_b + tmp_b, tl + out_b)
+                if canon == "builtins.tuple":
+                    add_u = mem.tuple_header_bytes + cnt * (mem.tuple_slot_bytes + extra_elem)
+                    return _AllocBound(tu + add_u, tl + add_u)
+                if canon in ("builtins.set", "builtins.frozenset"):
+                    add_u = mem.set_header_bytes + cnt * (mem.set_entry_bytes + extra_elem)
+                    return _AllocBound(tu + add_u, tl + mem.set_header_bytes)
+                add_u = mem.dict_header_bytes + (cnt + len(node.keywords)) * mem.dict_entry_bytes
+                return _AllocBound(tu + add_u, tl + mem.dict_header_bytes)
+            return None
+
+        if canon in ("builtins.bytes", "builtins.bytearray"):
+            hdr = mem.bytes_header_bytes if canon == "builtins.bytes" else _BYTEARRAY_HEADER_BYTES
+            if not node.args and not node.keywords:
+                return _AllocBound(tu + hdr, tl + hdr)
+            if len(node.args) == 1 and not isinstance(node.args[0], ast.Starred):
+                ak = _infer_kind(node.args[0], st, mod, sid)
+                if ak == "int":
+                    nv = _encode_int_z3(node.args[0], st.env, ctx, pc)
+                    if nv is None:
+                        return None
+                    add = z3.IntVal(hdr) + _nonneg(nv)
+                    return _AllocBound(tu + add, tl + add)
+                cnt = _iter_len_z3(node.args[0], st, pc, ctx, mod, sid)
+                if cnt is not None:
+                    mult = 4 if ak == "str" else 1
+                    return _AllocBound(tu + hdr + cnt * mult, tl + hdr + cnt)
+            _note(
+                ReasonCode.MEMORY_UNPROVEN,
+                f"Cannot bound `{ast.unparse(node)}` allocation on line {node.lineno}.",
+                node,
+                "Pass a statically bounded integer length or sequence.",
+            )
+            return None
+
+        # Container & string methods (both bound `x.m(...)` and unbound `list.m(x, ...)`).
+        if isinstance(node.func, ast.Attribute):
+            attr = node.func.attr
+            unbound = is_unbound_container_call(node, mod, sid)
+            recv = (node.args[0] if node.args else None) if unbound else node.func.value
+            margs = node.args[1:] if unbound else node.args
+            rkind = _infer_kind(recv, st, mod, sid) if recv is not None else None
+            if rkind is None and unbound and isinstance(node.func.value, ast.Name):
+                rkind = node.func.value.id
+
+            if attr in ("append", "insert") and (rkind in ("list", "bytearray") or canon in ("list.append", "list.insert")):
+                slot = 1 if rkind == "bytearray" else mem.list_append_slot_bytes
+                elem = 0 if rkind == "bytearray" else mem.int_bytes
+                return _AllocBound(tu + slot + elem + mem.list_append_overhead_bytes, tl + (1 if rkind == "bytearray" else mem.list_slot_bytes))
+            if attr == "extend" and (rkind in ("list", "bytearray") or canon == "list.extend"):
+                if len(margs) == 1:
+                    cnt = _iter_len_z3(margs[0], st, pc, ctx, mod, sid)
+                    if cnt is not None:
+                        slot = 1 if rkind == "bytearray" else mem.list_append_slot_bytes
+                        return _AllocBound(tu + cnt * slot + mem.list_append_overhead_bytes, tl + cnt * (1 if rkind == "bytearray" else mem.list_slot_bytes))
+                return None
+            if attr == "sort" and (rkind == "list" or canon == "list.sort"):
+                if any(kw.arg == "key" for kw in node.keywords) or recv is None:
+                    return None
+                rlen = _expr_result_len_z3(recv, st, pc, ctx, mod, sid)
+                if rlen is None:
+                    return None
+                return _AllocBound(tu + ((rlen + 1) / 2) * mem.list_slot_bytes, tl)
+            if attr == "add" and (rkind == "set" or canon == "set.add"):
+                return _AllocBound(tu + mem.set_entry_bytes + mem.int_bytes, tl)
+            if attr == "setdefault" and (rkind == "dict" or canon == "dict.setdefault"):
+                return _AllocBound(tu + mem.dict_entry_bytes + mem.int_bytes, tl)
+            if attr == "update" and (rkind in ("dict", "set") or canon in ("dict.update", "set.update")):
+                entry_b = mem.dict_entry_bytes if (rkind == "dict" or canon == "dict.update") else mem.set_entry_bytes
+                cnt = z3.IntVal(len(node.keywords))
+                if margs:
+                    al = _iter_len_z3(margs[0], st, pc, ctx, mod, sid)
+                    if al is None:
+                        return None
+                    cnt = cnt + al
+                return _AllocBound(tu + cnt * entry_b, tl)
+            if attr == "symmetric_difference_update" and (rkind == "set" or canon == "set.symmetric_difference_update"):
+                if len(margs) == 1:
+                    al = _iter_len_z3(margs[0], st, pc, ctx, mod, sid)
+                    if al is not None:
+                        return _AllocBound(tu + al * mem.set_entry_bytes, tl)
+                return None
+            if attr == "copy" and recv is not None and not margs and not node.keywords:
+                rlen = _expr_result_len_z3(recv, st, pc, ctx, mod, sid)
+                if rlen is None:
+                    _note(
+                        ReasonCode.MEMORY_UNPROVEN,
+                        f"Cannot bound `{ast.unparse(node)}` copy length on line {node.lineno}.",
+                        node,
+                        "Copy only containers with statically known lengths.",
+                    )
+                    return None
+                if rkind == "dict" or canon == "dict.copy":
+                    add = mem.dict_header_bytes + rlen * mem.dict_entry_bytes
+                    return _AllocBound(tu + add, tl + add)
+                if rkind == "set" or canon == "set.copy":
+                    add = mem.set_header_bytes + rlen * mem.set_entry_bytes
+                    return _AllocBound(tu + add, tl + add)
+                if rkind == "list" or canon == "list.copy":
+                    add = mem.list_header_bytes + rlen * mem.list_slot_bytes
+                    return _AllocBound(tu + add, tl + add)
+                if rkind == "bytearray":
+                    add = _BYTEARRAY_HEADER_BYTES + rlen
+                    return _AllocBound(tu + add, tl + add)
+                return None
+            if canon in ("str.lower", "str.strip", "str.lstrip", "str.rstrip") and recv is not None:
+                rlen = _expr_result_len_z3(recv, st, pc, ctx, mod, sid)
+                if rlen is None:
+                    return None
+                return _AllocBound(tu + mem.str_header_bytes + rlen * mem.str_char_bytes, tl)
+            if canon == "str.upper" and recv is not None:
+                rlen = _expr_result_len_z3(recv, st, pc, ctx, mod, sid)
+                if rlen is None:
+                    return None
+                return _AllocBound(tu + mem.str_header_bytes + 3 * rlen * mem.str_char_bytes, tl)
+            if canon == "str.encode" and recv is not None:
+                rlen = _expr_result_len_z3(recv, st, pc, ctx, mod, sid)
+                if rlen is None:
+                    return None
+                return _AllocBound(tu + mem.bytes_header_bytes + 4 * rlen, tl + mem.bytes_header_bytes + rlen)
+            if canon == "str.split" and recv is not None:
+                rlen = _expr_result_len_z3(recv, st, pc, ctx, mod, sid)
+                if rlen is None:
+                    return None
+                max_parts = rlen + 1
+                add_u = (
+                    mem.list_header_bytes
+                    + max_parts * (mem.list_slot_bytes + mem.str_header_bytes)
+                    + rlen * mem.str_char_bytes
+                )
+                return _AllocBound(tu + add_u, tl + mem.list_header_bytes)
+            if canon == "str.replace" and recv is not None and len(margs) >= 2:
+                rlen = _expr_result_len_z3(recv, st, pc, ctx, mod, sid)
+                new_len = _expr_result_len_z3(margs[1], st, pc, ctx, mod, sid)
+                if rlen is None or new_len is None:
+                    return None
+                # Worst case: replacing empty string inserts `new` at every gap (rlen + 1 times).
+                worst_chars = rlen + (rlen + 1) * new_len
+                return _AllocBound(tu + mem.str_header_bytes + worst_chars * mem.str_char_bytes, tl)
+            if canon in ("str.join", "str.format"):
+                _note(
+                    ReasonCode.MEMORY_UNPROVEN,
+                    f"`{canon}` on line {node.lineno} has data-dependent output size across nested elements.",
+                    node,
+                    "Replace with an explicit bounded allocation or annotate a helper.",
+                )
+                return None
+
+        # Workspace callee (heap + stack allocation accounting).
+        callee_key: str | None = None
+        if ref.local_func_node_id is not None:
+            lfn = mod.functions_by_id.get(ref.local_func_node_id)
+            if lfn is not None:
+                callee_key = callgraph.key_for_function(lfn)
+        elif canon is not None:
+            ck = callgraph.canonical_to_key.get(canon, canon)
+            if ck in callgraph.functions:
+                callee_key = ck
+
+        if callee_key is not None and callee_key in callgraph.functions:
+            callee_fn, callee_mod = callgraph.functions[callee_key]
+            mspecs = callee_fn.get_guarantees(GuaranteeKind.MAX_MEMORY)
+            if mspecs:
+                bound, b_err = bind_call_args_smt(
+                    node, callee_fn, callee_mod, mod, sid, st.env, ctx, pc
+                )
+                if bound is None:
+                    _note(
+                        ReasonCode.MEMORY_UNPROVEN,
+                        f"Could not bind arguments to `{callee_fn.qualname}` on line {node.lineno}: {b_err}.",
+                        node,
+                        "Pass SMT-encodable non-variadic arguments.",
+                    )
+                    return None
+                req_err = verify_callee_requires_at_site(
+                    callee_fn=callee_fn,
+                    callee_mod=callee_mod,
+                    bound=bound,
+                    call_node=node,
+                    call_pc=pc,
+                    ctx=ctx,
+                    caller_fn=fn,
+                    timeout_ms=timeout_ms,
+                )
+                if req_err is not None:
+                    hints.append(req_err)
+                    return None
+                lim_vals: list[Any] = []
+                prev_c, prev_m, prev_f = ctx.caller, ctx.module, ctx.filename
+                ctx.caller, ctx.module, ctx.filename = callee_fn, callee_mod, callee_fn.filename
+                try:
+                    for ms in mspecs:
+                        lv, _ = _encode_memory_limit(callee_fn, ms, bound, ctx, pc)
+                        if lv is not None:
+                            lim_vals.append(_nonneg(lv))
+                finally:
+                    ctx.caller, ctx.module, ctx.filename = prev_c, prev_m, prev_f
+                if not lim_vals:
+                    return None
+                best_lim = lim_vals[0]
+                for lv in lim_vals[1:]:
+                    best_lim = _z3_min(best_lim, lv)
+                return _AllocBound(tu + best_lim, tl)
+
+            if callee_fn.is_private and callee_mod.filename == mod.filename and callee_mod.scope is not None:
+                if callee_key in active:
+                    _note(
+                        ReasonCode.MEMORY_UNPROVEN,
+                        f"Recursive helper call `{callee_fn.qualname}` on line {node.lineno} lacks `@max_memory`.",
+                        node,
+                        f"Annotate `{callee_fn.qualname}` with `@max_memory(...)`.",
+                    )
+                    return None
+                bound, b_err = bind_call_args_smt(
+                    node, callee_fn, callee_mod, mod, sid, st.env, ctx, pc
+                )
+                if bound is None:
+                    _note(
+                        ReasonCode.MEMORY_UNPROVEN,
+                        f"Could not bind arguments to helper `{callee_fn.qualname}` on line {node.lineno}: {b_err}.",
+                        node,
+                        f"Annotate `{callee_fn.qualname}` with `@max_memory(...)` or pass SMT-encodable arguments.",
+                    )
+                    return None
+                req_err = verify_callee_requires_at_site(
+                    callee_fn=callee_fn,
+                    callee_mod=callee_mod,
+                    bound=bound,
+                    call_node=node,
+                    call_pc=pc,
+                    ctx=ctx,
+                    caller_fn=fn,
+                    timeout_ms=timeout_ms,
+                )
+                if req_err is not None:
+                    hints.append(req_err)
+                    return None
+                callee_cfg = lookup_cfg(callee_fn, callee_mod, cfgs, memory_model=mem)
+                if unsupported_cfg_hints(callee_cfg):
+                    hints.extend(unsupported_cfg_hints(callee_cfg))
+                    return None
+                prev_c, prev_m, prev_f = ctx.caller, ctx.module, ctx.filename
+                ctx.caller, ctx.module, ctx.filename = callee_fn, callee_mod, callee_fn.filename
+                try:
+                    sub_b = _compute_function_total_alloc(
+                        fn=callee_fn,
+                        mod=callee_mod,
+                        cfg=callee_cfg,
+                        cfgs=cfgs,
+                        fn_key=callee_key,
+                        param_syms=bound,
+                        pre=pc,
+                        ctx=ctx,
+                        callgraph=callgraph,
+                        stubs=stubs,
+                        timeout_ms=timeout_ms,
+                        bmc_depth=min(bmc_depth, 8),
+                        mem=mem,
+                        hints=hints,
+                        active=active | {callee_key},
+                    )
+                finally:
+                    ctx.caller, ctx.module, ctx.filename = prev_c, prev_m, prev_f
+                if sub_b is None:
+                    return None
+                return _AllocBound(tu + sub_b.upper, tl + sub_b.lower)
+
+            _note(
+                ReasonCode.MISSING_CALLEE_SPEC,
+                f"Callee `{callee_fn.qualname}` called on line {node.lineno} lacks `@max_memory`.",
+                node,
+                f"Annotate `{callee_fn.qualname}` with `@max_memory(bytes=...)`.",
+            )
+            return None
+
+        # External stub lookup.
+        stub = stubs.lookup(canon) if canon is not None else None
+        if stub is not None:
+            mspecs = stub.get(GuaranteeKind.MAX_MEMORY)
+            if mspecs:
+                bound, _ = bind_call_args_smt(
+                    node, stub.function, mod, mod, sid, st.env, ctx, pc
+                )
+                if bound is not None:
+                    vals = []
+                    for ms in mspecs:
+                        lv, _ = _encode_memory_limit(stub.function, ms, bound, ctx, pc)
+                        if lv is not None:
+                            vals.append(_nonneg(lv))
+                    if vals:
+                        best = vals[0]
+                        for lv in vals[1:]:
+                            best = _z3_min(best, lv)
+                        return _AllocBound(tu + best, tl)
+            _note(
+                ReasonCode.MISSING_CALLEE_SPEC,
+                f"Stub `{stub.canonical_name}` called on line {node.lineno} lacks `@max_memory`.",
+                node,
+                f"Add `@max_memory(bytes=...)` to `{stub.canonical_name}` in its `.guarantees.pyi` stub.",
+            )
+            return None
+
+        if ref.kind == "builtin" and canon and normalize_exc_name(canon) in BUILTIN_EXCEPTION_NAMES:
+            return _AllocBound(tu + mem.base_frame_bytes, tl)
+
+        _note(
+            ReasonCode.DYNAMIC_CALL if canon is None else ReasonCode.MISSING_CALLEE_SPEC,
+            f"Unresolved or unstubbed call `{ast.unparse(node)}` on line {node.lineno} has unbounded memory usage.",
+            node,
+            "Annotate the callee or provide a `.guarantees.pyi` stub with `@max_memory`.",
+        )
+        return None
+
+    return _rec(expr)
+
+
+# ---------------------------------------------------------------------------
+# Arbitrary-precision integer and exponential doubling growth detector
+# ---------------------------------------------------------------------------
+
+
+def _is_small_mod_wrapped(expr: ast.expr) -> bool:
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Mod):
+        mc = const_int(expr.right)
+        return mc is not None and 0 < abs(mc) <= _MAX_SAFE_MODULUS
+    return False
+
+
+def _is_shrinking_div(expr: ast.expr) -> bool:
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.FloorDiv):
+        dc = const_int(expr.right)
+        return dc is not None and abs(dc) >= 2
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.RShift):
+        sc = const_int(expr.right)
+        return sc is not None and sc >= 1
+    return False
+
+
+def _const_range_count(loop: ast.stmt, mod: ParsedModule, scope_id: int) -> int | None:
+    if not isinstance(loop, ast.For) or not _is_range_node(loop.iter, mod, scope_id):
+        return None
+    assert isinstance(loop.iter, ast.Call)
+    rargs = loop.iter.args
+    if len(rargs) == 1:
+        hi = const_int(rargs[0])
+        return max(0, hi) if hi is not None else None
+    if len(rargs) == 2:
+        lo = const_int(rargs[0])
+        hi = const_int(rargs[1])
+        return max(0, hi - lo) if (lo is not None and hi is not None) else None
+    if len(rargs) == 3:
+        lo = const_int(rargs[0])
+        hi = const_int(rargs[1])
+        st = const_int(rargs[2])
+        if lo is not None and hi is not None and st is not None and st != 0:
+            return len(range(lo, hi, st))
+    return None
+
+
+def _bigint_hint(fn: ParsedFunction, node: ast.AST, detail: str, mem: MemoryModel) -> Hint:
+    loc = SourceLocation.from_node(fn.filename, node)
+    return Hint(
+        code=ReasonCode.BIGINT_GROWTH_UNBOUNDED,
+        message=f"{detail} at line {loc.line} may grow arbitrary-precision `int` beyond {mem.int_bytes}B.",
+        location=loc,
+        suggestion="Apply a small constant modular bound (e.g. `% M`) or tightly cap exponents/iterations.",
+    )
+
+
+def _find_unbounded_bigint_growth(
+    *,
+    fn: ParsedFunction,
+    mod: ParsedModule,
+    stmts: Sequence[ast.stmt],
+    state: _MemState,
+    path_cond: Any,
+    ctx: EncodeContext,
+    timeout_ms: int,
+    mem: MemoryModel,
+) -> Hint | None:
+    """Detect unbounded arbitrary-precision ``int`` growth in loops and standalone expressions."""
+    z3 = require_z3()
+    fn_sid = id(fn.node)
+
+    def _is_float_expr(e: ast.expr) -> bool:
+        return _infer_kind(e, state, mod, fn_sid) == "float"
+
+    def _exp_is_small(exp_expr: ast.expr, pc: Any) -> bool:
+        ec = const_int(exp_expr)
+        if ec is not None:
+            return ec <= _MAX_SAFE_SHIFT_BITS
+        ev = _encode_int_z3(exp_expr, state.env, ctx, pc)
+        if ev is None:
+            return False
+        s = make_solver(min(timeout_ms, 1_000))
+        for ax in ctx.axioms:
+            s.add(ax)
+        s.add(pc, ev > _MAX_SAFE_SHIFT_BITS)
+        v, _, _ = safe_solver_check(s, z3)
+        return v == z3.unsat
+
+    def _check_non_loop_expr(expr: ast.AST, pc: Any) -> Hint | None:
+        if isinstance(expr, ast.Lambda):
+            return None
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Pow):
+            if not _is_float_expr(expr.left) and not _is_float_expr(expr.right):
+                bc = const_int(expr.left)
+                if bc not in (-1, 0, 1) and not _exp_is_small(expr.right, pc):
+                    return _bigint_hint(fn, expr, f"Exponentiation `{ast.unparse(expr)}`", mem)
+        elif isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.LShift):
+            lc = const_int(expr.left)
+            if lc != 0 and not _exp_is_small(expr.right, pc):
+                return _bigint_hint(fn, expr, f"Left shift `{ast.unparse(expr)}`", mem)
+        elif isinstance(expr, ast.Call) and mod.scope is not None and fn_sid in mod.scope.scopes:
+            ref = mod.scope.resolve_call(expr.func, fn_sid)
+            if not ref.is_shadowed_builtin and ref.canonical == "builtins.pow":
+                if len(expr.args) == 3:
+                    mc = const_int(expr.args[2])
+                    if mc is not None and 0 < abs(mc) <= _MAX_SAFE_MODULUS:
+                        return None
+                    return _bigint_hint(fn, expr, f"Modular `pow` with unbounded modulus `{ast.unparse(expr)}`", mem)
+                if len(expr.args) >= 2 and not _is_float_expr(expr.args[0]) and not _is_float_expr(expr.args[1]):
+                    bc = const_int(expr.args[0])
+                    if bc not in (-1, 0, 1) and not _exp_is_small(expr.args[1], pc):
+                        return _bigint_hint(fn, expr, f"Call `{ast.unparse(expr)}`", mem)
+        for ch in ast.iter_child_nodes(expr):
+            hit = _check_non_loop_expr(ch, pc)
+            if hit is not None:
+                return hit
+        return None
+
+    def _check_loop_cycle(loop: ast.While | ast.For | ast.AsyncFor) -> Hint | None:
+        const_iters = _const_range_count(loop, mod, fn_sid)
+        if const_iters == 0:
+            return None
+
+        # Directed edges: dst -> list of (src, kind, node), where kind in {"copy", "add", "mul", "square"}
+        edges: dict[str, list[tuple[str, str, ast.AST]]] = {}
+
+        def _collect_deps(expr: ast.expr, mult_ctx: bool = False) -> list[tuple[str, str]]:
+            if _is_small_mod_wrapped(expr) or _is_shrinking_div(expr):
+                return []
+            if isinstance(expr, ast.Name):
+                return [(expr.id, "mul" if mult_ctx else "add")]
+            if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, (ast.UAdd, ast.USub, ast.Invert)):
+                return _collect_deps(expr.operand, mult_ctx)
+            if isinstance(expr, ast.BinOp):
+                if isinstance(expr.op, (ast.Add, ast.Sub)):
+                    return _collect_deps(expr.left, mult_ctx) + _collect_deps(expr.right, mult_ctx)
+                if isinstance(expr.op, ast.Mult):
+                    lc = const_int(expr.left)
+                    rc = const_int(expr.right)
+                    if lc in (-1, 0, 1):
+                        return [] if lc == 0 else _collect_deps(expr.right, mult_ctx)
+                    if rc in (-1, 0, 1):
+                        return [] if rc == 0 else _collect_deps(expr.left, mult_ctx)
+                    if lc is not None:
+                        return _collect_deps(expr.right, True)
+                    if rc is not None:
+                        return _collect_deps(expr.left, True)
+                    # Multiplying two variable expressions (e.g. `x * x`, `x * y`) -> super-exponential if cyclic!
+                    ln = load_names(expr.left)
+                    rn = load_names(expr.right)
+                    res: list[tuple[str, str]] = []
+                    for nm in ln:
+                        res.append((nm, "square" if nm in rn else "mul"))
+                    for nm in rn - ln:
+                        res.append((nm, "mul"))
+                    return res
+                if isinstance(expr.op, ast.LShift):
+                    sc = const_int(expr.right)
+                    if sc == 0:
+                        return _collect_deps(expr.left, mult_ctx)
+                    if sc is not None and sc > 0:
+                        return _collect_deps(expr.left, True)
+                    return [(nm, "square") for nm in load_names(expr)]
+                if isinstance(expr.op, ast.Pow):
+                    ec = const_int(expr.right)
+                    if ec in (0, 1):
+                        return [] if ec == 0 else _collect_deps(expr.left, mult_ctx)
+                    return [(nm, "square") for nm in load_names(expr)]
+            if isinstance(expr, ast.Call) and mod.scope is not None and fn_sid in mod.scope.scopes:
+                ref = mod.scope.resolve_call(expr.func, fn_sid)
+                if not ref.is_shadowed_builtin and ref.canonical == "builtins.pow":
+                    if len(expr.args) == 3:
+                        mc = const_int(expr.args[2])
+                        if mc is not None and 0 < abs(mc) <= _MAX_SAFE_MODULUS:
+                            return []
+                    if len(expr.args) >= 2:
+                        ec = const_int(expr.args[1])
+                        if ec in (0, 1):
+                            return [] if ec == 0 else _collect_deps(expr.args[0], mult_ctx)
+                        return [(nm, "square") for nm in load_names(expr.args[0]) | load_names(expr.args[1])]
+            if isinstance(expr, ast.IfExp):
+                return _collect_deps(expr.body, mult_ctx) + _collect_deps(expr.orelse, mult_ctx)
+            if isinstance(expr, ast.NamedExpr):
+                return _collect_deps(expr.value, mult_ctx)
+            return []
+
+        def _record_assign(tname: str, val: ast.expr, node: ast.AST) -> None:
+            tk = state.types.get(tname) or _infer_kind(val, state, mod, fn_sid)
+            if tk == "float":
+                return
+            if tk in _SEQ_KINDS:
+                # Sequence doubling (`s += s`, `s = s + s`, `s *= 2`) handled by `_prepare_loop_mem_state` too,
+                # and checking here ensures no silent pass on dead-alloc paths.
+                return
+            deps = _collect_deps(val)
+            if not deps:
+                return
+            counts: dict[str, int] = {}
+            max_kind: dict[str, str] = {}
+            rank = {"add": 0, "mul": 1, "square": 2}
+            for src, dk in deps:
+                counts[src] = counts.get(src, 0) + 1
+                if src not in max_kind or rank[dk] > rank[max_kind[src]]:
+                    max_kind[src] = dk
+            for src, cnt in counts.items():
+                dk = max_kind[src]
+                if cnt >= 2 and dk == "add":
+                    dk = "mul"  # e.g. `x = y + y` or `x += x` doubles!
+                edges.setdefault(tname, []).append((src, dk, node))
+
+        for sub in iter_body_nodes(loop.body):
+            if isinstance(sub, ast.AugAssign) and isinstance(sub.target, ast.Name):
+                synth = ast.BinOp(
+                    left=ast.Name(id=sub.target.id, ctx=ast.Load()), op=sub.op, right=sub.value
+                )
+                _record_assign(sub.target.id, synth, sub)
+            elif isinstance(sub, ast.Assign):
+                for tgt in sub.targets:
+                    if isinstance(tgt, ast.Name):
+                        _record_assign(tgt.id, sub.value, sub)
+                    elif (
+                        isinstance(tgt, (ast.Tuple, ast.List))
+                        and isinstance(sub.value, (ast.Tuple, ast.List))
+                        and len(tgt.elts) == len(sub.value.elts)
+                    ):
+                        for te, ve in zip(tgt.elts, sub.value.elts):
+                            if isinstance(te, ast.Name):
+                                _record_assign(te.id, ve, sub)
+            elif isinstance(sub, ast.AnnAssign) and isinstance(sub.target, ast.Name) and sub.value is not None:
+                _record_assign(sub.target.id, sub.value, sub)
+            elif isinstance(sub, ast.NamedExpr):
+                _record_assign(sub.target.id, sub.value, sub)
+
+        # Find every node participating in a directed cycle (`dst <- src`).
+        def _can_reach(start: str, goal: str) -> bool:
+            seen: set[str] = set()
+            stack = [src for src, _, _ in edges.get(start, ())]
+            while stack:
+                cur_n = stack.pop()
+                if cur_n == goal:
+                    return True
+                if cur_n in seen:
+                    continue
+                seen.add(cur_n)
+                stack.extend(s for s, _, _ in edges.get(cur_n, ()))
+            return False
+
+        cyclic_nodes = {v for v in edges if _can_reach(v, v)}
+        for dst in sorted(cyclic_nodes):
+            cyc_preds: list[tuple[str, str, ast.AST]] = [
+                (src, dk, nd) for src, dk, nd in edges.get(dst, ()) if src in cyclic_nodes and _can_reach(src, dst)
+            ]
+            for _, dk, nd in cyc_preds:
+                if dk == "square":
+                    if const_iters is None or const_iters > 3:
+                        return _bigint_hint(
+                            fn,
+                            nd,
+                            f"Super-exponential integer squaring/power inside loop (`{ast.unparse(nd)}`)",
+                            mem,
+                        )
+                elif dk == "mul":
+                    if const_iters is None or const_iters > 16:
+                        return _bigint_hint(
+                            fn,
+                            nd,
+                            f"Multiplicative/doubling integer growth inside loop (`{ast.unparse(nd)}`)",
+                            mem,
+                        )
+            # Multiple distinct cyclic additive predecessors (e.g. Fibonacci `a, b = b, a + b`) grow exponentially!
+            distinct_add_srcs = {src for src, _, _ in cyc_preds}
+            if len(distinct_add_srcs) >= 2 and (const_iters is None or const_iters > 16):
+                first_nd = cyc_preds[0][2]
+                return _bigint_hint(
+                    fn,
+                    first_nd,
+                    f"Exponential multi-variable recurrence inside loop (`{ast.unparse(first_nd)}`)",
+                    mem,
+                )
+        return None
+
+    def _walk_stmts(seq: Sequence[ast.stmt], pc: Any) -> Hint | None:
+        for stmt in seq:
+            if isinstance(stmt, ast.If):
+                hit = _check_non_loop_expr(stmt.test, pc)
+                if hit is not None:
+                    return hit
+                unsup_b = len(ctx.unsupported)
+                tsv = encode_expr(stmt.test, state.env, ctx, pc, record_checks=False)
+                ok = tsv is not None and len(ctx.unsupported) == unsup_b
+                del ctx.unsupported[unsup_b:]
+                cb = truthy_bool(tsv) if (ok and tsv is not None) else None
+                if cb is not None:
+                    t_pc = conjoin(pc, cb)
+                    f_pc = conjoin(pc, z3.Not(cb))
+                    if _is_sat_under(ctx.axioms, t_pc, timeout_ms):
+                        hit = _walk_stmts(stmt.body, t_pc)
+                        if hit is not None:
+                            return hit
+                    if _is_sat_under(ctx.axioms, f_pc, timeout_ms):
+                        hit = _walk_stmts(stmt.orelse, f_pc)
+                        if hit is not None:
+                            return hit
+                else:
+                    hit = _walk_stmts(stmt.body, pc) or _walk_stmts(stmt.orelse, pc)
+                    if hit is not None:
+                        return hit
+            elif isinstance(stmt, (ast.While, ast.For, ast.AsyncFor)):
+                hdr_expr = stmt.test if isinstance(stmt, ast.While) else stmt.iter
+                hit = _check_non_loop_expr(hdr_expr, pc)
+                if hit is not None:
+                    return hit
+                hit = _check_loop_cycle(stmt)
+                if hit is not None:
+                    return hit
+                hit = _walk_stmts(stmt.body, pc) or _walk_stmts(stmt.orelse, pc)
+                if hit is not None:
+                    return hit
+            elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+                for item in stmt.items:
+                    hit = _check_non_loop_expr(item.context_expr, pc)
+                    if hit is not None:
+                        return hit
+                hit = _walk_stmts(stmt.body, pc)
+                if hit is not None:
+                    return hit
+            elif isinstance(stmt, (ast.Try, ast.TryStar)):
+                hit = _walk_stmts(stmt.body, pc)
+                if hit is not None:
+                    return hit
+                for h in stmt.handlers:
+                    hit = _walk_stmts(h.body, pc)
+                    if hit is not None:
+                        return hit
+                hit = _walk_stmts(stmt.orelse, pc) or _walk_stmts(stmt.finalbody, pc)
+                if hit is not None:
+                    return hit
+            elif isinstance(stmt, ast.Match):
+                hit = _check_non_loop_expr(stmt.subject, pc)
+                if hit is not None:
+                    return hit
+                for case in stmt.cases:
+                    if case.guard is not None:
+                        hit = _check_non_loop_expr(case.guard, pc)
+                        if hit is not None:
+                            return hit
+                    hit = _walk_stmts(case.body, pc)
+                    if hit is not None:
+                        return hit
+            elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            elif isinstance(stmt, (ast.Return, ast.Raise)):
+                for ch in ast.iter_child_nodes(stmt):
+                    hit = _check_non_loop_expr(ch, pc)
+                    if hit is not None:
+                        return hit
+                return None
+            else:
+                for ch in ast.iter_child_nodes(stmt):
+                    hit = _check_non_loop_expr(ch, pc)
+                    if hit is not None:
+                        return hit
+        return None
+
+    return _walk_stmts(stmts, path_cond)
+
+
+def _find_recursive_bigint_growth(
+    *,
+    fn: ParsedFunction,
+    mod: ParsedModule,
+    rec_call_ids: frozenset[int],
+    guarded_recs: Sequence[Any],
+    depth_const: int | None,
+    mem: MemoryModel,
+) -> Hint | None:
+    """Detect multiplicative/doubling integer growth across recursive returns or arguments."""
+    del mod
+    if depth_const is not None and depth_const <= 3:
+        return None
+    ret_t = flatten_optional_type(parse_type_annotation(fn.node.returns))
+    is_float_ret = isinstance(ret_t, FloatType)
+
+    def _rec_count(e: ast.AST) -> int:
+        return sum(1 for n in ast.walk(e) if isinstance(n, ast.Call) and id(n) in rec_call_ids)
+
+    # 1. Check recursive return expressions (`return n * f(n - 1)`, `return 2 * f(n - 1)`, `return f(n-1) + f(n-2)`).
+    if not is_float_ret:
+        for node in iter_body_nodes(fn.node.body):
+            if isinstance(node, ast.Return) and node.value is not None and not _is_small_mod_wrapped(node.value):
+                for sub in ast.walk(node.value):
+                    if isinstance(sub, ast.BinOp) and _is_small_mod_wrapped(sub):
+                        continue
+                    if isinstance(sub, ast.BinOp) and isinstance(sub.op, (ast.Mult, ast.LShift, ast.Pow)):
+                        if _rec_count(sub) >= 1:
+                            lc = const_int(sub.left)
+                            rc = const_int(sub.right)
+                            if isinstance(sub.op, ast.Mult) and (lc in (-1, 0, 1) or rc in (-1, 0, 1)):
+                                continue
+                            is_sq = _rec_count(sub.left) >= 1 and _rec_count(sub.right) >= 1
+                            if is_sq or depth_const is None or depth_const > 16:
+                                return _bigint_hint(
+                                    fn,
+                                    node,
+                                    f"Multiplicative integer growth in recursive return `{ast.unparse(node.value)}`",
+                                    mem,
+                                )
+                    elif isinstance(sub, ast.BinOp) and isinstance(sub.op, ast.Add):
+                        if _rec_count(sub.left) >= 1 and _rec_count(sub.right) >= 1:
+                            if depth_const is None or depth_const > 16:
+                                return _bigint_hint(
+                                    fn,
+                                    node,
+                                    f"Exponential additive growth across recursive calls `{ast.unparse(node.value)}`",
+                                    mem,
+                                )
+
+    # 2. Check recursive accumulator arguments (`f(n - 1, acc * 2)`, `f(n - 1, acc + acc)`).
+    int_params = {
+        a.arg
+        for a in explicit_param_nodes(fn)
+        if isinstance(flatten_optional_type(parse_type_annotation(a.annotation)), IntType)
+    }
+    param_order = [a.arg for a in explicit_param_nodes(fn)]
+    for gc in guarded_recs:
+        cnode: ast.Call = gc.call_node
+        pairs: list[tuple[str, ast.expr]] = [
+            (param_order[i], a) for i, a in enumerate(cnode.args) if i < len(param_order)
+        ]
+        pairs.extend((kw.arg, kw.value) for kw in cnode.keywords if kw.arg is not None)
+        for pname, aexpr in pairs:
+            if pname not in int_params or _is_small_mod_wrapped(aexpr):
+                continue
+            if isinstance(aexpr, ast.BinOp) and isinstance(aexpr.op, (ast.Mult, ast.LShift, ast.Pow)):
+                if pname in load_names(aexpr):
+                    lc = const_int(aexpr.left)
+                    rc = const_int(aexpr.right)
+                    if isinstance(aexpr.op, ast.Mult) and (lc in (-1, 0, 1) or rc in (-1, 0, 1)):
+                        continue
+                    is_sq = isinstance(aexpr.op, ast.Pow) or (
+                        pname in load_names(aexpr.left) and pname in load_names(aexpr.right)
+                    )
+                    if is_sq or depth_const is None or depth_const > 16:
+                        return _bigint_hint(
+                            fn,
+                            cnode,
+                            f"Multiplicative growth of parameter `{pname}` in recursive call `{ast.unparse(cnode)}`",
+                            mem,
+                        )
+            elif isinstance(aexpr, ast.BinOp) and isinstance(aexpr.op, ast.Add):
+                if pname in load_names(aexpr.left) and pname in load_names(aexpr.right):
+                    if depth_const is None or depth_const > 16:
+                        return _bigint_hint(
+                            fn,
+                            cnode,
+                            f"Doubling of parameter `{pname}` in recursive call `{ast.unparse(cnode)}`",
+                            mem,
+                        )
+    return None

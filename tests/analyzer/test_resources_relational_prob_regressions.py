@@ -1,0 +1,2077 @@
+"""Behavioral regression suite for termination, complexity, memory, relational, probabilistic, and enum coverage."""
+
+from __future__ import annotations
+
+import pathlib
+import re
+from unittest.mock import patch
+
+import pytest
+
+from guarantees.analyzer import AnalyzerConfig, Outcome, ProofBasis, ReasonCode, analyze_source
+from guarantees.analyzer.backends import smt_expr
+from guarantees.analyzer.backends.ir_interpreter import StepLimitExceededError, run_safe_sample
+from guarantees.analyzer.callgraph import CallGraph
+from guarantees.analyzer.lowering import lower_to_ssa
+from guarantees.analyzer.parser import parse_source
+from guarantees.analyzer.results import MissingBackendError
+from guarantees.analyzer.stubs import StubRegistry
+from guarantees.specs import DEFAULT_SPRT_DELTA
+from tests.conftest import find_check
+
+
+@pytest.mark.parametrize(
+    ("fn_name", "src", "outcome", "basis", "reason"),
+    [
+        (
+            "nested_loop_entry_env_isolated",
+            """
+from guarantees import terminates, requires
+
+@requires(lambda n: n >= 0)
+@terminates
+def nested_loop_entry_env_isolated(n: int) -> int:
+    i = n
+    while i > 0:
+        # decreases: i
+        # invariant: i >= 0
+        j = i
+        while j > 0:
+            # decreases: j
+            # invariant: j >= 0
+            j -= 1
+        j = -999
+        i -= 1
+    return i
+""",
+            Outcome.VERIFIED,
+            ProofBasis.DEDUCTIVE_SMT,
+            None,
+        ),
+        (
+            "unencodable_rhs_in_while_fails_closed",
+            """
+from guarantees import terminates
+
+@terminates
+def unencodable_rhs_in_while_fails_closed(n: int) -> int:
+    while n > 0:
+        # decreases: n
+        n = hash(n)
+    return n
+""",
+            Outcome.INCONCLUSIVE,
+            ProofBasis.UNPROVEN_SUBSET,
+            ReasonCode.NON_DECREASING_RANK,
+        ),
+        (
+            "while_invariant_bad_initiation",
+            """
+from guarantees import terminates
+
+@terminates
+def while_invariant_bad_initiation(n: int) -> int:
+    k = -1
+    while n > 0:
+        # invariant: k >= 0
+        # decreases: n
+        n -= 1
+    return k
+""",
+            Outcome.INCONCLUSIVE,
+            ProofBasis.UNPROVEN_SUBSET,
+            ReasonCode.INVALID_INVARIANT,
+        ),
+        (
+            "while_invariant_bad_preservation",
+            """
+from guarantees import terminates
+
+@terminates
+def while_invariant_bad_preservation(n: int) -> int:
+    k = 1
+    while n > 0:
+        # invariant: k == 1
+        # decreases: n
+        k = 2
+        n -= k
+    return k
+""",
+            Outcome.INCONCLUSIVE,
+            ProofBasis.UNPROVEN_SUBSET,
+            ReasonCode.WEAK_INVARIANT,
+        ),
+        (
+            "aliased_container_append_in_while_rank",
+            """
+from guarantees import terminates
+
+@terminates
+def aliased_container_append_in_while_rank(arr: list[int]) -> int:
+    b = arr
+    while len(arr) > 0:
+        # decreases: len(arr)
+        b.append(1)
+    return 0
+""",
+            Outcome.INCONCLUSIVE,
+            ProofBasis.UNPROVEN_SUBSET,
+            ReasonCode.ALIASING_UNSUPPORTED,
+        ),
+        (
+            "rec_hidden_in_try",
+            """
+from guarantees import terminates
+
+@terminates
+def rec_hidden_in_try(n: int) -> int:
+    # decreases: n
+    if n <= 0:
+        return 0
+    try:
+        return rec_hidden_in_try(n + 1)
+    except ValueError:
+        return 0
+""",
+            Outcome.INCONCLUSIVE,
+            ProofBasis.UNPROVEN_SUBSET,
+            ReasonCode.NON_DECREASING_RANK,
+        ),
+        (
+            "rec_hidden_in_for",
+            """
+from guarantees import terminates
+
+@terminates
+def rec_hidden_in_for(n: int) -> int:
+    # decreases: n
+    if n <= 0:
+        return 0
+    for i in range(1):
+        rec_hidden_in_for(n + 1)
+    return 0
+""",
+            Outcome.INCONCLUSIVE,
+            ProofBasis.UNPROVEN_SUBSET,
+            ReasonCode.NON_DECREASING_RANK,
+        ),
+        (
+            "rec_hidden_in_augassign",
+            """
+from guarantees import terminates
+
+@terminates
+def rec_hidden_in_augassign(n: int) -> int:
+    # decreases: n
+    if n <= 0:
+        return 0
+    acc = 0
+    acc += rec_hidden_in_augassign(n + 1)
+    return acc
+""",
+            Outcome.INCONCLUSIVE,
+            ProofBasis.UNPROVEN_SUBSET,
+            ReasonCode.NON_DECREASING_RANK,
+        ),
+        (
+            "rec_hidden_in_ifexp",
+            """
+from guarantees import terminates
+
+@terminates
+def rec_hidden_in_ifexp(n: int) -> int:
+    # decreases: n
+    return 0 if n <= 0 else rec_hidden_in_ifexp(n + 1)
+""",
+            Outcome.INCONCLUSIVE,
+            ProofBasis.UNPROVEN_SUBSET,
+            ReasonCode.NON_DECREASING_RANK,
+        ),
+        (
+            "rec_hidden_in_short_circuit_boolop",
+            """
+from guarantees import terminates
+
+@terminates
+def rec_hidden_in_short_circuit_boolop(n: int) -> bool:
+    # decreases: n
+    return n > 0 and rec_hidden_in_short_circuit_boolop(n + 1)
+""",
+            Outcome.INCONCLUSIVE,
+            ProofBasis.UNPROVEN_SUBSET,
+            ReasonCode.NON_DECREASING_RANK,
+        ),
+        (
+            "rec_violates_self_requires",
+            """
+from guarantees import terminates, requires
+
+@requires(lambda n: n >= 0)
+@terminates
+def rec_violates_self_requires(n: int) -> int:
+    # decreases: n
+    if n == 0:
+        return 0
+    return rec_violates_self_requires(n - 2)
+""",
+            Outcome.INCONCLUSIVE,
+            ProofBasis.UNPROVEN_SUBSET,
+            ReasonCode.CALLEE_PRECONDITION_FAILED,
+        ),
+        (
+            "mutual_scc_peer_infinite",
+            """
+from guarantees import terminates
+
+def _peer_inf(n: int) -> int:
+    while True:
+        pass
+    return mutual_scc_peer_infinite(n - 1)
+
+@terminates
+def mutual_scc_peer_infinite(n: int) -> int:
+    # decreases: n
+    if n <= 0:
+        return 0
+    return _peer_inf(n)
+""",
+            Outcome.INCONCLUSIVE,
+            ProofBasis.UNPROVEN_SUBSET,
+            ReasonCode.MISSING_DECREASES,
+        ),
+        (
+            "iter_mutated_via_slice_assign",
+            """
+from guarantees import terminates
+
+@terminates
+def iter_mutated_via_slice_assign(arr: list[int]) -> int:
+    for x in arr:
+        arr[0:1] = [x, x]
+    return len(arr)
+""",
+            Outcome.INCONCLUSIVE,
+            ProofBasis.UNPROVEN_SUBSET,
+            ReasonCode.MUTATED_ITERABLE,
+        ),
+        (
+            "iter_mutated_via_unbound_list_append",
+            """
+from guarantees import terminates
+
+@terminates
+def iter_mutated_via_unbound_list_append(arr: list[int]) -> int:
+    for x in arr:
+        list.append(arr, x)
+    return len(arr)
+""",
+            Outcome.REFUTED,
+            ProofBasis.COUNTEREXAMPLE_STATIC,
+            ReasonCode.MUTATED_ITERABLE,
+        ),
+        (
+            "iter_mutated_via_long_alias_chain",
+            """
+from guarantees import terminates
+
+@terminates
+def iter_mutated_via_long_alias_chain(arr: list[int]) -> int:
+    a1 = arr
+    a2 = a1
+    a3 = a2
+    a4 = a3
+    for x in arr:
+        a4.append(x)
+    return len(arr)
+""",
+            Outcome.REFUTED,
+            ProofBasis.COUNTEREXAMPLE_STATIC,
+            ReasonCode.MUTATED_ITERABLE,
+        ),
+        (
+            "iter_snapshot_list_copy_safe",
+            """
+from guarantees import terminates
+
+@terminates
+def iter_snapshot_list_copy_safe(arr: list[int]) -> int:
+    for x in list(arr):
+        arr.append(x)
+    return len(arr)
+""",
+            Outcome.VERIFIED,
+            ProofBasis.DEDUCTIVE_SMT,
+            None,
+        ),
+        (
+            "iter_live_reversed_mutated_not_verified",
+            """
+from guarantees import terminates
+
+@terminates
+def iter_live_reversed_mutated_not_verified(arr: list[int]) -> int:
+    for x in reversed(arr):
+        arr.append(x)
+    return len(arr)
+""",
+            Outcome.INCONCLUSIVE,
+            ProofBasis.UNPROVEN_SUBSET,
+            ReasonCode.MUTATED_ITERABLE,
+        ),
+        (
+            "fact_missing_decreases_is_inconclusive",
+            """
+from guarantees import terminates, requires
+
+@requires(lambda n: n >= 0)
+@terminates
+def fact_missing_decreases_is_inconclusive(n: int) -> int:
+    if n <= 1:
+        return 1
+    return n * fact_missing_decreases_is_inconclusive(n - 1)
+""",
+            Outcome.INCONCLUSIVE,
+            ProofBasis.UNPROVEN_SUBSET,
+            ReasonCode.MISSING_DECREASES,
+        ),
+        (
+            "invalid_candidate_decreases_is_inconclusive",
+            """
+from guarantees import terminates
+
+@terminates
+def invalid_candidate_decreases_is_inconclusive(n: int) -> int:
+    while n > 0:
+        # decreases: 10
+        n -= 1
+    return n
+""",
+            Outcome.INCONCLUSIVE,
+            ProofBasis.UNPROVEN_SUBSET,
+            ReasonCode.NON_DECREASING_RANK,
+        ),
+        (
+            "unreachable_while_true_not_refuted",
+            """
+from guarantees import terminates, requires
+
+@requires(lambda x: x > 0)
+@terminates
+def unreachable_while_true_not_refuted(x: int) -> int:
+    if x < 0:
+        while True:
+            pass
+    return x
+""",
+            Outcome.VERIFIED,
+            ProofBasis.DEDUCTIVE_SMT,
+            None,
+        ),
+        (
+            "multiple_decreases_comments_flagged",
+            """
+from guarantees import terminates
+
+@terminates
+def multiple_decreases_comments_flagged(n: int) -> int:
+    while n > 0:
+        # decreases: n
+        # decreases: n + 1
+        n -= 1
+    return n
+""",
+            Outcome.INCONCLUSIVE,
+            ProofBasis.UNPROVEN_SUBSET,
+            ReasonCode.INVALID_ANNOTATION_COMMENT,
+        ),
+        (
+            "recursive_kwargs_and_defaults_ok",
+            """
+from guarantees import terminates, requires
+
+@requires(lambda n: n >= 0)
+@terminates
+def recursive_kwargs_and_defaults_ok(n: int, step: int = 1) -> int:
+    # decreases: n
+    if n <= 0:
+        return 0
+    return recursive_kwargs_and_defaults_ok(n=n - 1)
+""",
+            Outcome.VERIFIED,
+            ProofBasis.DEDUCTIVE_SMT,
+            None,
+        ),
+    ],
+)
+def test_termination_regressions(
+    fn_name: str,
+    src: str,
+    outcome: Outcome,
+    basis: ProofBasis,
+    reason: ReasonCode | None,
+) -> None:
+    res = find_check(analyze_source(src, filename="term_case.py"), "terminates", function=fn_name)
+    assert res.outcome is outcome
+    assert res.proof_basis is basis
+    assert res.reason_code is reason
+    assert res.location.file == "term_case.py"
+
+
+@pytest.mark.parametrize(
+    ("fn_name", "src", "outcome", "basis", "reason", "expected_upper"),
+    [
+        (
+            "inner_unannotated_while_fails_closed",
+            """
+from guarantees import complexity, O
+
+@complexity(O("n"))
+def inner_unannotated_while_fails_closed(n: int) -> int:
+    total = 0
+    for i in range(n):
+        j = i
+        while j > 0:
+            j -= 1
+            total += 1
+    return total
+""",
+            Outcome.INCONCLUSIVE,
+            ProofBasis.UNPROVEN_SUBSET,
+            ReasonCode.MISSING_DECREASES,
+            None,
+        ),
+        (
+            "range_exp_not_linear",
+            """
+from guarantees import complexity, O
+
+@complexity(O("n"))
+def range_exp_not_linear(n: int) -> int:
+    s = 0
+    for i in range(2 ** n):
+        s += i
+    return s
+""",
+            Outcome.INCONCLUSIVE,
+            ProofBasis.UNPROVEN_SUBSET,
+            ReasonCode.COMPLEXITY_UNPROVEN,
+            None,
+        ),
+        (
+            "range_abs_not_constant",
+            """
+from guarantees import complexity, O
+
+@complexity(O("1"))
+def range_abs_not_constant(n: int) -> int:
+    s = 0
+    for i in range(abs(n)):
+        s += i
+    return s
+""",
+            Outcome.INCONCLUSIVE,
+            ProofBasis.UNPROVEN_SUBSET,
+            ReasonCode.COMPLEXITY_UNPROVEN,
+            "O(n)",
+        ),
+        (
+            "reassigned_n_squared_loop",
+            """
+from guarantees import complexity, O
+
+@complexity(O("n"))
+def reassigned_n_squared_loop(n: int) -> int:
+    n = n * n
+    s = 0
+    for i in range(n):
+        s += i
+    return s
+""",
+            Outcome.INCONCLUSIVE,
+            ProofBasis.UNPROVEN_SUBSET,
+            ReasonCode.COMPLEXITY_UNPROVEN,
+            "O(n^2)",
+        ),
+        (
+            "list_insert_zero_in_loop_quadratic",
+            """
+from guarantees import complexity, O
+
+@complexity(O("n"))
+def list_insert_zero_in_loop_quadratic(n: int) -> list[int]:
+    arr = []
+    for i in range(n):
+        arr.insert(0, i)
+    return arr
+""",
+            Outcome.INCONCLUSIVE,
+            ProofBasis.UNPROVEN_SUBSET,
+            ReasonCode.COMPLEXITY_UNPROVEN,
+            "O(n^2)",
+        ),
+        (
+            "list_insert_zero_in_loop_verified_n2",
+            """
+from guarantees import complexity, O
+
+@complexity(O("n^2"))
+def list_insert_zero_in_loop_verified_n2(n: int) -> list[int]:
+    arr = []
+    for i in range(n):
+        arr.insert(0, i)
+    return arr
+""",
+            Outcome.VERIFIED,
+            ProofBasis.DEDUCTIVE_SMT,
+            None,
+            "O(n^2)",
+        ),
+        (
+            "list_comp_sorted_n2_log_n",
+            """
+from guarantees import complexity, O
+
+@complexity(O("n^2 log n"))
+def list_comp_sorted_n2_log_n(arr: list[int]) -> list[list[int]]:
+    return [sorted(arr) for _ in arr]
+""",
+            Outcome.VERIFIED,
+            ProofBasis.DEDUCTIVE_SMT,
+            None,
+            None,
+        ),
+        (
+            "list_comp_sorted_not_n2",
+            """
+from guarantees import complexity, O
+
+@complexity(O("n^2"))
+def list_comp_sorted_not_n2(arr: list[int]) -> list[list[int]]:
+    return [sorted(arr) for _ in arr]
+""",
+            Outcome.REFUTED,
+            ProofBasis.COUNTEREXAMPLE_STATIC,
+            ReasonCode.COMPLEXITY_EXCEEDED,
+            None,
+        ),
+        (
+            "str_concat_in_loop_quadratic",
+            """
+from guarantees import complexity, O
+
+@complexity(O("n"))
+def str_concat_in_loop_quadratic(n: int) -> str:
+    s = ""
+    for _ in range(n):
+        s += "a"
+    return s
+""",
+            Outcome.INCONCLUSIVE,
+            ProofBasis.UNPROVEN_SUBSET,
+            ReasonCode.COMPLEXITY_UNPROVEN,
+            "O(n^2)",
+        ),
+        (
+            "callee_linear_of_n_squared",
+            """
+from guarantees import complexity, O
+
+@complexity(O("n"))
+def linear_fn(m: int) -> int:
+    s = 0
+    for i in range(m):
+        s += i
+    return s
+
+@complexity(O("n"))
+def callee_linear_of_n_squared(n: int) -> int:
+    return linear_fn(n * n)
+""",
+            Outcome.INCONCLUSIVE,
+            ProofBasis.UNPROVEN_SUBSET,
+            ReasonCode.COMPLEXITY_UNPROVEN,
+            "O(n^2)",
+        ),
+        (
+            "del_arr_zero_in_loop_quadratic",
+            """
+from guarantees import complexity, O
+
+@complexity(O("n"))
+def del_arr_zero_in_loop_quadratic(arr: list[int]) -> int:
+    local = list(arr)
+    for _ in range(len(arr)):
+        del local[0]
+    return len(local)
+""",
+            Outcome.INCONCLUSIVE,
+            ProofBasis.UNPROVEN_SUBSET,
+            ReasonCode.COMPLEXITY_UNPROVEN,
+            None,
+        ),
+        (
+            "list_pop_end_is_constant",
+            """
+from guarantees import complexity, O
+
+@complexity(O("1"))
+def list_pop_end_is_constant(arr: list[int]) -> int:
+    return arr.pop()
+""",
+            Outcome.VERIFIED,
+            ProofBasis.DEDUCTIVE_SMT,
+            None,
+            "O(1)",
+        ),
+        (
+            "list_pop_zero_is_linear",
+            """
+from guarantees import complexity, O
+
+@complexity(O("1"))
+def list_pop_zero_is_linear(arr: list[int]) -> int:
+    return arr.pop(0)
+""",
+            Outcome.INCONCLUSIVE,
+            ProofBasis.UNPROVEN_SUBSET,
+            ReasonCode.COMPLEXITY_UNPROVEN,
+            "O(arr)",
+        ),
+        (
+            "str_replace_self_is_quadratic",
+            """
+from guarantees import complexity, O
+
+@complexity(O("n"))
+def str_replace_self_is_quadratic(s: str) -> str:
+    return s.replace("a", s)
+""",
+            Outcome.INCONCLUSIVE,
+            ProofBasis.UNPROVEN_SUBSET,
+            ReasonCode.COMPLEXITY_UNPROVEN,
+            "O(n^2)",
+        ),
+        (
+            "mutually_recursive_private_helpers_no_crash",
+            """
+from guarantees import complexity, O
+
+def _ping(n: int) -> int:
+    if n <= 0:
+        return 0
+    return _pong(n - 1)
+
+def _pong(n: int) -> int:
+    if n <= 0:
+        return 0
+    return _ping(n - 1)
+
+@complexity(O("n"))
+def mutually_recursive_private_helpers_no_crash(n: int) -> int:
+    return _ping(n)
+""",
+            Outcome.INCONCLUSIVE,
+            ProofBasis.UNPROVEN_SUBSET,
+            ReasonCode.COMPLEXITY_UNPROVEN,
+            None,
+        ),
+        (
+            "bounded_requires_not_falsely_refuted",
+            """
+from guarantees import complexity, requires, O
+
+@requires(lambda n: n <= 5)
+@complexity(O("1"))
+def bounded_requires_not_falsely_refuted(n: int) -> int:
+    s = 0
+    for i in range(n):
+        s += i
+    return s
+""",
+            Outcome.INCONCLUSIVE,
+            ProofBasis.UNPROVEN_SUBSET,
+            ReasonCode.COMPLEXITY_UNPROVEN,
+            "O(n)",
+        ),
+        (
+            "empty_negative_step_range_not_refuted",
+            """
+from guarantees import complexity, requires, O
+
+@requires(lambda n: n >= 0)
+@complexity(O("1"))
+def empty_negative_step_range_not_refuted(n: int) -> int:
+    s = 0
+    for i in range(0, n, -1):
+        s += i
+    return s
+""",
+            Outcome.INCONCLUSIVE,
+            ProofBasis.UNPROVEN_SUBSET,
+            ReasonCode.COMPLEXITY_UNPROVEN,
+            "O(n)",
+        ),
+        (
+            "fib_not_falsely_refuted_against_1_7_pow_n",
+            """
+from guarantees import complexity, requires, O
+
+@requires(lambda n: n >= 0)
+@complexity(O("1.7^n"))
+def fib_not_falsely_refuted_against_1_7_pow_n(n: int) -> int:
+    # decreases: n
+    if n <= 1:
+        return n
+    return fib_not_falsely_refuted_against_1_7_pow_n(n - 1) + fib_not_falsely_refuted_against_1_7_pow_n(n - 2)
+""",
+            Outcome.INCONCLUSIVE,
+            ProofBasis.UNPROVEN_SUBSET,
+            ReasonCode.COMPLEXITY_UNPROVEN,
+            None,
+        ),
+        (
+            "ambiguous_multi_param_n_rejected",
+            """
+from guarantees import complexity, O
+
+@complexity(O("n"))
+def ambiguous_multi_param_n_rejected(xs: list[int], ys: list[int]) -> int:
+    s = 0
+    for x in xs:
+        s += x
+    return s
+""",
+            Outcome.INCONCLUSIVE,
+            ProofBasis.UNPROVEN_SUBSET,
+            ReasonCode.COMPLEXITY_UNPROVEN,
+            None,
+        ),
+        (
+            "stacked_callee_complexity_uses_strictest",
+            """
+from guarantees import complexity, O
+
+@complexity(O("n^2"))
+@complexity(O("n"))
+def dual_annotated(n: int) -> int:
+    s = 0
+    for i in range(n):
+        s += i
+    return s
+
+@complexity(O("n"))
+def stacked_callee_complexity_uses_strictest(n: int) -> int:
+    return dual_annotated(n)
+""",
+            Outcome.VERIFIED,
+            ProofBasis.DEDUCTIVE_SMT,
+            None,
+            None,
+        ),
+    ],
+)
+def test_complexity_regressions(
+    fn_name: str,
+    src: str,
+    outcome: Outcome,
+    basis: ProofBasis,
+    reason: ReasonCode | None,
+    expected_upper: str | None,
+) -> None:
+    res = find_check(analyze_source(src), "complexity", function=fn_name)
+    assert res.outcome is outcome
+    assert res.proof_basis is basis
+    assert res.reason_code is reason
+    if expected_upper is not None:
+        assert res.details["inferred_upper"] == expected_upper
+
+
+def test_complexity_refutation_message_is_ascii_cp1252_and_cp437_safe() -> None:
+    src = """
+from guarantees import complexity, O
+
+@complexity(O("n"))
+def quad(n: int) -> int:
+    s = 0
+    for i in range(n):
+        for j in range(n):
+            s += i + j
+    return s
+"""
+    res = find_check(analyze_source(src), "complexity", function="quad")
+    assert res.outcome is Outcome.REFUTED
+    assert res.reason_code is ReasonCode.COMPLEXITY_EXCEEDED
+    res.message.encode("cp1252")
+    res.message.encode("cp437")
+    assert "Omega(" in res.message
+
+
+@pytest.mark.parametrize(
+    ("fn_name", "src", "outcome", "basis", "reason"),
+    [
+        (
+            "recursive_decreases_zero_rejected",
+            """
+from guarantees import max_memory
+
+@max_memory(bytes=1024)
+def recursive_decreases_zero_rejected(n: int) -> int:
+    # decreases: 0
+    if n <= 0:
+        return 0
+    return 1 + recursive_decreases_zero_rejected(n - 1)
+""",
+            Outcome.INCONCLUSIVE,
+            ProofBasis.UNPROVEN_SUBSET,
+            ReasonCode.NON_DECREASING_RANK,
+        ),
+        (
+            "callee_allocation_billed",
+            """
+from guarantees import max_memory
+
+def _boom(n: int) -> list[int]:
+    return [0] * n
+
+@max_memory(bytes=512)
+def callee_allocation_billed(n: int) -> int:
+    return len(_boom(n))
+""",
+            Outcome.REFUTED,
+            ProofBasis.COUNTEREXAMPLE_SMT,
+            ReasonCode.MEMORY_EXCEEDED,
+        ),
+        (
+            "nested_len_alloc_billed",
+            """
+from guarantees import max_memory
+
+@max_memory(bytes=512)
+def nested_len_alloc_billed(n: int) -> int:
+    return len([0] * n)
+""",
+            Outcome.REFUTED,
+            ProofBasis.COUNTEREXAMPLE_SMT,
+            ReasonCode.MEMORY_EXCEEDED,
+        ),
+        (
+            "local_size_var_alloc_billed",
+            """
+from guarantees import max_memory
+
+@max_memory(bytes=512)
+def local_size_var_alloc_billed(n: int) -> list[int]:
+    k = n
+    return [0] * k
+""",
+            Outcome.REFUTED,
+            ProofBasis.COUNTEREXAMPLE_SMT,
+            ReasonCode.MEMORY_EXCEEDED,
+        ),
+        (
+            "dict_copy_cpython64_bound",
+            """
+from guarantees import max_memory
+
+@max_memory(bytes=lambda d: 512 + 128 * len(d))
+def dict_copy_cpython64_bound(d: dict[str, int]) -> dict[str, int]:
+    return d.copy()
+""",
+            Outcome.VERIFIED,
+            ProofBasis.DEDUCTIVE_SMT,
+            None,
+        ),
+        (
+            "dict_copy_tiny_budget_refuted",
+            """
+from guarantees import max_memory
+
+@max_memory(bytes=256)
+def dict_copy_tiny_budget_refuted(d: dict[str, int]) -> dict[str, int]:
+    return d.copy()
+""",
+            Outcome.REFUTED,
+            ProofBasis.COUNTEREXAMPLE_SMT,
+            ReasonCode.MEMORY_EXCEEDED,
+        ),
+        (
+            "for_iter_alloc_billed",
+            """
+from guarantees import max_memory
+
+@max_memory(bytes=512)
+def for_iter_alloc_billed(n: int) -> int:
+    c = 0
+    for _ in [0] * n:
+        c += 1
+    return c
+""",
+            Outcome.REFUTED,
+            ProofBasis.COUNTEREXAMPLE_SMT,
+            ReasonCode.MEMORY_EXCEEDED,
+        ),
+        (
+            "try_handler_and_finally_billed",
+            """
+from guarantees import max_memory
+
+@max_memory(bytes=512)
+def try_handler_and_finally_billed(n: int, y: int) -> int:
+    try:
+        return 1 // y
+    except ZeroDivisionError:
+        _tmp = [0] * n
+        return 0
+    finally:
+        _fin = [0] * 1
+""",
+            Outcome.INCONCLUSIVE,
+            ProofBasis.UNPROVEN_SUBSET,
+            ReasonCode.MEMORY_UNPROVEN,
+        ),
+        (
+            "bigint_self_add_loop",
+            """
+from guarantees import max_memory
+
+@max_memory(bytes=1024)
+def bigint_self_add_loop(n: int) -> int:
+    x = 1
+    for _ in range(n):
+        x += x
+    return x
+""",
+            Outcome.INCONCLUSIVE,
+            ProofBasis.UNPROVEN_SUBSET,
+            ReasonCode.BIGINT_GROWTH_UNBOUNDED,
+        ),
+        (
+            "bigint_pow_square_loop",
+            """
+from guarantees import max_memory
+
+@max_memory(bytes=1024)
+def bigint_pow_square_loop(n: int) -> int:
+    x = 2
+    for _ in range(n):
+        x = pow(x, 2)
+    return x
+""",
+            Outcome.INCONCLUSIVE,
+            ProofBasis.UNPROVEN_SUBSET,
+            ReasonCode.BIGINT_GROWTH_UNBOUNDED,
+        ),
+        (
+            "bigint_lshift_n",
+            """
+from guarantees import max_memory
+
+@max_memory(bytes=1024)
+def bigint_lshift_n(n: int) -> int:
+    return 1 << n
+""",
+            Outcome.INCONCLUSIVE,
+            ProofBasis.UNPROVEN_SUBSET,
+            ReasonCode.BIGINT_GROWTH_UNBOUNDED,
+        ),
+        (
+            "bigint_const_30_squaring",
+            """
+from guarantees import max_memory
+
+@max_memory(bytes=1024)
+def bigint_const_30_squaring() -> int:
+    x = 2
+    for _ in range(30):
+        x *= x
+    return x
+""",
+            Outcome.INCONCLUSIVE,
+            ProofBasis.UNPROVEN_SUBSET,
+            ReasonCode.BIGINT_GROWTH_UNBOUNDED,
+        ),
+        (
+            "bigint_fibonacci_indirect_cycle",
+            """
+from guarantees import max_memory
+
+@max_memory(bytes=1024)
+def bigint_fibonacci_indirect_cycle(n: int) -> int:
+    a = 0
+    b = 1
+    for _ in range(n):
+        a, b = b, a + b
+    return a
+""",
+            Outcome.INCONCLUSIVE,
+            ProofBasis.UNPROVEN_SUBSET,
+            ReasonCode.BIGINT_GROWTH_UNBOUNDED,
+        ),
+        (
+            "dead_branch_alloc_not_refuted",
+            """
+from guarantees import max_memory, requires
+
+@requires(lambda n: n >= 0)
+@max_memory(bytes=512)
+def dead_branch_alloc_not_refuted(n: int) -> int:
+    if n < 0:
+        _big = [0] * 1000
+    return n
+""",
+            Outcome.VERIFIED,
+            ProofBasis.DEDUCTIVE_SMT,
+            None,
+        ),
+        (
+            "callable_bytes_positional_remap",
+            """
+from guarantees import max_memory
+
+@max_memory(bytes=lambda m: 512 + 16 * len(m))
+def callable_bytes_positional_remap(items: list[int]) -> list[int]:
+    return list(items)
+""",
+            Outcome.VERIFIED,
+            ProofBasis.DEDUCTIVE_SMT,
+            None,
+        ),
+    ],
+)
+def test_memory_regressions(
+    fn_name: str,
+    src: str,
+    outcome: Outcome,
+    basis: ProofBasis,
+    reason: ReasonCode | None,
+) -> None:
+    res = find_check(analyze_source(src, filename="mem_case.py"), "max_memory", function=fn_name)
+    assert res.outcome is outcome
+    assert res.proof_basis is basis
+    assert res.reason_code is reason
+    assert res.location.file == "mem_case.py"
+
+
+@pytest.mark.parametrize(
+    ("guarantee", "fn_name", "src", "outcome", "basis", "reason"),
+    [
+        (
+            "idempotent",
+            "noop_loop_idempotent_not_false_refuted",
+            """
+from guarantees import idempotent
+
+@idempotent
+def noop_loop_idempotent_not_false_refuted(n: int) -> int:
+    acc = n
+    for i in range(n):
+        acc += 0
+    return acc
+""",
+            Outcome.INCONCLUSIVE,
+            ProofBasis.UNPROVEN_SUBSET,
+            ReasonCode.WEAK_INVARIANT,
+        ),
+        (
+            "monotonic",
+            "noop_loop_monotonic_not_false_refuted",
+            """
+from guarantees import monotonic
+
+@monotonic
+def noop_loop_monotonic_not_false_refuted(n: int) -> int:
+    acc = n
+    for i in range(n):
+        acc += 0
+    return acc
+""",
+            Outcome.INCONCLUSIVE,
+            ProofBasis.UNPROVEN_SUBSET,
+            ReasonCode.WEAK_INVARIANT,
+        ),
+        (
+            "roundtrip",
+            "noop_loop_roundtrip_not_false_refuted",
+            """
+from guarantees import roundtrip
+
+def _id(y: int) -> int:
+    return y
+
+@roundtrip(_id)
+def noop_loop_roundtrip_not_false_refuted(n: int) -> int:
+    acc = n
+    for i in range(n):
+        acc += 0
+    return acc
+""",
+            Outcome.INCONCLUSIVE,
+            ProofBasis.UNPROVEN_SUBSET,
+            ReasonCode.WEAK_INVARIANT,
+        ),
+        (
+            "no_leak",
+            "noop_loop_no_leak_not_false_refuted",
+            """
+from guarantees import no_leak
+
+@no_leak(["secret"])
+def noop_loop_no_leak_not_false_refuted(n: int, secret: int) -> int:
+    acc = n
+    for i in range(n):
+        acc += secret - secret
+    return acc
+""",
+            Outcome.INCONCLUSIVE,
+            ProofBasis.UNPROVEN_SUBSET,
+            ReasonCode.WEAK_INVARIANT,
+        ),
+        (
+            "no_leak",
+            "crash_div_zero_return_secret_side_channel",
+            """
+from guarantees import no_leak
+
+@no_leak(["secret"])
+def crash_div_zero_return_secret_side_channel(secret: int) -> int:
+    if secret == 0:
+        return 1 // 0
+    return 0
+""",
+            Outcome.REFUTED,
+            ProofBasis.COUNTEREXAMPLE_STATIC,
+            ReasonCode.IMPLICIT_SECRET_LEAK,
+        ),
+        (
+            "no_leak",
+            "crash_div_by_secret_side_channel",
+            """
+from guarantees import no_leak
+
+@no_leak(["secret"])
+def crash_div_by_secret_side_channel(secret: int) -> int:
+    _ = 1 // secret
+    return 0
+""",
+            Outcome.REFUTED,
+            ProofBasis.COUNTEREXAMPLE_STATIC,
+            ReasonCode.IMPLICIT_SECRET_LEAK,
+        ),
+        (
+            "no_leak",
+            "assert_secret_side_channel",
+            """
+from guarantees import no_leak
+
+@no_leak(["secret"])
+def assert_secret_side_channel(secret: int) -> int:
+    assert secret == 42
+    return 0
+""",
+            Outcome.REFUTED,
+            ProofBasis.COUNTEREXAMPLE_STATIC,
+            ReasonCode.IMPLICIT_SECRET_LEAK,
+        ),
+        (
+            "idempotent",
+            "always_raising_idempotent_not_vacuous",
+            """
+from guarantees import idempotent
+
+@idempotent
+def always_raising_idempotent_not_vacuous(x: int) -> int:
+    raise ValueError("always")
+""",
+            Outcome.REFUTED,
+            ProofBasis.COUNTEREXAMPLE_SMT,
+            ReasonCode.NOT_IDEMPOTENT,
+        ),
+        (
+            "monotonic",
+            "always_raising_monotonic_not_vacuous",
+            """
+from guarantees import monotonic
+
+@monotonic
+def always_raising_monotonic_not_vacuous(x: int) -> int:
+    raise ValueError("always")
+""",
+            Outcome.REFUTED,
+            ProofBasis.COUNTEREXAMPLE_SMT,
+            ReasonCode.NOT_MONOTONIC,
+        ),
+        (
+            "roundtrip",
+            "always_raising_roundtrip_not_vacuous",
+            """
+from guarantees import roundtrip
+
+def _id(y: int) -> int:
+    return y
+
+@roundtrip(_id)
+def always_raising_roundtrip_not_vacuous(x: int) -> int:
+    raise ValueError("always")
+""",
+            Outcome.REFUTED,
+            ProofBasis.COUNTEREXAMPLE_SMT,
+            ReasonCode.ROUNDTRIP_FAILED,
+        ),
+        (
+            "constant_time",
+            "ct_smt_dead_secret_product_verified",
+            """
+from guarantees import constant_time
+
+@constant_time(["secret"])
+def ct_smt_dead_secret_product_verified(pub: int, secret: int) -> int:
+    if pub == 0:
+        if secret * pub > 0:
+            return 1
+    return 0
+""",
+            Outcome.VERIFIED,
+            ProofBasis.DEDUCTIVE_SMT,
+            None,
+        ),
+        (
+            "constant_time",
+            "ct_for_over_secret_not_verified",
+            """
+from guarantees import constant_time
+
+@constant_time(["secret"])
+def ct_for_over_secret_not_verified(secret: list[int]) -> int:
+    c = 0
+    for _ in secret:
+        c += 1
+    return c
+""",
+            Outcome.REFUTED,
+            ProofBasis.COUNTEREXAMPLE_STATIC,
+            ReasonCode.SECRET_BRANCH,
+        ),
+        (
+            "constant_time",
+            "ct_match_secret_not_verified",
+            """
+from guarantees import constant_time
+
+@constant_time(["secret"])
+def ct_match_secret_not_verified(secret: int) -> int:
+    match secret:
+        case 0:
+            return 1
+        case _:
+            return 2
+""",
+            Outcome.REFUTED,
+            ProofBasis.COUNTEREXAMPLE_STATIC,
+            ReasonCode.SECRET_BRANCH,
+        ),
+        (
+            "constant_time",
+            "ct_secret_membership_not_verified",
+            """
+from guarantees import constant_time
+
+@constant_time(["secret"])
+def ct_secret_membership_not_verified(secret: int) -> bool:
+    return secret in [1, 2]
+""",
+            Outcome.REFUTED,
+            ProofBasis.COUNTEREXAMPLE_STATIC,
+            ReasonCode.SECRET_INDEX,
+        ),
+        (
+            "constant_time",
+            "ct_secret_stored_in_pub_branch_not_verified",
+            """
+from guarantees import constant_time, requires
+
+@requires(lambda pub: len(pub) >= 1)
+@constant_time(["secret"])
+def ct_secret_stored_in_pub_branch_not_verified(pub: list[int], secret: int) -> int:
+    local = list(pub)
+    local[0] = secret
+    if local[0] > 0:
+        return 1
+    return 0
+""",
+            Outcome.REFUTED,
+            ProofBasis.COUNTEREXAMPLE_STATIC,
+            ReasonCode.SECRET_BRANCH,
+        ),
+        (
+            "no_leak",
+            "float_pub_nan_and_neg_zero_obs_eq",
+            """
+from guarantees import no_leak
+
+@no_leak(["secret"])
+def float_pub_nan_and_neg_zero_obs_eq(pub: float, secret: float) -> float:
+    return pub + (secret - secret) * 0.0 if pub == pub else pub
+""",
+            Outcome.REFUTED,
+            ProofBasis.COUNTEREXAMPLE_SMT,
+            ReasonCode.SECRET_LEAK,
+        ),
+        (
+            "no_leak",
+            "float_pub_echo_with_nan_safe",
+            """
+from guarantees import no_leak
+
+@no_leak(["secret"])
+def float_pub_echo_with_nan_safe(pub: float, secret: int) -> float:
+    _ = secret - secret
+    return pub
+""",
+            Outcome.VERIFIED,
+            ProofBasis.DEDUCTIVE_EFFECT,
+            None,
+        ),
+        (
+            "roundtrip",
+            "roundtrip_impure_inverse_rejected",
+            """
+import random
+from guarantees import roundtrip
+
+def bad_inv(y: float) -> float:
+    return y + random.random()
+
+@roundtrip(bad_inv)
+def roundtrip_impure_inverse_rejected(x: float) -> float:
+    return x
+""",
+            Outcome.REFUTED,
+            ProofBasis.COUNTEREXAMPLE_STATIC,
+            ReasonCode.REQUIRES_DETERMINISM,
+        ),
+        (
+            "roundtrip",
+            "roundtrip_type_mismatch_rejected",
+            """
+from guarantees import roundtrip
+
+def str_inv(y: str) -> int:
+    return len(y)
+
+@roundtrip(str_inv)
+def roundtrip_type_mismatch_rejected(x: int) -> int:
+    return x
+""",
+            Outcome.INCONCLUSIVE,
+            ProofBasis.UNPROVEN_SUBSET,
+            ReasonCode.RETURN_TYPE_MISMATCH,
+        ),
+        (
+            "monotonic",
+            "tuple_lexicographic_order_verified",
+            """
+from guarantees import monotonic
+
+@monotonic
+def tuple_lexicographic_order_verified(p: tuple[int, int]) -> tuple[int, int]:
+    return (p[0] + 1, p[1] + 2)
+""",
+            Outcome.VERIFIED,
+            ProofBasis.DEDUCTIVE_SMT,
+            None,
+        ),
+        (
+            "roundtrip",
+            "roundtrip_inherits_container_len_axiom",
+            """
+from guarantees import roundtrip
+
+def _dec(ys: list[int]) -> list[int]:
+    if len(ys) < 0:
+        return [999]
+    return ys
+
+@roundtrip(_dec)
+def roundtrip_inherits_container_len_axiom(xs: list[int]) -> list[int]:
+    return xs
+""",
+            Outcome.VERIFIED,
+            ProofBasis.DEDUCTIVE_SMT,
+            None,
+        ),
+    ],
+)
+def test_relational_smt_regressions(
+    guarantee: str,
+    fn_name: str,
+    src: str,
+    outcome: Outcome,
+    basis: ProofBasis,
+    reason: ReasonCode | None,
+) -> None:
+    res = find_check(analyze_source(src), guarantee, function=fn_name)
+    assert res.outcome is outcome
+    assert res.proof_basis is basis
+    assert res.reason_code is reason
+
+
+@pytest.mark.parametrize(
+    "body_stmt",
+    [
+        "1 // 0",
+        "_ = xs[0]",
+        "_ = 0 ** -1",
+    ],
+)
+def test_no_leak_secret_guarded_constant_or_public_fault_side_channel(body_stmt: str) -> None:
+    src = f"""
+from guarantees import no_leak
+
+@no_leak(["secret"])
+def fault_branch(secret: int, xs: list[int]) -> int:
+    if secret == 0:
+        {body_stmt}
+    return 0
+"""
+    res = find_check(analyze_source(src), "no_leak", function="fault_branch")
+    assert res.outcome is Outcome.REFUTED
+    assert res.reason_code is ReasonCode.IMPLICIT_SECRET_LEAK
+
+
+def test_refine_no_leak_smt_catches_exception_side_channel_directly() -> None:
+    from guarantees.analyzer.backends.smt_relational import refine_no_leak_smt
+    from guarantees.analyzer.parser import parse_source
+    from guarantees.analyzer.stubs import StubRegistry
+    from guarantees.specs import GuaranteeKind
+
+    src = """
+from guarantees import no_leak
+
+@no_leak(["secret"])
+def fault_branch(secret: int) -> int:
+    if secret == 0:
+        return 1 // 0
+    return 0
+"""
+    mod = parse_source(src)
+    fn = mod.functions_by_qualname["fault_branch"]
+    spec = fn.get_guarantees(GuaranteeKind.NO_LEAK)[0]
+    res = refine_no_leak_smt(fn, mod, spec, StubRegistry.load())
+    assert res is not None
+    assert res.outcome is Outcome.REFUTED
+    assert res.proof_basis is ProofBasis.COUNTEREXAMPLE_SMT
+    assert res.reason_code is ReasonCode.SECRET_LEAK
+
+
+def test_relational_uses_renamed_ssa_cfg_clone() -> None:
+    src = """
+from guarantees import idempotent
+
+@idempotent
+def clamp_nonneg(x: int) -> int:
+    return 0 if x < 0 else x
+"""
+    mod = parse_source(src)
+    cfg = lower_to_ssa(mod.functions[0], mod)
+    renamed = cfg.clone_renamed("_r2")
+    assert "x_r2" in renamed.param_types
+    res = find_check(analyze_source(src), "idempotent", function="clamp_nonneg")
+    assert res.outcome is Outcome.VERIFIED
+    assert res.proof_basis is ProofBasis.DEDUCTIVE_SMT
+    assert res.reason_code is None
+
+
+def test_probabilistic_constants_and_step_limit_base_exception() -> None:
+    assert DEFAULT_SPRT_DELTA == 0.01
+    assert issubclass(StepLimitExceededError, BaseException)
+    assert not issubclass(StepLimitExceededError, Exception)
+
+
+@pytest.mark.parametrize(
+    ("fn_name", "guarantee", "src", "outcome", "basis", "reason"),
+    [
+        (
+            "duplicate_input_dist_rejected",
+            "percentile_complexity",
+            """
+from guarantees import percentile_complexity, input_dist, DiscreteUniform, O
+
+@input_dist(x=DiscreteUniform(0, 1))
+@input_dist(x=DiscreteUniform(0, 2))
+@percentile_complexity(0.90, O("1"))
+def duplicate_input_dist_rejected(x: int) -> int:
+    return x
+""",
+            Outcome.INCONCLUSIVE,
+            ProofBasis.GATEKEEPER_REJECTED,
+            ReasonCode.INVALID_SPEC,
+        ),
+        (
+            "recursive_bails_out_of_exact_uniform",
+            "percentile_complexity",
+            """
+from guarantees import percentile_complexity, input_dist, Uniform, O
+
+@input_dist(p=Uniform(0.0, 1.0))
+@percentile_complexity(0.90, O("1"), delta=0.05, seed=3)
+def recursive_bails_out_of_exact_uniform(p: float) -> int:
+    if p < 0.99:
+        return 1
+    return recursive_bails_out_of_exact_uniform(0.0)
+""",
+            Outcome.INCONCLUSIVE,
+            ProofBasis.UNPROVEN_SUBSET,
+            ReasonCode.EXEC_DISABLED,
+        ),
+        (
+            "huge_uniform_exact_fraction_no_overflow",
+            "percentile_complexity",
+            """
+from guarantees import percentile_complexity, input_dist, Uniform, DiscreteUniform, O
+
+@input_dist(p=Uniform(-1e308, 1e308), n=DiscreteUniform(4, 4))
+@percentile_complexity(0.5, O("1"))
+def huge_uniform_exact_fraction_no_overflow(p: float, n: int) -> int:
+    if p <= 0.0:
+        return 1
+    else:
+        s = 0
+        for i in range(n):
+            s += i
+        return s
+""",
+            Outcome.VERIFIED,
+            ProofBasis.EXACT_SYMBOLIC_PROBABILITY,
+            None,
+        ),
+        (
+            "percentile_one_refutes_single_failure",
+            "percentile_complexity",
+            """
+from guarantees import percentile_complexity, input_dist, DiscreteUniform, O
+
+@input_dist(tag=DiscreteUniform(0, 99), n=DiscreteUniform(4, 4))
+@percentile_complexity(1.0, O("1"))
+def percentile_one_refutes_single_failure(tag: int, n: int) -> int:
+    if tag == 99:
+        s = 0
+        for i in range(n):
+            s += i
+        return s
+    return 1
+""",
+            Outcome.REFUTED,
+            ProofBasis.COUNTEREXAMPLE_STATIC,
+            ReasonCode.PERCENTILE_VIOLATED,
+        ),
+        (
+            "percentile_one_near_one_uniform_refuted",
+            "percentile_complexity",
+            """
+from guarantees import percentile_complexity, input_dist, Uniform, Geometric, O
+
+@input_dist(p=Uniform(0.0, 1.0), n=Geometric(0.5))
+@percentile_complexity(1.0, O("1"))
+def percentile_one_near_one_uniform_refuted(p: float, n: int) -> int:
+    if p < 0.9999999999999:
+        return 1
+    else:
+        s = 0
+        for i in range(n):
+            s += i
+        return s
+""",
+            Outcome.REFUTED,
+            ProofBasis.COUNTEREXAMPLE_STATIC,
+            ReasonCode.PERCENTILE_VIOLATED,
+        ),
+        (
+            "tiny_percentile_no_sprt_sign_inversion",
+            "percentile_complexity",
+            """
+from guarantees import percentile_complexity, input_dist, Normal, O
+
+@input_dist(z=Normal(0.0, 1.0))
+@percentile_complexity(1e-7, O("1"), max_samples=50, seed=1)
+def tiny_percentile_no_sprt_sign_inversion(z: float) -> int:
+    return 1
+""",
+            Outcome.VERIFIED,
+            ProofBasis.STATISTICAL_SPRT,
+            None,
+        ),
+        (
+            "invalid_sprt_alpha_zero",
+            "decorator",
+            """
+from guarantees import percentile_complexity, input_dist, Normal, O
+
+@input_dist(z=Normal(0.0, 1.0))
+@percentile_complexity(0.90, O("1"), alpha=0.0)
+def invalid_sprt_alpha_zero(z: float) -> int:
+    return 1
+""",
+            Outcome.INCONCLUSIVE,
+            ProofBasis.GATEKEEPER_REJECTED,
+            ReasonCode.INVALID_SPEC,
+        ),
+        (
+            "invalid_sprt_alpha_plus_beta_ge_one",
+            "decorator",
+            """
+from guarantees import percentile_complexity, input_dist, Normal, O
+
+@input_dist(z=Normal(0.0, 1.0))
+@percentile_complexity(0.90, O("1"), alpha=0.6, beta=0.6)
+def invalid_sprt_alpha_plus_beta_ge_one(z: float) -> int:
+    return 1
+""",
+            Outcome.INCONCLUSIVE,
+            ProofBasis.GATEKEEPER_REJECTED,
+            ReasonCode.INVALID_SPEC,
+        ),
+        (
+            "while_quadratic_not_misclassified_linear",
+            "percentile_complexity",
+            """
+from guarantees import percentile_complexity, input_dist, DiscreteUniform, O
+
+@input_dist(n=DiscreteUniform(3, 3))
+@percentile_complexity(0.90, O("n"))
+def while_quadratic_not_misclassified_linear(n: int) -> int:
+    i = 0
+    while i < n * n:
+        # decreases: n * n - i
+        i += 1
+    return i
+""",
+            Outcome.REFUTED,
+            ProofBasis.COUNTEREXAMPLE_STATIC,
+            ReasonCode.PERCENTILE_VIOLATED,
+        ),
+        (
+            "substring_var_name_not_misclassified",
+            "percentile_complexity",
+            """
+from guarantees import percentile_complexity, input_dist, DiscreteUniform, O
+
+@input_dist(count=DiscreteUniform(3, 3), n=DiscreteUniform(3, 3))
+@percentile_complexity(0.90, O("1"))
+def substring_var_name_not_misclassified(count: int, n: int) -> int:
+    s = 0
+    for i in range(n):
+        s += count
+    return s
+""",
+            Outcome.REFUTED,
+            ProofBasis.COUNTEREXAMPLE_STATIC,
+            ReasonCode.PERCENTILE_VIOLATED,
+        ),
+        (
+            "comprehension_complexity_charged",
+            "percentile_complexity",
+            """
+from guarantees import percentile_complexity, input_dist, DiscreteUniform, O
+
+@input_dist(n=DiscreteUniform(4, 4))
+@percentile_complexity(0.90, O("1"))
+def comprehension_complexity_charged(n: int) -> list[int]:
+    return [i for i in range(n)]
+""",
+            Outcome.REFUTED,
+            ProofBasis.COUNTEREXAMPLE_STATIC,
+            ReasonCode.PERCENTILE_VIOLATED,
+        ),
+        (
+            "slice_complexity_charged",
+            "percentile_complexity",
+            """
+from guarantees import percentile_complexity, input_dist, ListDist, DiscreteUniform, O
+
+@input_dist(arr=ListDist(DiscreteUniform(0, 1), DiscreteUniform(3, 3)))
+@percentile_complexity(0.90, O("1"), delta=0.05, seed=1)
+def slice_complexity_charged(arr: list[int]) -> list[int]:
+    return arr[:]
+""",
+            Outcome.REFUTED,
+            ProofBasis.COUNTEREXAMPLE_STATIC,
+            ReasonCode.PERCENTILE_VIOLATED,
+        ),
+        (
+            "recursion_complexity_fails_closed_without_exec",
+            "percentile_complexity",
+            """
+from guarantees import percentile_complexity, input_dist, DiscreteUniform, O
+
+@input_dist(n=DiscreteUniform(4, 4))
+@percentile_complexity(0.90, O("1"))
+def recursion_complexity_fails_closed_without_exec(n: int) -> int:
+    if n <= 0:
+        return 0
+    return 1 + recursion_complexity_fails_closed_without_exec(n - 1)
+""",
+            Outcome.INCONCLUSIVE,
+            ProofBasis.UNPROVEN_SUBSET,
+            ReasonCode.EXEC_DISABLED,
+        ),
+        (
+            "joint_dist_extra_key_rejected",
+            "percentile_complexity",
+            """
+from guarantees import percentile_complexity, JointDist, DiscreteUniform, O
+
+@percentile_complexity(0.90, O("1"), dist=JointDist(x=DiscreteUniform(0, 1), extra=DiscreteUniform(0, 1)))
+def joint_dist_extra_key_rejected(x: int) -> int:
+    return x
+""",
+            Outcome.INCONCLUSIVE,
+            ProofBasis.UNPROVEN_SUBSET,
+            ReasonCode.UNSUPPORTED_DISTRIBUTION,
+        ),
+        (
+            "posonly_param_accepted",
+            "percentile_complexity",
+            """
+from guarantees import percentile_complexity, input_dist, DiscreteUniform, O
+
+@input_dist(x=DiscreteUniform(0, 3))
+@percentile_complexity(0.90, O("1"))
+def posonly_param_accepted(x: int, /) -> int:
+    return x + 1
+""",
+            Outcome.VERIFIED,
+            ProofBasis.EXACT_SYMBOLIC_PROBABILITY,
+            None,
+        ),
+        (
+            "crashing_sample_not_counted_as_passing",
+            "percentile_complexity",
+            """
+from guarantees import percentile_complexity, input_dist, DiscreteUniform, O
+
+@input_dist(x=DiscreteUniform(0, 0))
+@percentile_complexity(0.90, O("1"))
+def crashing_sample_not_counted_as_passing(x: int) -> int:
+    return 1 // x
+""",
+            Outcome.INCONCLUSIVE,
+            ProofBasis.UNPROVEN_SUBSET,
+            ReasonCode.UNHANDLED_RAISE,
+        ),
+        (
+            "negative_categorical_key_ok",
+            "percentile_complexity",
+            """
+from guarantees import percentile_complexity, input_dist, Categorical, O
+
+@input_dist(k=Categorical({-1: 0.5, -2: 0.5}))
+@percentile_complexity(0.95, O("1"))
+def negative_categorical_key_ok(k: int) -> int:
+    return k
+""",
+            Outcome.VERIFIED,
+            ProofBasis.EXACT_SYMBOLIC_PROBABILITY,
+            None,
+        ),
+        (
+            "discrete_uniform_singleton_zero",
+            "percentile_complexity",
+            """
+from guarantees import percentile_complexity, input_dist, DiscreteUniform, O
+
+@input_dist(x=DiscreteUniform(0, 0))
+@percentile_complexity(1.0, O("1"))
+def discrete_uniform_singleton_zero(x: int) -> int:
+    return x
+""",
+            Outcome.VERIFIED,
+            ProofBasis.EXACT_SYMBOLIC_PROBABILITY,
+            None,
+        ),
+        (
+            "for_range_immediate_break_constant",
+            "percentile_complexity",
+            """
+from guarantees import percentile_complexity, input_dist, DiscreteUniform, O
+
+@input_dist(n=DiscreteUniform(5, 5))
+@percentile_complexity(1.0, O("1"))
+def for_range_immediate_break_constant(n: int) -> int:
+    for i in range(n):
+        break
+    return 0
+""",
+            Outcome.VERIFIED,
+            ProofBasis.EXACT_SYMBOLIC_PROBABILITY,
+            None,
+        ),
+        (
+            "bare_annotation_stmt_noop",
+            "percentile_complexity",
+            """
+from guarantees import percentile_complexity, input_dist, DiscreteUniform, O
+
+@input_dist(n=DiscreteUniform(1, 2))
+@percentile_complexity(1.0, O("1"))
+def bare_annotation_stmt_noop(n: int) -> int:
+    x: int
+    x = n
+    return x
+""",
+            Outcome.VERIFIED,
+            ProofBasis.EXACT_SYMBOLIC_PROBABILITY,
+            None,
+        ),
+    ],
+)
+def test_probabilistic_regressions(
+    fn_name: str,
+    guarantee: str,
+    src: str,
+    outcome: Outcome,
+    basis: ProofBasis,
+    reason: ReasonCode | None,
+) -> None:
+    res = find_check(analyze_source(src), guarantee, function=fn_name)
+    assert res.outcome is outcome
+    assert res.proof_basis is basis
+    assert res.reason_code is reason
+    if fn_name == "tiny_percentile_no_sprt_sign_inversion":
+        assert res.details["effective_delta"] == pytest.approx(5e-8)
+
+
+def test_probabilistic_allow_exec_requires_filtering_and_zero_valid_hint() -> None:
+    src = """
+from guarantees import percentile_complexity, input_dist, requires, Normal, O
+
+@input_dist(z=Normal(0.0, 1.0))
+@requires(lambda z: z > 0.0)
+@percentile_complexity(0.90, O("1"), delta=0.05, seed=2)
+def exec_with_requires(z: float) -> int:
+    import math
+    if z <= 0.0:
+        raise RuntimeError("requires violated")
+    return 1 if math.isfinite(z) else 0
+"""
+    res = find_check(
+        analyze_source(src, config=AnalyzerConfig(allow_exec=True)),
+        "percentile_complexity",
+        function="exec_with_requires",
+    )
+    assert res.outcome is Outcome.VERIFIED
+    assert res.proof_basis is ProofBasis.STATISTICAL_SPRT
+    assert res.details["backend"] == "direct_exec"
+
+    fallback_src = """
+from guarantees import percentile_complexity, input_dist, Normal, O
+
+@input_dist(z=Normal(0.0, 1.0))
+@percentile_complexity(0.90, O("1"), delta=0.05, seed=1)
+def mid_run_exec_fallback(z: float) -> int:
+    if z > 1.0:
+        import math
+        return 1 if math.isfinite(z) else 0
+    return 1
+"""
+    fb_res = find_check(
+        analyze_source(fallback_src, config=AnalyzerConfig(allow_exec=True)),
+        "percentile_complexity",
+        function="mid_run_exec_fallback",
+    )
+    assert fb_res.outcome is Outcome.VERIFIED
+    assert fb_res.proof_basis is ProofBasis.STATISTICAL_SPRT
+    assert fb_res.details["backend"] == "direct_exec"
+    assert fb_res.details["samples"] == 81
+
+    empty_src = """
+from guarantees import percentile_complexity, input_dist, requires, Normal, O
+
+@input_dist(z=Normal(0.0, 1.0))
+@requires(lambda z: z > 100.0)
+@percentile_complexity(0.90, O("1"), max_samples=20, seed=1)
+def zero_valid_samples(z: float) -> int:
+    return 1
+"""
+    empty_res = find_check(analyze_source(empty_src), "percentile_complexity", function="zero_valid_samples")
+    assert empty_res.outcome is Outcome.INCONCLUSIVE
+    assert empty_res.proof_basis is ProofBasis.UNPROVEN_SUBSET
+    assert empty_res.reason_code is ReasonCode.SPRT_UNDECIDED
+    assert "indifference zone" not in empty_res.message.lower()
+
+
+@pytest.mark.parametrize(
+    "expr",
+    [
+        "1 << 10**8",
+        "pow(2, 10**8)",
+        "'a' * 10**9",
+        "[0] * 10**9",
+    ],
+)
+def test_ir_interpreter_oom_dos_guards(expr: str) -> None:
+    src = f"""
+def dos() -> object:
+    return {expr}
+"""
+    mod = parse_source(src)
+    fn = mod.functions[0]
+    cg = CallGraph.build([mod])
+    stubs = StubRegistry.load()
+    with pytest.raises(StepLimitExceededError):
+        run_safe_sample(fn, mod, {}, {}, cg, stubs, max_steps=1000)
+
+
+def test_ir_interpreter_deep_copies_nested_sample_inputs() -> None:
+    src = """
+def mutate_nested(mat: list[list[int]]) -> int:
+    mat[0].append(99)
+    return len(mat[0])
+"""
+    mod = parse_source(src)
+    fn = mod.functions[0]
+    cg = CallGraph.build([mod])
+    stubs = StubRegistry.load()
+    original = [[1, 2]]
+    trace = run_safe_sample(fn, mod, {"mat": original}, {"mat": "n"}, cg, stubs, max_steps=1000)
+    assert trace.result == 3
+    assert original == [[1, 2]]
+
+
+def test_all_proof_basis_values_are_producible_and_reason_codes_are_referenced() -> None:
+    """Every ProofBasis member is produced end-to-end, and every ReasonCode exists in analyzer source."""
+    produced: set[ProofBasis] = set()
+
+    produced.add(
+        find_check(
+            analyze_source("from guarantees import ensures\n@ensures(lambda x, result: result == x)\ndef f(x: int) -> int:\n    return x\n"),
+            "ensures",
+        ).proof_basis
+    )
+    produced.add(
+        find_check(
+            analyze_source("from guarantees import pure\n@pure\ndef f(x: int) -> int:\n    return x\n"),
+            "pure",
+        ).proof_basis
+    )
+    produced.add(
+        find_check(
+            analyze_source(
+                "from guarantees import percentile_complexity, input_dist, DiscreteUniform, O\n"
+                "@input_dist(x=DiscreteUniform(0, 1))\n@percentile_complexity(0.9, O('1'))\n"
+                "def f(x: int) -> int:\n    return x\n"
+            ),
+            "percentile_complexity",
+        ).proof_basis
+    )
+    produced.add(
+        find_check(
+            analyze_source(
+                "from guarantees import percentile_complexity, input_dist, Normal, O\n"
+                "@input_dist(z=Normal(0.0, 1.0))\n@percentile_complexity(0.9, O('1'), delta=0.05, seed=1)\n"
+                "def f(z: float) -> int:\n    return 1\n"
+            ),
+            "percentile_complexity",
+        ).proof_basis
+    )
+    produced.add(
+        find_check(
+            analyze_source("from guarantees import no_raise\n@no_raise\ndef f(x: int) -> int:\n    return 1 // x\n"),
+            "no_raise",
+        ).proof_basis
+    )
+    produced.add(
+        find_check(
+            analyze_source("from guarantees import pure\n@pure\ndef f(x: int) -> int:\n    print(x)\n    return x\n"),
+            "pure",
+        ).proof_basis
+    )
+    produced.add(
+        find_check(
+            analyze_source(
+                "from guarantees import percentile_complexity, input_dist, Normal, DiscreteUniform, O\n"
+                "@input_dist(z=Normal(0.0, 1.0), n=DiscreteUniform(4, 4))\n"
+                "@percentile_complexity(0.95, O('1'), delta=0.05, seed=7)\n"
+                "def f(z: float, n: int) -> int:\n    s = 0\n    for i in range(n):\n        s += i\n    return s\n"
+            ),
+            "percentile_complexity",
+        ).proof_basis
+    )
+    produced.add(
+        find_check(
+            analyze_source("from guarantees import pure\n@pure\ndef f(x: int) -> int:\n    return eval('x')\n"),
+            "pure",
+        ).proof_basis
+    )
+    produced.add(
+        find_check(
+            analyze_source("import os\nfrom guarantees import pure\n@pure\ndef f() -> str:\n    return os.getcwd()\n"),
+            "pure",
+        ).proof_basis
+    )
+    produced.add(
+        find_check(
+            analyze_source("from guarantees import terminates\n@terminates\ndef f(n: int) -> int:\n    while n > 0:\n        n -= 1\n    return n\n"),
+            "terminates",
+        ).proof_basis
+    )
+
+    with patch.object(smt_expr, "require_z3", side_effect=MissingBackendError("z3 unavailable")):
+        produced.add(
+            find_check(
+                analyze_source("from guarantees import no_raise\n@no_raise\ndef f(x: int) -> int:\n    return x\n"),
+                "no_raise",
+            ).proof_basis
+        )
+
+    z3 = smt_expr.require_z3()
+
+    class _FakeSolver:
+        def __init__(self, reason: str) -> None:
+            self._reason = reason
+
+        def set(self, *_args: object, **_kwargs: object) -> None:
+            pass
+
+        def add(self, *_args: object, **_kwargs: object) -> None:
+            pass
+
+        def push(self) -> None:
+            pass
+
+        def pop(self) -> None:
+            pass
+
+        def check(self, *_args: object, **_kwargs: object) -> object:
+            return z3.unknown
+
+        def reason_unknown(self) -> str:
+            return self._reason
+
+    with patch("guarantees.analyzer.backends.smt_single.make_solver", return_value=_FakeSolver("incomplete")):
+        produced.add(
+            find_check(
+                analyze_source("from guarantees import ensures\n@ensures(lambda x, result: result == x)\ndef f(x: int) -> int:\n    return x\n"),
+                "ensures",
+            ).proof_basis
+        )
+
+    with patch("guarantees.analyzer.backends.smt_single.make_solver", return_value=_FakeSolver("timeout")):
+        produced.add(
+            find_check(
+                analyze_source("from guarantees import ensures\n@ensures(lambda x, result: result == x)\ndef f(x: int) -> int:\n    return x\n"),
+                "ensures",
+            ).proof_basis
+        )
+
+    assert len(ProofBasis) == 13
+    assert produced == set(ProofBasis)
+
+    src_root = pathlib.Path("src/guarantees/analyzer")
+    referenced_codes: set[str] = set()
+    for py_file in src_root.rglob("*.py"):
+        if py_file.name == "results.py":
+            continue
+        text = py_file.read_text(encoding="utf-8")
+        referenced_codes.update(re.findall(r"ReasonCode\.([A-Z_]+)", text))
+    declared_codes = {rc.name for rc in ReasonCode}
+    assert referenced_codes == declared_codes
