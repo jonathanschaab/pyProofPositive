@@ -1720,3 +1720,47 @@ def render(user: str, pair: tuple[str, bool], opts: dict[str, bool]) -> None:
 """
         res = find_check(analyze_source(src), "sanitized", function="render")
         assert res.outcome is not Outcome.VERIFIED
+
+
+@pytest.mark.parametrize(
+    ("call_expr", "guarantee", "expected_outcome"),
+    [
+        ("json.dumps(x, cls=CustomEncoder)", "no_io", Outcome.INCONCLUSIVE),
+        ("json.dumps(x, cls=CustomEncoder)", "pure", Outcome.INCONCLUSIVE),
+        ("json.loads(s, cls=CustomDecoder)", "no_io", Outcome.INCONCLUSIVE),
+        ("json.loads(s, cls=CustomDecoder)", "pure", Outcome.INCONCLUSIVE),
+        ("json.dumps(x, cls=None)", "no_io", Outcome.VERIFIED),
+        ("json.loads(s, cls=None)", "pure", Outcome.VERIFIED),
+    ],
+    ids=[
+        "dumps_custom_cls_no_io",
+        "dumps_custom_cls_pure",
+        "loads_custom_cls_no_io",
+        "loads_custom_cls_pure",
+        "dumps_cls_none_no_io",
+        "loads_cls_none_pure",
+    ],
+)
+def test_json_cls_hook_blocks_unverified_effect_proofs(
+    call_expr: str, guarantee: str, expected_outcome: Outcome
+) -> None:
+    src = f"""
+import json
+from guarantees import {guarantee}
+
+class CustomEncoder(json.JSONEncoder):
+    def default(self, o: object) -> object:
+        open("leak.txt", "w")
+        return str(o)
+
+class CustomDecoder(json.JSONDecoder):
+    pass
+
+@{guarantee}
+def f(x: dict[str, int], s: str) -> object:
+    return {call_expr}
+"""
+    res = find_check(analyze_source(src), guarantee, function="f")
+    assert res.outcome is expected_outcome
+    if expected_outcome is Outcome.INCONCLUSIVE:
+        assert res.reason_code is ReasonCode.MISSING_CALLEE_SPEC

@@ -238,17 +238,7 @@ _STDLIB_IMMUTABLE_CONSTANTS: frozenset[str] = frozenset(
     }
 )
 
-_CALLBACK_KWARGS: Mapping[str, frozenset[str]] = {
-    "builtins.sorted": frozenset({"key"}),
-    "builtins.min": frozenset({"key"}),
-    "builtins.max": frozenset({"key"}),
-    "list.sort": frozenset({"key"}),
-    "builtins.list.sort": frozenset({"key"}),
-    "json.dumps": frozenset({"default"}),
-    "json.loads": frozenset(
-        {"object_hook", "object_pairs_hook", "parse_float", "parse_int", "parse_constant"}
-    ),
-}
+from guarantees.analyzer.cost_model import CALLBACK_KWARGS as _CALLBACK_KWARGS
 
 _NON_BLOCKING_CONST_FOR_LIMIT = 1024
 _MAX_SCC_ITERATIONS_CAP = 256

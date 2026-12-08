@@ -878,7 +878,7 @@ from guarantees import max_memory
 
 @max_memory(bytes=lambda d: 512 + 128 * len(d))
 def dict_copy_cpython64_bound(d: dict[str, int]) -> dict[str, int]:
-    return d.copy()
+    return dict(d)
 """,
             Outcome.VERIFIED,
             ProofBasis.DEDUCTIVE_SMT,
@@ -2120,7 +2120,7 @@ from guarantees import max_memory, requires
 @requires(lambda d: len(d) == 86)
 @max_memory(bytes={budget})
 def clone_dict(d: dict[int, int]) -> dict[int, int]:
-    return d.copy()
+    return dict(d)
 """
     res = find_check(analyze_source(src), "max_memory", function="clone_dict")
     assert res.outcome is expected_outcome
@@ -2128,18 +2128,165 @@ def clone_dict(d: dict[int, int]) -> dict[int, int]:
 
 
 def test_dict_copy_symbolic_large_table_rejects_48b_per_entry_budget() -> None:
-    # At n = 174_763, 4-byte dk_indices push CPython dict.copy() to 10_485_848 B (~60 B/entry).
-    src = """
+    # At n = 174_763, 4-byte dk_indices push CPython dict(d) to 10_485_848 B (~60 B/entry).
+    src_tight = """
 from guarantees import max_memory, requires
 
 @requires(lambda d: len(d) <= 174763)
 @max_memory(bytes=9000000)
 def clone_large(d: dict[int, int]) -> dict[int, int]:
-    return d.copy()
+    return dict(d)
 """
-    res = find_check(analyze_source(src), "max_memory", function="clone_large")
+    res = find_check(analyze_source(src_tight), "max_memory", function="clone_large")
     assert res.outcome is Outcome.INCONCLUSIVE
     assert res.reason_code is ReasonCode.MEMORY_UNPROVEN
+
+    src_ok = """
+from guarantees import max_memory, requires
+
+@requires(lambda d: len(d) <= 174763)
+@max_memory(bytes=11000000)
+def clone_large_ok(d: dict[int, int]) -> dict[int, int]:
+    return dict(d)
+"""
+    assert find_check(analyze_source(src_ok), "max_memory", function="clone_large_ok").outcome is Outcome.VERIFIED
+
+
+@pytest.mark.parametrize(
+    ("src", "expected_outcome", "expected_reason"),
+    [
+        (
+            """
+from guarantees import max_memory, requires
+
+@requires(lambda d: len(d) == 85)
+@max_memory(bytes=4500)
+def f(d: dict[int, int]) -> dict[int, int]:
+    return d.copy()
+""",
+            Outcome.INCONCLUSIVE,
+            ReasonCode.MEMORY_UNPROVEN,
+        ),
+        (
+            """
+from guarantees import max_memory
+
+@max_memory(bytes=lambda d: 512 + 128 * len(d))
+def f(d: dict[int, int]) -> dict[int, int]:
+    return d.copy()
+""",
+            Outcome.INCONCLUSIVE,
+            ReasonCode.MEMORY_UNPROVEN,
+        ),
+        (
+            """
+from guarantees import max_memory, requires
+
+@requires(lambda d: len(d) == 85)
+@max_memory(bytes=4500)
+def f(d: dict[int, int]) -> dict[int, int]:
+    return d | {}
+""",
+            Outcome.INCONCLUSIVE,
+            ReasonCode.MEMORY_UNPROVEN,
+        ),
+        (
+            """
+from guarantees import max_memory
+
+@max_memory(bytes=12000)
+def f() -> dict[int, int]:
+    d = {i: 0 for i in range(86)}
+    del d[85]
+    return d.copy()
+""",
+            Outcome.INCONCLUSIVE,
+            ReasonCode.MEMORY_UNPROVEN,
+        ),
+        (
+            """
+from guarantees import max_memory
+
+@max_memory(bytes=12000)
+def f() -> dict[int, int]:
+    d = {i: 0 for i in range(86)}
+    d.popitem()
+    return d.copy()
+""",
+            Outcome.INCONCLUSIVE,
+            ReasonCode.MEMORY_UNPROVEN,
+        ),
+        (
+            """
+from guarantees import max_memory
+
+@max_memory(bytes=12000)
+def f() -> dict[int, int]:
+    d = {i: 0 for i in range(86)}
+    alias = d
+    del alias[85]
+    return d.copy()
+""",
+            Outcome.INCONCLUSIVE,
+            ReasonCode.MEMORY_UNPROVEN,
+        ),
+        (
+            """
+from guarantees import max_memory, requires
+
+@requires(lambda d: len(d) == 0)
+@max_memory(bytes=256)
+def f(d: dict[int, int]) -> dict[int, int]:
+    return d.copy()
+""",
+            Outcome.VERIFIED,
+            None,
+        ),
+        (
+            """
+from guarantees import max_memory, requires
+
+@requires(lambda d: len(d) == 85)
+@max_memory(bytes=4700)
+def f(d: dict[int, int]) -> dict[int, int]:
+    return {} | d
+""",
+            Outcome.VERIFIED,
+            None,
+        ),
+        (
+            """
+from guarantees import max_memory
+
+@max_memory(bytes=16000)
+def f() -> dict[int, int]:
+    d = {i: 0 for i in range(86)}
+    return d.copy()
+""",
+            Outcome.VERIFIED,
+            None,
+        ),
+    ],
+    ids=[
+        "param_copy_85_retained_cap",
+        "param_copy_linear_formula_popitem_unsafe",
+        "param_bitor_left_retained_cap",
+        "local_del_invalidates_compact_copy",
+        "local_popitem_invalidates_compact_copy",
+        "local_alias_del_invalidates_compact_copy",
+        "empty_param_copy_verified",
+        "empty_left_bitor_compact_verified",
+        "fresh_local_unmutated_copy_verified",
+    ],
+)
+def test_dict_copy_and_merge_account_for_retained_table_capacity(
+    src: str, expected_outcome: Outcome, expected_reason: ReasonCode | None
+) -> None:
+    res = find_check(analyze_source(src), "max_memory", function="f")
+    assert res.outcome is expected_outcome
+    assert res.reason_code is expected_reason
+    if expected_outcome is Outcome.INCONCLUSIVE and "del " not in src:
+        assert any("dict(d)" in h.suggestion for h in res.hints)
 
 
 @pytest.mark.parametrize(
@@ -2426,3 +2573,240 @@ def f(n: int) -> list[int]:
 """
     res = find_check(analyze_source(src), "percentile_complexity", function="f")
     assert res.outcome is not Outcome.VERIFIED
+
+
+def test_json_loads_cls_hook_blocks_complexity_and_termination() -> None:
+    src_custom = """
+import json
+from guarantees import O, complexity, terminates
+
+class CustomDecoder(json.JSONDecoder):
+    pass
+
+@terminates
+@complexity(O("n"))
+def f(s: str) -> object:
+    return json.loads(s, cls=CustomDecoder)
+"""
+    rep = analyze_source(src_custom)
+    assert find_check(rep, "complexity", function="f").outcome is Outcome.INCONCLUSIVE
+    assert find_check(rep, "complexity", function="f").reason_code is ReasonCode.COMPLEXITY_UNPROVEN
+    assert find_check(rep, "terminates", function="f").outcome is Outcome.INCONCLUSIVE
+    assert find_check(rep, "terminates", function="f").reason_code is ReasonCode.MISSING_CALLEE_SPEC
+
+    src_none = """
+import json
+from guarantees import O, complexity, terminates
+
+@terminates
+@complexity(O("n"))
+def f(s: str) -> object:
+    return json.loads(s, cls=None)
+"""
+    rep_none = analyze_source(src_none)
+    assert find_check(rep_none, "complexity", function="f").outcome is Outcome.VERIFIED
+    assert find_check(rep_none, "terminates", function="f").outcome is Outcome.VERIFIED
+
+
+@pytest.mark.parametrize(
+    ("method", "bound", "expected_outcome"),
+    [
+        ("update", "1", Outcome.INCONCLUSIVE),
+        ("update", "n", Outcome.VERIFIED),
+        ("difference_update", "1", Outcome.INCONCLUSIVE),
+        ("difference_update", "n", Outcome.VERIFIED),
+        ("intersection_update", "1", Outcome.INCONCLUSIVE),
+        ("intersection_update", "n", Outcome.VERIFIED),
+    ],
+    ids=[
+        "update_multi_not_O1",
+        "update_multi_On",
+        "difference_update_multi_not_O1",
+        "difference_update_multi_On",
+        "intersection_update_multi_not_O1",
+        "intersection_update_multi_On",
+    ],
+)
+def test_set_multi_iterable_methods_account_for_all_arguments(
+    method: str, bound: str, expected_outcome: Outcome
+) -> None:
+    src = f"""
+from guarantees import O, complexity
+
+@complexity(O("{bound}"))
+def f(xs: list[int]) -> set[int]:
+    s = {{1}}
+    s.{method}((), xs)
+    return s
+"""
+    res = find_check(analyze_source(src), "complexity", function="f")
+    assert res.outcome is expected_outcome
+
+
+def test_set_multi_iterable_update_memory_and_lowering_cover_later_args() -> None:
+    from guarantees.analyzer.ir import GhostAlloc, GhostTick
+
+    src = """
+from guarantees import max_memory
+
+@max_memory(bytes=512)
+def f(xs: list[int]) -> set[int]:
+    s = {1}
+    s.update((), xs)
+    return s
+"""
+    res = find_check(analyze_source(src), "max_memory", function="f")
+    assert res.outcome is Outcome.INCONCLUSIVE
+    assert res.reason_code is ReasonCode.MEMORY_UNPROVEN
+
+    mod = parse_source(src)
+    cfg = lower_to_ssa(mod.functions[0], mod)
+    ticks = [
+        ins
+        for bb in cfg.blocks.values()
+        for ins in bb.instrs
+        if isinstance(ins, GhostTick) and ins.canonical_callee == "set.update"
+    ]
+    allocs = [
+        ins
+        for bb in cfg.blocks.values()
+        for ins in bb.instrs
+        if isinstance(ins, GhostAlloc) and ins.kind == "set_update"
+    ]
+    assert len(ticks) == 2
+    assert len(allocs) == 2
+
+
+@pytest.mark.parametrize(
+    ("src", "expected_outcome"),
+    [
+        (
+            """
+from guarantees import O, complexity
+
+@complexity(O("1"))
+def f(chars: str) -> str:
+    return "x".strip(chars)
+""",
+            Outcome.INCONCLUSIVE,
+        ),
+        (
+            """
+from guarantees import O, complexity
+
+@complexity(O("1"))
+def f(chars: str) -> str:
+    return "x".lstrip(chars)
+""",
+            Outcome.INCONCLUSIVE,
+        ),
+        (
+            """
+from guarantees import O, complexity
+
+@complexity(O("1"))
+def f(chars: str) -> str:
+    return "x".rstrip(chars)
+""",
+            Outcome.INCONCLUSIVE,
+        ),
+        (
+            """
+from guarantees import O, complexity
+
+@complexity(O("n"))
+def f(chars: str) -> str:
+    return "x".strip(chars)
+""",
+            Outcome.VERIFIED,
+        ),
+        (
+            """
+from guarantees import O, complexity
+
+@complexity(O("s"))
+def f(s: str, chars: str) -> str:
+    return s.strip(chars)
+""",
+            Outcome.INCONCLUSIVE,
+        ),
+        (
+            """
+from guarantees import O, complexity
+
+@complexity(O("s * chars"))
+def f(s: str, chars: str) -> str:
+    return s.strip(chars)
+""",
+            Outcome.VERIFIED,
+        ),
+        (
+            """
+from guarantees import O, complexity
+
+@complexity(O("n"))
+def f(s: str) -> str:
+    return s.strip()
+""",
+            Outcome.VERIFIED,
+        ),
+        (
+            """
+from guarantees import O, complexity
+
+@complexity(O("n"))
+def f(s: str) -> str:
+    return s.strip(None)
+""",
+            Outcome.VERIFIED,
+        ),
+        (
+            """
+from guarantees import O, complexity
+
+@complexity(O("n"))
+def f(s: str) -> str:
+    return s.strip("abc")
+""",
+            Outcome.VERIFIED,
+        ),
+        (
+            """
+from guarantees import O, complexity
+
+@complexity(O("1"))
+def f(prefixes: tuple[str, ...]) -> bool:
+    return "x".startswith(prefixes)
+""",
+            Outcome.INCONCLUSIVE,
+        ),
+        (
+            """
+from guarantees import O, complexity
+
+@complexity(O("n"))
+def f(prefixes: tuple[str, ...]) -> bool:
+    return "x".startswith(prefixes)
+""",
+            Outcome.VERIFIED,
+        ),
+    ],
+    ids=[
+        "strip_chars_not_O1",
+        "lstrip_chars_not_O1",
+        "rstrip_chars_not_O1",
+        "const_recv_strip_chars_On",
+        "strip_s_chars_not_Os",
+        "strip_s_chars_Os_times_chars",
+        "strip_no_arg_On",
+        "strip_none_On",
+        "strip_const_chars_On",
+        "startswith_tuple_not_O1",
+        "startswith_tuple_On",
+    ],
+)
+def test_str_strip_and_startswith_account_for_argument_size(
+    src: str, expected_outcome: Outcome
+) -> None:
+    res = find_check(analyze_source(src), "complexity", function="f")
+    assert res.outcome is expected_outcome

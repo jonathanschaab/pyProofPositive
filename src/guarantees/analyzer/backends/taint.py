@@ -143,17 +143,7 @@ _FAULTY_CONVERSION_CALLS: frozenset[str] = frozenset(
     {"builtins.int", "builtins.float", "builtins.chr", "builtins.ord", "math.sqrt", "math.log", "math.log2"}
 )
 
-_CALLBACK_KWARGS: Mapping[str, frozenset[str]] = {
-    "builtins.sorted": frozenset({"key"}),
-    "builtins.min": frozenset({"key"}),
-    "builtins.max": frozenset({"key"}),
-    "list.sort": frozenset({"key"}),
-    "builtins.list.sort": frozenset({"key"}),
-    "json.dumps": frozenset({"default"}),
-    "json.loads": frozenset(
-        {"object_hook", "object_pairs_hook", "parse_float", "parse_int", "parse_constant"}
-    ),
-}
+from guarantees.analyzer.cost_model import CALLBACK_KWARGS as _CALLBACK_KWARGS
 
 
 @dataclass(frozen=True)

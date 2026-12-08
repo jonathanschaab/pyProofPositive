@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import ast
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from guarantees.analyzer.backends._smt_try_loop import safe_solver_check
@@ -218,6 +218,113 @@ class _AllocBound:
     lower: Any
 
 
+_SAFE_COMPACT_DICT_METHODS: frozenset[str] = frozenset(
+    {"copy", "get", "keys", "values", "items", "setdefault", "update"}
+)
+_DICT_RETAINED_CAP_NAME = "dict_retained_cap"
+
+
+def _is_fresh_compact_dict_expr(
+    expr: ast.expr, st: _MemState, mod: ParsedModule, sid: int
+) -> bool:
+    """Return True when ``expr`` allocates a fresh compact ``dict`` with no deletion history."""
+    if isinstance(expr, (ast.Dict, ast.DictComp)):
+        return True
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.BitOr):
+        lk = _infer_kind(expr.left, st, mod, sid)
+        if lk == "dict":
+            if isinstance(expr.left, ast.Dict) and not expr.left.keys:
+                return True
+            return _is_compact_dict_expr(expr.left, st, mod, sid)
+        return False
+    if isinstance(expr, ast.Call) and mod.scope is not None:
+        ref = mod.scope.resolve_call(expr.func, sid)
+        if ref.is_shadowed_builtin:
+            return False
+        if ref.canonical in ("builtins.dict", "dict.fromkeys", "builtins.dict.fromkeys"):
+            return True
+        if isinstance(expr.func, ast.Attribute) and expr.func.attr == "copy" and not expr.keywords:
+            unbound = is_unbound_container_call(expr, mod, sid)
+            if unbound and len(expr.args) == 1:
+                return _is_compact_dict_expr(expr.args[0], st, mod, sid)
+            if not unbound and not expr.args:
+                return _is_compact_dict_expr(expr.func.value, st, mod, sid)
+    return False
+
+
+def _is_compact_dict_expr(
+    expr: ast.expr, st: _MemState, mod: ParsedModule, sid: int
+) -> bool:
+    if isinstance(expr, ast.Name) and expr.id in st.compact_dicts:
+        return True
+    return _is_fresh_compact_dict_expr(expr, st, mod, sid)
+
+
+def _name_load_preserves_compact_dict(
+    node: ast.Name,
+    parents: Mapping[int, ast.AST],
+    mod: ParsedModule,
+    sid: int,
+) -> bool:
+    parent = parents.get(id(node))
+    if parent is None:
+        return False
+    if isinstance(parent, ast.Attribute) and parent.value is node:
+        gp = parents.get(id(parent))
+        return (
+            isinstance(gp, ast.Call)
+            and gp.func is parent
+            and parent.attr in _SAFE_COMPACT_DICT_METHODS
+        )
+    if isinstance(parent, ast.Call) and mod.scope is not None:
+        if any(a is node for a in parent.args) and len(parent.args) == 1 and not parent.keywords:
+            ref = mod.scope.resolve_call(parent.func, sid)
+            if not ref.is_shadowed_builtin and ref.canonical in (
+                "builtins.len",
+                "builtins.dict",
+                "builtins.bool",
+                "dict.copy",
+                "builtins.dict.copy",
+            ):
+                return True
+        return False
+    if isinstance(parent, ast.Subscript) and parent.value is node:
+        return True
+    if isinstance(parent, ast.Compare) and any(
+        isinstance(op, (ast.In, ast.NotIn)) and cmp is node
+        for op, cmp in zip(parent.ops, parent.comparators)
+    ):
+        return True
+    if isinstance(parent, ast.BinOp) and isinstance(parent.op, ast.BitOr):
+        return parent.left is node or parent.right is node
+    if isinstance(parent, ast.Dict):
+        return any(k is None and v is node for k, v in zip(parent.keys, parent.values))
+    if isinstance(parent, ast.UnaryOp) and isinstance(parent.op, ast.Not):
+        return True
+    return False
+
+
+def _invalidate_compact_dicts_in_expr(
+    expr: ast.AST, st: _MemState, mod: ParsedModule, sid: int
+) -> None:
+    """Drop any dict from ``st.compact_dicts`` that may be deleted from, aliased, or escaped."""
+    if not st.compact_dicts:
+        return
+    parents: dict[int, ast.AST] = {}
+    loads: list[ast.Name] = []
+    stack: list[ast.AST] = [expr]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, ast.Name) and isinstance(cur.ctx, ast.Load) and cur.id in st.compact_dicts:
+            loads.append(cur)
+        for ch in ast.iter_child_nodes(cur):
+            parents[id(ch)] = cur
+            stack.append(ch)
+    for ln in loads:
+        if ln.id in st.compact_dicts and not _name_load_preserves_compact_dict(ln, parents, mod, sid):
+            st.compact_dicts.discard(ln.id)
+
+
 @dataclass
 class _MemState:
     """Flow-sensitive symbolic environment, container lengths, and inferred kinds."""
@@ -225,9 +332,10 @@ class _MemState:
     env: dict[str, SymVal]
     lengths: dict[str, Any]  # var_name -> Z3 Int length (even when array value isn't encoded)
     types: dict[str, str]  # var_name -> kind string ("int"|"float"|"bool"|"str"|"bytes"|"bytearray"|"list"|"dict"|"set"|"tuple"|...)
+    compact_dicts: set[str] = field(default_factory=set)
 
     def copy(self) -> _MemState:
-        return _MemState(dict(self.env), dict(self.lengths), dict(self.types))
+        return _MemState(dict(self.env), dict(self.lengths), dict(self.types), set(self.compact_dicts))
 
 
 # ---------------------------------------------------------------------------
@@ -364,6 +472,19 @@ def check_max_memory(
     model_u = s_up.model()
     est_val = extract_symval(model_u, SymVal(INT_T, peak_bound.upper))
     lim_val = extract_symval(model_u, SymVal(INT_T, limit_expr))
+    has_retained_dict = any(
+        z3.is_ge(ax)
+        and z3.is_const(ax.arg(0))
+        and ax.arg(0).decl().name().startswith(f"__{_DICT_RETAINED_CAP_NAME}_")
+        for ax in ctx.axioms
+    )
+    suggestion = (
+        "CPython `dict.copy()` and `dict | other` may retain historical table capacity after "
+        "deletions or `popitem()` on external or mutated dicts; use `dict(d)` or `{**d}` for a "
+        "compact copy bounded by `len(d)`, or strengthen `@requires`/raise the `@max_memory` budget."
+        if has_retained_dict
+        else "Strengthen `@requires`/loop bounds or raise the `@max_memory` budget."
+    )
     return _mem_inconclusive(
         fn,
         spec.location,
@@ -375,7 +496,7 @@ def check_max_memory(
                     "but no guaranteed over-budget execution path was established."
                 ),
                 location=spec.location,
-                suggestion="Strengthen `@requires`/loop bounds or raise the `@max_memory` budget.",
+                suggestion=suggestion,
             )
         ],
     )
@@ -1174,9 +1295,11 @@ def _stmts_alloc_impl(
     callee_mut = make_callee_mutates_fn(fn, mod, callgraph, stubs)
 
     def _ea(expr: ast.expr, st_override: _MemState | None = None, pc_override: Any = None) -> _AllocBound | None:
+        target_st = cur if st_override is None else st_override
+        _invalidate_compact_dicts_in_expr(expr, target_st, mod, fn_sid)
         return _expr_alloc_bytes(
             expr,
-            cur if st_override is None else st_override,
+            target_st,
             cur_pc if pc_override is None else pc_override,
             ctx,
             fn,
@@ -1257,9 +1380,16 @@ def _stmts_alloc_impl(
                 else:
                     st.env.pop(nm, None)
             st.lengths.pop(nm, None)
+            st.compact_dicts.discard(nm)
 
     def _update_binding(tgt: ast.AST, rhs: ast.expr) -> None:
         if isinstance(tgt, ast.Name):
+            is_fresh_compact = _is_fresh_compact_dict_expr(rhs, cur, mod, fn_sid)
+            _invalidate_compact_dicts_in_expr(rhs, cur, mod, fn_sid)
+            if is_fresh_compact:
+                cur.compact_dicts.add(tgt.id)
+            else:
+                cur.compact_dicts.discard(tgt.id)
             rk = _infer_kind(rhs, cur, mod, fn_sid)
             if rk is not None:
                 cur.types[tgt.id] = rk
@@ -1294,6 +1424,12 @@ def _stmts_alloc_impl(
             snap = cur.copy()
             for te, re in zip(tgt.elts, rhs.elts):
                 if isinstance(te, ast.Name):
+                    is_fc = _is_fresh_compact_dict_expr(re, snap, mod, fn_sid)
+                    _invalidate_compact_dicts_in_expr(re, cur, mod, fn_sid)
+                    if is_fc:
+                        cur.compact_dicts.add(te.id)
+                    else:
+                        cur.compact_dicts.discard(te.id)
                     rk = _infer_kind(re, snap, mod, fn_sid)
                     if rk is not None:
                         cur.types[te.id] = rk
@@ -1534,6 +1670,7 @@ def _stmts_alloc_impl(
                     cur.env.pop(tgt.id, None)
                     cur.lengths.pop(tgt.id, None)
                     cur.types.pop(tgt.id, None)
+                    cur.compact_dicts.discard(tgt.id)
         elif isinstance(stmt, ast.If):
             tb_alloc = _ea(stmt.test)
             if tb_alloc is None:
@@ -2042,7 +2179,8 @@ def _merge_mem_states(
         el = e_st.lengths[k]
         lengths[k] = tl if tl is el else z3.If(cond, tl, el)
     types = {k: v for k, v in t_st.types.items() if e_st.types.get(k) == v}
-    return _MemState(env, lengths, types)
+    compact_dicts = t_st.compact_dicts & e_st.compact_dicts
+    return _MemState(env, lengths, types, compact_dicts)
 
 
 def _prepare_loop_mem_state(
@@ -2124,15 +2262,23 @@ def _prepare_loop_mem_state(
             if attr in ("append", "insert", "add", "setdefault"):
                 _add_chunk(rn, z3.IntVal(1))
             elif attr in ("extend", "update", "symmetric_difference_update"):
-                if args and rn in load_names(args[0]):
+                if any(rn in load_names(a) for a in args):
                     bad_vars.add(rn)
                 elif args:
-                    _add_chunk(rn, _iter_len_z3(args[0], base, path_cond, ctx, mod, fn_sid))
+                    total_al: Any = z3.IntVal(0)
+                    for a in args:
+                        al = _iter_len_z3(a, base, path_cond, ctx, mod, fn_sid)
+                        if al is None:
+                            total_al = None
+                            break
+                        total_al = total_al + al
+                    _add_chunk(rn, total_al)
 
     if bad_vars:
         return (None, z3.IntVal(0))
 
     for nm in sorted(mv):
+        out.compact_dicts.discard(nm)
         if nm in out.env:
             fr = havoc_symval(ctx, f"lp_{nm}", out.env[nm])
             if fr is not None:
@@ -2179,9 +2325,15 @@ def _apply_expr_length_mutation(
         state.env.pop(rn, None)
     elif attr in ("extend", "update", "symmetric_difference_update"):
         cur_l = _var_len_z3(rn, state)
-        al = _iter_len_z3(args[0], state, path_cond, ctx, mod, scope_id) if args else z3.IntVal(0)
-        if cur_l is not None and al is not None:
-            state.lengths[rn] = cur_l + al
+        total_al: Any = z3.IntVal(len(expr.keywords)) if attr == "update" else z3.IntVal(0)
+        for a in args:
+            al = _iter_len_z3(a, state, path_cond, ctx, mod, scope_id)
+            if al is None:
+                total_al = None
+                break
+            total_al = total_al + al
+        if cur_l is not None and total_al is not None:
+            state.lengths[rn] = cur_l + total_al
         else:
             state.lengths.pop(rn, None)
         state.env.pop(rn, None)
@@ -2189,6 +2341,7 @@ def _apply_expr_length_mutation(
         state.lengths[rn] = z3.IntVal(0)
         state.env.pop(rn, None)
     elif attr in ("pop", "popitem", "remove", "discard"):
+        state.compact_dicts.discard(rn)
         cur_l = _var_len_z3(rn, state)
         if cur_l is not None:
             state.lengths[rn] = _nonneg(cur_l - 1)
@@ -2742,8 +2895,13 @@ def _expr_alloc_bytes(
                 if ll is None or rl is None:
                     return None
                 if lk == "dict":
-                    up_add, _ = _dict_table_z3_bounds(ll + rl, mem, z3)
-                    tu = tu + up_add
+                    base_up, _ = _dict_table_z3_bounds(ll + rl, mem, z3)
+                    if _is_compact_dict_expr(node.left, st, mod, sid):
+                        tu = tu + base_up
+                    else:
+                        retained = z3.Int(ctx.fresh_name(_DICT_RETAINED_CAP_NAME))
+                        ctx.axioms.append(retained >= 0)
+                        tu = tu + z3.If(ll <= 0, base_up, base_up + retained)
                 else:
                     tu = tu + mem.set_header_bytes + (ll + rl) * mem.set_entry_bytes
             return _AllocBound(tu, tl)
@@ -3204,10 +3362,13 @@ def _expr_alloc_bytes(
             if attr == "setdefault" and (rkind == "dict" or canon == "dict.setdefault"):
                 return _AllocBound(tu + mem.dict_entry_bytes + mem.int_bytes, tl)
             if attr == "update" and (rkind in ("dict", "set") or canon in ("dict.update", "set.update")):
-                entry_b = mem.dict_entry_bytes if (rkind == "dict" or canon == "dict.update") else mem.set_entry_bytes
+                is_dict_u = rkind == "dict" or canon == "dict.update"
+                if is_dict_u and len(margs) > 1:
+                    return None
+                entry_b = mem.dict_entry_bytes if is_dict_u else mem.set_entry_bytes
                 cnt = z3.IntVal(len(node.keywords))
-                if margs:
-                    al = _iter_len_z3(margs[0], st, pc, ctx, mod, sid)
+                for arg in margs:
+                    al = _iter_len_z3(arg, st, pc, ctx, mod, sid)
                     if al is None:
                         return None
                     cnt = cnt + al
@@ -3229,8 +3390,13 @@ def _expr_alloc_bytes(
                     )
                     return None
                 if rkind == "dict" or canon == "dict.copy":
-                    up_add, lo_add = _dict_table_z3_bounds(rlen, mem, z3)
-                    return _AllocBound(tu + up_add, tl + lo_add)
+                    base_up, base_lo = _dict_table_z3_bounds(rlen, mem, z3)
+                    if _is_compact_dict_expr(recv, st, mod, sid):
+                        return _AllocBound(tu + base_up, tl + base_lo)
+                    retained = z3.Int(ctx.fresh_name(_DICT_RETAINED_CAP_NAME))
+                    ctx.axioms.append(retained >= 0)
+                    up_add = z3.If(rlen <= 0, z3.IntVal(mem.dict_empty_bytes), base_up + retained)
+                    return _AllocBound(tu + up_add, tl + base_lo)
                 if rkind == "set" or canon == "set.copy":
                     add = mem.set_header_bytes + rlen * mem.set_entry_bytes
                     return _AllocBound(tu + add, tl + add)

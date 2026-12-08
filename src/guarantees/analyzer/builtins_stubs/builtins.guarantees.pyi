@@ -206,8 +206,8 @@ def print(value: object) -> None: ...
 @io
 @blocking
 @sink("io")
-@no_raise(allowed=(EOFError, OSError, UnicodeDecodeError, RuntimeError, KeyboardInterrupt))
-def input(prompt: str) -> str: ...
+@no_raise(allowed=(EOFError, OSError, UnicodeDecodeError, UnicodeEncodeError, ValueError, RuntimeError, KeyboardInterrupt))
+def input(prompt: str = "") -> str: ...
 
 @io
 @blocking
@@ -408,21 +408,18 @@ class set:
     @no_io
     @terminates
     @no_raise(allowed=(TypeError,))
-    @complexity(O("n"))
     def update(self, other: object) -> None: ...
 
     @impure
     @no_io
     @terminates
     @no_raise(allowed=(TypeError,))
-    @complexity(O("n"))
     def intersection_update(self, other: object) -> None: ...
 
     @impure
     @no_io
     @terminates
     @no_raise(allowed=(TypeError,))
-    @complexity(O("n"))
     def difference_update(self, other: object) -> None: ...
 
     @impure
@@ -455,8 +452,17 @@ class str:
     @pure
     @terminates
     @no_raise
-    @complexity(O("n"))
-    def strip(self) -> str: ...
+    def strip(self, chars: str | None = None) -> str: ...
+
+    @pure
+    @terminates
+    @no_raise
+    def lstrip(self, chars: str | None = None) -> str: ...
+
+    @pure
+    @terminates
+    @no_raise
+    def rstrip(self, chars: str | None = None) -> str: ...
 
     @pure
     @terminates

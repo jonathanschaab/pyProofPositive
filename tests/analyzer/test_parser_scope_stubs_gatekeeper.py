@@ -1056,14 +1056,18 @@ def test_malformed_stub_override_shadows_lower_precedence_stub(tmp_path: Path) -
 @pytest.mark.parametrize(
     ("allowed", "outcome", "reason"),
     [
-        ("re.PatternError, TypeError, OverflowError", Outcome.REFUTED, ReasonCode.UNHANDLED_RAISE),
         (
-            "re.PatternError, TypeError, IndexError, OverflowError",
+            "re.PatternError, TypeError, OverflowError, RecursionError",
+            Outcome.REFUTED,
+            ReasonCode.UNHANDLED_RAISE,
+        ),
+        (
+            "re.PatternError, TypeError, IndexError, OverflowError, RecursionError",
             Outcome.VERIFIED,
             None,
         ),
     ],
-    ids=["unknown_group_index_error_escapes", "index_and_overflow_allowed"],
+    ids=["unknown_group_index_error_escapes", "all_declared_exceptions_allowed"],
 )
 def test_re_sub_stub_declares_unknown_group_index_error(
     allowed: str, outcome: Outcome, reason: ReasonCode | None
@@ -1086,7 +1090,7 @@ def test_re_sub_stub_declares_unknown_group_index_error(
         (
             "re.match",
             "return re.match(pat, s) is not None",
-            "re.PatternError, TypeError",
+            "re.PatternError, TypeError, RecursionError",
             "bool",
             Outcome.INCONCLUSIVE,
             ReasonCode.UNSUPPORTED_CONSTRUCT,
@@ -1094,7 +1098,7 @@ def test_re_sub_stub_declares_unknown_group_index_error(
         (
             "re.search",
             "return re.search(pat, s) is not None",
-            "re.PatternError, TypeError",
+            "re.PatternError, TypeError, RecursionError",
             "bool",
             Outcome.INCONCLUSIVE,
             ReasonCode.UNSUPPORTED_CONSTRUCT,
@@ -1102,7 +1106,7 @@ def test_re_sub_stub_declares_unknown_group_index_error(
         (
             "re.sub",
             'return re.sub(pat, "x", s)',
-            "re.PatternError, TypeError, IndexError",
+            "re.PatternError, TypeError, IndexError, RecursionError",
             "str",
             Outcome.VERIFIED,
             None,
@@ -1146,6 +1150,114 @@ def test_re_stubs_declare_overflow_error_for_large_quantifiers(
     with_allowed = find_check(analyze_source(src_allowed), "no_raise", function="f")
     assert with_allowed.outcome is allowed_outcome
     assert with_allowed.reason_code is allowed_reason
+
+
+@pytest.mark.parametrize(
+    ("canonical", "call_stmt", "base_allowed", "ret_type", "allowed_outcome", "allowed_reason"),
+    [
+        (
+            "re.match",
+            "return re.match(pat, s) is not None",
+            "re.PatternError, TypeError, OverflowError",
+            "bool",
+            Outcome.INCONCLUSIVE,
+            ReasonCode.UNSUPPORTED_CONSTRUCT,
+        ),
+        (
+            "re.search",
+            "return re.search(pat, s) is not None",
+            "re.PatternError, TypeError, OverflowError",
+            "bool",
+            Outcome.INCONCLUSIVE,
+            ReasonCode.UNSUPPORTED_CONSTRUCT,
+        ),
+        (
+            "re.sub",
+            'return re.sub(pat, "x", s)',
+            "re.PatternError, TypeError, IndexError, OverflowError",
+            "str",
+            Outcome.VERIFIED,
+            None,
+        ),
+    ],
+    ids=["re_match", "re_search", "re_sub"],
+)
+def test_re_stubs_declare_recursion_error_for_nested_patterns(
+    canonical: str,
+    call_stmt: str,
+    base_allowed: str,
+    ret_type: str,
+    allowed_outcome: Outcome,
+    allowed_reason: ReasonCode | None,
+) -> None:
+    entry = StubRegistry.load().lookup(canonical)
+    assert entry is not None
+    no_raise_specs = entry.get(GuaranteeKind.NO_RAISE)
+    assert any("RecursionError" in spec.allowed_exceptions for spec in no_raise_specs)
+
+    src_missing = (
+        "import re\n"
+        "from guarantees import no_raise\n\n"
+        f"@no_raise(allowed=({base_allowed}))\n"
+        f"def f(pat: str, s: str) -> {ret_type}:\n"
+        f"    {call_stmt}\n"
+    )
+    refuted = find_check(analyze_source(src_missing), "no_raise", function="f")
+    assert refuted.outcome is Outcome.REFUTED
+    assert refuted.reason_code is ReasonCode.UNHANDLED_RAISE
+    assert refuted.counterexample is not None
+    assert refuted.counterexample.exception_type == "RecursionError"
+
+    src_allowed = (
+        "import re\n"
+        "from guarantees import no_raise\n\n"
+        f"@no_raise(allowed=({base_allowed}, RecursionError))\n"
+        f"def f(pat: str, s: str) -> {ret_type}:\n"
+        f"    {call_stmt}\n"
+    )
+    with_allowed = find_check(analyze_source(src_allowed), "no_raise", function="f")
+    assert with_allowed.outcome is allowed_outcome
+    assert with_allowed.reason_code is allowed_reason
+
+
+@pytest.mark.parametrize(
+    ("allowed", "expected_outcome", "expected_exc"),
+    [
+        (
+            "EOFError, OSError, UnicodeDecodeError, RuntimeError, KeyboardInterrupt",
+            Outcome.REFUTED,
+            "UnicodeEncodeError",
+        ),
+        (
+            "EOFError, OSError, UnicodeDecodeError, UnicodeEncodeError, RuntimeError, KeyboardInterrupt",
+            Outcome.REFUTED,
+            "ValueError",
+        ),
+        (
+            "EOFError, OSError, UnicodeDecodeError, UnicodeEncodeError, ValueError, RuntimeError, KeyboardInterrupt",
+            Outcome.VERIFIED,
+            None,
+        ),
+    ],
+    ids=["missing_unicode_encode_error", "missing_value_error", "all_input_exceptions_allowed"],
+)
+def test_input_stub_declares_unicode_encode_error_and_value_error(
+    allowed: str, expected_outcome: Outcome, expected_exc: str | None
+) -> None:
+    src = (
+        "from guarantees import no_raise\n\n"
+        f"@no_raise(allowed=({allowed}))\n"
+        "def f(prompt: str) -> str:\n"
+        "    return input(prompt)\n"
+    )
+    res = find_check(analyze_source(src), "no_raise", function="f")
+    assert res.outcome is expected_outcome
+    if expected_exc is not None:
+        assert res.reason_code is ReasonCode.UNHANDLED_RAISE
+        assert res.counterexample is not None
+        assert res.counterexample.exception_type == expected_exc
+    else:
+        assert res.reason_code is None
 
 
 @pytest.mark.parametrize(

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 
 from guarantees.complexity import BigO, O
 
@@ -38,10 +40,14 @@ class MemoryModel:
     bytes_header_bytes: int = 33
 
     def dict_table_bytes(self, count: int) -> int:
-        """Worst-case 64-bit CPython combined ``dict`` allocation (bytes) for ``count`` items.
+        """Worst-case 64-bit CPython compact combined ``dict`` allocation (bytes) for ``count`` items.
 
         Models power-of-2 table capacity ``S >= 8`` with ``(S * 2) // 3 >= count``
-        and the ``dk_indices`` element width (1, 2, 4, or 8 bytes).
+        and the ``dk_indices`` element width (1, 2, 4, or 8 bytes) for a freshly
+        constructed table with no prior deletions or ``popitem()`` calls (e.g.
+        ``dict(d)``, ``{**d}``, dict literals/comprehensions). Note that
+        ``d.copy()`` and ``d | other`` on an existing ``dict`` can retain a
+        larger historical table after deletions or ``popitem()``.
         """
         if count <= 0:
             return self.dict_empty_bytes
@@ -72,9 +78,13 @@ class PrimitiveCostSpec:
     - ``"const"``: constant independent of operand sizes
     - ``"self"``: method receiver (``recv.method(...)``)
     - ``"arg0"``: first positional argument (``fn(x, ...)``)
+    - ``"all_args"``: sum of all positional iterable arguments (``s.update(a, b, ...)``)
     - ``"numeric_sum"``: ``O(n)`` on ``arg0`` only when ``start`` (default ``0``) and iterable elements are provably numeric (``int``/``float``/``bool``); sequence concatenation (e.g. ``sum(xs, [])``) is unmodeled
     - ``"arg0_or_const"``: ``O(1)`` for 2+ scalar args (``min(a, b)``), ``arg0`` for 1-arg iterable
     - ``"self_plus_arg0"``: sum of receiver and first arg sizes
+    - ``"self_plus_all_args"``: receiver size plus sum of all positional iterable arguments
+    - ``"self_strip_arg0"``: ``O(len(self))`` with no/``None`` ``chars``; ``O(len(self) + len(chars) + len(self) * len(chars))`` when explicit ``chars`` is supplied
+    - ``"self_prefix_arg0"``: ``O(len(self))`` for a single string prefix/suffix; ``O(len(self) * len(arg0) + len(arg0))`` for a tuple of prefixes/suffixes
     - ``"self_times_arg1"``: product of receiver and second arg sizes (e.g. ``str.replace``)
     - ``"pop_method"``: ``O(1)`` only for 0-arg ``pop()`` or literal ``pop(-1)``; ``O(n)`` on ``self`` otherwise
     - ``"unknown"``: data/callback-dependent bound that cannot be bounded statically without special handling
@@ -149,20 +159,22 @@ PRIMITIVE_COST_SPECS: dict[str, PrimitiveCostSpec] = {
     "set.pop": PrimitiveCostSpec(O("1"), "const"),
     "set.clear": PrimitiveCostSpec(O("n"), "self"),
     "set.copy": PrimitiveCostSpec(O("n"), "self"),
-    "set.update": PrimitiveCostSpec(O("n"), "arg0"),
-    "set.intersection_update": PrimitiveCostSpec(O("n"), "self_plus_arg0"),
-    "set.difference_update": PrimitiveCostSpec(O("n"), "arg0"),
+    "set.update": PrimitiveCostSpec(O("n"), "all_args"),
+    "set.intersection_update": PrimitiveCostSpec(O("n"), "self_plus_all_args"),
+    "set.difference_update": PrimitiveCostSpec(O("n"), "all_args"),
     "set.symmetric_difference_update": PrimitiveCostSpec(O("n"), "arg0"),
     # str methods
     "str.lower": PrimitiveCostSpec(O("n"), "self"),
     "str.upper": PrimitiveCostSpec(O("n"), "self"),
-    "str.strip": PrimitiveCostSpec(O("n"), "self"),
+    "str.strip": PrimitiveCostSpec(O("n"), "self_strip_arg0"),
+    "str.lstrip": PrimitiveCostSpec(O("n"), "self_strip_arg0"),
+    "str.rstrip": PrimitiveCostSpec(O("n"), "self_strip_arg0"),
     "str.replace": PrimitiveCostSpec(O("n"), "self_times_arg1"),
     "str.split": PrimitiveCostSpec(O("n"), "self"),
     "str.join": PrimitiveCostSpec(None, "unknown"),
     "str.format": PrimitiveCostSpec(None, "unknown"),
-    "str.startswith": PrimitiveCostSpec(O("n"), "self"),
-    "str.endswith": PrimitiveCostSpec(O("n"), "self"),
+    "str.startswith": PrimitiveCostSpec(O("n"), "self_prefix_arg0"),
+    "str.endswith": PrimitiveCostSpec(O("n"), "self_prefix_arg0"),
     "str.find": PrimitiveCostSpec(O("n"), "self_times_arg0"),
     "str.isdigit": PrimitiveCostSpec(O("n"), "self"),
     "str.isalpha": PrimitiveCostSpec(O("n"), "self"),
@@ -195,11 +207,28 @@ PRIMITIVE_COST_SPECS: dict[str, PrimitiveCostSpec] = {
     "html.escape": PrimitiveCostSpec(O("n"), "arg0"),
     "html.unescape": PrimitiveCostSpec(O("n"), "arg0"),
     "shlex.quote": PrimitiveCostSpec(O("n"), "arg0"),
-    "json.dumps": PrimitiveCostSpec(None, "unknown", frozenset({"default"})),
+    "json.dumps": PrimitiveCostSpec(None, "unknown", frozenset({"cls", "default"})),
+    "json.dump": PrimitiveCostSpec(None, "unknown", frozenset({"cls", "default"})),
     "json.loads": PrimitiveCostSpec(
-        O("n"), "arg0", frozenset({"object_hook", "parse_float", "parse_int", "parse_constant", "object_pairs_hook"})
+        O("n"),
+        "arg0",
+        frozenset({"cls", "object_hook", "parse_float", "parse_int", "parse_constant", "object_pairs_hook"}),
+    ),
+    "json.load": PrimitiveCostSpec(
+        None,
+        "unknown",
+        frozenset({"cls", "object_hook", "parse_float", "parse_int", "parse_constant", "object_pairs_hook"}),
     ),
 }
+
+# Single source of truth for stdlib/builtin hook keyword arguments that invoke caller-supplied
+# functions or subclasses (shared across effect, security, termination, lowering, and complexity).
+CALLBACK_KWARGS: Mapping[str, frozenset[str]] = MappingProxyType(
+    {
+        **{k: spec.callback_kwargs for k, spec in PRIMITIVE_COST_SPECS.items() if spec.callback_kwargs},
+        "builtins.list.sort": frozenset({"key"}),
+    }
+)
 
 # Derived legacy mapping for callers expecting canonical -> BigO when statically bounded.
 PRIMITIVE_TIME_COSTS: dict[str, BigO] = {

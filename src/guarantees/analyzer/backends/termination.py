@@ -29,7 +29,7 @@ from guarantees.analyzer.backends.smt_expr import (
 )
 from guarantees.analyzer.backends.smt_single import _PathState, _SymRunner
 from guarantees.analyzer.callgraph import CallGraph, CallSite
-from guarantees.analyzer.cost_model import DEFAULT_MEMORY_MODEL, MemoryModel
+from guarantees.analyzer.cost_model import CALLBACK_KWARGS, DEFAULT_MEMORY_MODEL, MemoryModel
 from guarantees.analyzer.exceptions_hierarchy import BUILTIN_EXCEPTION_NAMES, normalize_exc_name
 from guarantees.analyzer.ir import (
     AssignInstr,
@@ -2456,9 +2456,15 @@ def _verify_non_scc_callees(
         if site.callee_key in scc_set:
             continue
 
-        # Check callback kwargs (e.g. `sorted(arr, key=fn)`) for unverified callables.
+        # Check callback/hook kwargs (e.g. `key=fn`, `cls=CustomDecoder`) for unverified callables.
+        cb_names = CALLBACK_KWARGS.get(site.callee_key or "")
         for kw in site.call_node.keywords:
-            if kw.arg == "key" and not isinstance(kw.value, ast.Lambda):
+            if (
+                cb_names is not None
+                and kw.arg in cb_names
+                and not isinstance(kw.value, ast.Lambda)
+                and not (isinstance(kw.value, ast.Constant) and kw.value.value is None)
+            ):
                 if m_mod.scope is not None:
                     kref = m_mod.scope.resolve_call(kw.value, fn_sid)
                     kkey = callgraph.canonical_to_key.get(kref.canonical or "", kref.canonical)
@@ -2472,9 +2478,9 @@ def _verify_non_scc_callees(
                         hints.append(
                             Hint(
                                 code=ReasonCode.MISSING_CALLEE_SPEC,
-                                message=f"Callback argument `key={ast.unparse(kw.value)}` on line {site.location.line} lacks `@terminates`.",
+                                message=f"Callback argument `{kw.arg}={ast.unparse(kw.value)}` on line {site.location.line} lacks `@terminates`.",
                                 location=site.location,
-                                suggestion="Annotate the callback with `@terminates` or use an inline lambda.",
+                                suggestion="Annotate the callback with `@terminates`, pass `None`, or use an inline lambda.",
                             )
                         )
 

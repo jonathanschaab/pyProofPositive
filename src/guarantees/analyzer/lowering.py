@@ -1218,7 +1218,12 @@ class _SSABuilder:
         spec = lookup_primitive_cost_spec(canon)
         loc = self._loc(node)
         if spec is not None:
-            has_callback = any(kw.arg in spec.callback_kwargs for kw in node.keywords if kw.arg)
+            has_callback = any(
+                kw.arg in spec.callback_kwargs
+                and not (isinstance(kw.value, ast.Constant) and kw.value.value is None)
+                for kw in node.keywords
+                if kw.arg
+            )
             if has_callback or spec.bound is None:
                 bb.instrs.append(
                     GhostTick(
@@ -1266,6 +1271,81 @@ class _SSABuilder:
                         canonical_callee=canon,
                         is_conditional=conditional,
                         is_unknown=not is_num,
+                    )
+                )
+            elif spec.size_source in ("all_args", "self_plus_all_args"):
+                is_unbound = (
+                    isinstance(node.func, ast.Attribute)
+                    and isinstance(node.func.value, ast.Name)
+                    and node.func.value.id in _BUILTIN_CONTAINER_TYPE_NAMES
+                )
+                recv = (
+                    (node.args[0] if node.args else None)
+                    if is_unbound
+                    else (node.func.value if isinstance(node.func, ast.Attribute) else None)
+                )
+                iter_args = node.args[1:] if is_unbound else node.args
+                if spec.size_source == "self_plus_all_args" and recv is not None:
+                    bb.instrs.append(
+                        GhostTick(
+                            cost_expr="n",
+                            units=1,
+                            location=loc,
+                            size_expr=recv,
+                            canonical_callee=canon,
+                            is_conditional=conditional,
+                        )
+                    )
+                for arg in iter_args:
+                    is_star = isinstance(arg, ast.Starred)
+                    bb.instrs.append(
+                        GhostTick(
+                            cost_expr="unknown" if is_star else "n",
+                            units=1,
+                            location=loc,
+                            size_expr=None if is_star else arg,
+                            canonical_callee=canon,
+                            is_conditional=conditional,
+                            is_unknown=is_star,
+                        )
+                    )
+                if spec.size_source == "all_args" and not iter_args:
+                    bb.instrs.append(
+                        GhostTick(
+                            cost_expr="1",
+                            units=1,
+                            location=loc,
+                            canonical_callee=canon,
+                            is_conditional=conditional,
+                        )
+                    )
+            elif spec.size_source == "self_strip_arg0":
+                recv = node.func.value if isinstance(node.func, ast.Attribute) else None
+                has_dynamic_chars = bool(node.args) and not (
+                    isinstance(node.args[0], ast.Constant)
+                    and (node.args[0].value is None or isinstance(node.args[0].value, str))
+                )
+                bb.instrs.append(
+                    GhostTick(
+                        cost_expr="n^2" if has_dynamic_chars else "n",
+                        units=1,
+                        location=loc,
+                        size_expr=recv,
+                        canonical_callee=canon,
+                        is_conditional=conditional,
+                    )
+                )
+            elif spec.size_source == "self_prefix_arg0":
+                recv = node.func.value if isinstance(node.func, ast.Attribute) else None
+                is_const_str = bool(node.args) and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str)
+                bb.instrs.append(
+                    GhostTick(
+                        cost_expr="n" if is_const_str else "n^2",
+                        units=1,
+                        location=loc,
+                        size_expr=recv,
+                        canonical_callee=canon,
+                        is_conditional=conditional,
                     )
                 )
             elif spec.size_source in ("self_times_arg1", "self_times_arg0"):
@@ -1411,19 +1491,38 @@ class _SSABuilder:
                 )
             )
         elif short == "set.update":
-            src = node.args[0] if node.args else None
-            cnt, is_unk = self._emit_len_count(src, scope_id)
-            bb.instrs.append(
-                GhostAlloc(
-                    kind="set_update",
-                    base_bytes=0,
-                    per_item_bytes=self.mem.set_entry_bytes,
-                    count_expr=cnt,
-                    location=loc,
-                    is_conditional=conditional,
-                    is_unknown=is_unk,
-                )
+            is_unbound = (
+                isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id in _BUILTIN_CONTAINER_TYPE_NAMES
             )
+            iter_args = node.args[1:] if is_unbound else node.args
+            for src in iter_args:
+                if isinstance(src, ast.Starred):
+                    bb.instrs.append(
+                        GhostAlloc(
+                            kind="set_update",
+                            base_bytes=0,
+                            per_item_bytes=self.mem.set_entry_bytes,
+                            count_expr=None,
+                            location=loc,
+                            is_conditional=conditional,
+                            is_unknown=True,
+                        )
+                    )
+                else:
+                    cnt, is_unk = self._emit_len_count(src, scope_id)
+                    bb.instrs.append(
+                        GhostAlloc(
+                            kind="set_update",
+                            base_bytes=0,
+                            per_item_bytes=self.mem.set_entry_bytes,
+                            count_expr=cnt,
+                            location=loc,
+                            is_conditional=conditional,
+                            is_unknown=is_unk,
+                        )
+                    )
         del env  # reserved for receiver/argument type refinements
 
     def _build_unpack_target(

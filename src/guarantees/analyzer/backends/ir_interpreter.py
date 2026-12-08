@@ -3188,9 +3188,11 @@ class _SSAInterpreter:
                             raise InterpreterUnsupportedError("Cannot bound `set.intersection_update`.")
                         self._record_bigo(recv_sz)
                 mat_args: list[Any] = []
+                total_added = 0
                 for idx_a, a in enumerate(args):
                     items = self._materialize_iterable(a, f"set.{mname}")
-                    if mname in ("update", "symmetric_difference_update") and len(recv) + len(items) > _MAX_SEQ_LEN:
+                    total_added += len(items)
+                    if mname in ("update", "symmetric_difference_update") and len(recv) + total_added > _MAX_SEQ_LEN:
                         raise StepLimitExceededError(f"set.{mname} exceeded max length.")
                     if self.track_bigo and items:
                         self._record_iter_arg_bigo(f"set.{mname}", arg_nodes[idx_a], sizes, sid, nlogn=False)
@@ -3262,6 +3264,36 @@ class _SSAInterpreter:
                     if nsz is None:
                         raise InterpreterUnsupportedError(f"Cannot bound `str.{mname}` pattern size.")
                     self._record_bigo(self._safe_mul_bigo(recv_sz, nsz, f"str.{mname}"))
+                return (getattr(recv, mname)(*args, **kwargs), recv_c and args_c)
+
+            if mname in ("strip", "lstrip", "rstrip") and args and args[0] is not None:
+                if not isinstance(args[0], str):
+                    raise TypeError(f"{mname} arg must be None or str")
+                chars_len = len(args[0])
+                self._step(chars_len + len(recv) * max(1, chars_len))
+                self._check_seq_alloc(len(recv), f"str.{mname}")
+                if self.track_bigo and (len(recv) > 0 or chars_len > 0):
+                    if recv_sz is None or not arg_nodes or arg_nodes[0] is None:
+                        raise InterpreterUnsupportedError(f"Cannot bound `str.{mname}` complexity.")
+                    csz = expr_size_bigo(arg_nodes[0], self.size_map, var_sizes=sizes, mod=self.mod, scope_id=sid)
+                    if csz is None:
+                        raise InterpreterUnsupportedError(f"Cannot bound `str.{mname}` chars size.")
+                    self._record_bigo(
+                        recv_sz.add(csz).add(self._safe_mul_bigo(recv_sz, csz, f"str.{mname}"))
+                    )
+                return (getattr(recv, mname)(*args, **kwargs), recv_c and args_c)
+
+            if mname in ("startswith", "endswith") and args and isinstance(args[0], tuple):
+                self._step(len(args[0]) * max(1, len(recv)))
+                if self.track_bigo and args[0]:
+                    if recv_sz is None or not arg_nodes or arg_nodes[0] is None:
+                        raise InterpreterUnsupportedError(f"Cannot bound `str.{mname}` complexity.")
+                    psz = expr_size_bigo(arg_nodes[0], self.size_map, var_sizes=sizes, mod=self.mod, scope_id=sid)
+                    if psz is None:
+                        raise InterpreterUnsupportedError(f"Cannot bound `str.{mname}` tuple size.")
+                    self._record_bigo(
+                        recv_sz.add(psz).add(self._safe_mul_bigo(recv_sz, psz, f"str.{mname}"))
+                    )
                 return (getattr(recv, mname)(*args, **kwargs), recv_c and args_c)
 
             # Linear string methods.

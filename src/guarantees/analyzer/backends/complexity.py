@@ -769,7 +769,7 @@ def _infer_expr_kind(
                     return "frozenset"
                 if c == "builtins.tuple":
                     return "tuple"
-                if c in ("builtins.str", "builtins.repr", "builtins.chr", "str.lower", "str.upper", "str.strip", "str.replace", "str.join", "str.format"):
+                if c in ("builtins.str", "builtins.repr", "builtins.chr", "str.lower", "str.upper", "str.strip", "str.lstrip", "str.rstrip", "str.replace", "str.join", "str.format"):
                     return "str"
                 if c in ("builtins.bytes", "str.encode"):
                     return "bytes"
@@ -1768,7 +1768,12 @@ def infer_expr_complexity(
         # 1. Built-in / stdlib primitive table from `cost_model.py` (receiver-aware).
         pspec = lookup_primitive_cost_spec(canon)
         if pspec is not None and canon is not None:
-            if any(kw.arg in pspec.callback_kwargs for kw in node.keywords if kw.arg):
+            if any(
+                kw.arg in pspec.callback_kwargs
+                and not (isinstance(kw.value, ast.Constant) and kw.value.value is None)
+                for kw in node.keywords
+                if kw.arg
+            ):
                 _note(
                     ReasonCode.COMPLEXITY_UNPROVEN,
                     f"Callback keyword argument in `{ast.unparse(node)}` on line {node.lineno} cannot be bounded statically.",
@@ -2201,7 +2206,62 @@ def _primitive_operand_size(
     if size_source in ("arg0", "numeric_sum"):
         if not pos_args:
             return BigO.constant()
+        if canon in ("set.symmetric_difference_update", "builtins.set.symmetric_difference_update") and len(pos_args) != 1:
+            return None
         return _sz(pos_args[0], iterable=(canon in _ITERABLE_ARG0_BUILTINS))
+    if size_source == "all_args":
+        acc = BigO.constant()
+        is_iter = canon in _ITERABLE_ARG0_BUILTINS
+        for arg in pos_args:
+            s_arg = _sz(arg, iterable=is_iter)
+            if s_arg is None:
+                return None
+            acc = acc.add(s_arg)
+        return acc
+    if size_source == "self_plus_all_args":
+        if recv_expr is None:
+            return None
+        acc = _sz(recv_expr)
+        if acc is None:
+            return None
+        is_iter = canon in _ITERABLE_ARG0_BUILTINS
+        for arg in pos_args:
+            s_arg = _sz(arg, iterable=is_iter)
+            if s_arg is None:
+                return None
+            acc = acc.add(s_arg)
+        return acc
+    if size_source == "self_strip_arg0":
+        if recv_expr is None or len(pos_args) > 1:
+            return None
+        s_self = _sz(recv_expr)
+        if s_self is None:
+            return None
+        if not pos_args or (isinstance(pos_args[0], ast.Constant) and pos_args[0].value is None):
+            return s_self
+        s_chars = _sz(pos_args[0])
+        if s_chars is None:
+            return None
+        try:
+            return s_self.add(s_chars).add(s_self.mul(s_chars))
+        except InvalidSpecError:
+            return None
+    if size_source == "self_prefix_arg0":
+        if recv_expr is None or not pos_args:
+            return None
+        s_self = _sz(recv_expr)
+        if s_self is None:
+            return None
+        p_kind = _infer_expr_kind(pos_args[0], cur_types, mod, cur_sid)
+        if p_kind == "str":
+            return s_self
+        s_pref = _sz(pos_args[0])
+        if s_pref is None:
+            return None
+        try:
+            return s_self.add(s_pref).add(s_self.mul(s_pref))
+        except InvalidSpecError:
+            return None
     if size_source == "arg0_or_const":
         if len(pos_args) >= 2:
             # Comparing two scalar numbers is O(1); comparing sequences takes up to their length.
@@ -2422,11 +2482,17 @@ def _apply_loop_growth(
                 _record_growth(rn, BigO.constant())
                 handled_seq.add(rn)
             elif attr in ("extend", "update", "symmetric_difference_update"):
-                if args and rn in load_names(args[0]):
+                if any(rn in load_names(a) for a in args):
                     exponential_vars.add(rn)
                 elif args:
-                    csz = iter_size_bigo(args[0], size_map, var_sizes=base_sizes, mod=mod, scope_id=scope_id)
-                    _record_growth(rn, csz)
+                    total_csz: BigO | None = BigO.constant()
+                    for a in args:
+                        csz = iter_size_bigo(a, size_map, var_sizes=base_sizes, mod=mod, scope_id=scope_id)
+                        if csz is None:
+                            total_csz = None
+                            break
+                        total_csz = total_csz.add(csz)
+                    _record_growth(rn, total_csz)
                 handled_seq.add(rn)
         elif isinstance(node, ast.Assign):
             for tgt in node.targets:
@@ -3235,12 +3301,14 @@ def _update_expr_mutation_sizes(
             sizes[rn] = cur.add(BigO.constant())
     elif attr in ("extend", "update", "symmetric_difference_update"):
         cur = sizes.get(rn)
-        asz = (
-            iter_size_bigo(args[0], size_map, var_sizes=sizes, mod=mod, scope_id=scope_id)
-            if args
-            else BigO.constant()
-        )
-        sizes[rn] = cur.add(asz) if (cur is not None and asz is not None) else None
+        total_asz: BigO | None = BigO.constant()
+        for a in args:
+            asz = iter_size_bigo(a, size_map, var_sizes=sizes, mod=mod, scope_id=scope_id)
+            if asz is None:
+                total_asz = None
+                break
+            total_asz = total_asz.add(asz)
+        sizes[rn] = cur.add(total_asz) if (cur is not None and total_asz is not None) else None
     elif attr == "clear":
         sizes[rn] = BigO.constant()
 
