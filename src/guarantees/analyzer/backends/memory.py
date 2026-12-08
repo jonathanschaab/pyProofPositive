@@ -92,6 +92,58 @@ from guarantees.specs import GuaranteeKind
 _MAX_SAFE_SHIFT_BITS = 50
 _MAX_SAFE_MODULUS = 1 << 58
 _BYTEARRAY_HEADER_BYTES = 56
+_TYPE_ALIAS_NODE: type[ast.AST] | None = getattr(ast, "TypeAlias", None)
+
+
+def _dict_table_z3_bounds(count: Any, mem: MemoryModel, z3: Any) -> tuple[Any, Any]:
+    """Return conservative ``(upper, lower)`` Z3 byte bounds for a ``dict`` of size ``count``.
+
+    For :data:`DEFAULT_MEMORY_MODEL`, models 64-bit CPython power-of-2 capacity doubling
+    at 2/3 load factor across all ``dk_indices`` widths (1, 2, 4, and 8 bytes).
+    """
+    struct_overhead = mem.dict_header_bytes - (8 * 1 + 5 * 24)
+    if z3.is_int_value(count) and count.as_long() >= 0 and mem == DEFAULT_MEMORY_MODEL:
+        n_val = count.as_long()
+        up = z3.IntVal(mem.dict_table_bytes(n_val))
+    elif mem == DEFAULT_MEMORY_MODEL:
+        up = z3.If(
+            count <= 0,
+            z3.IntVal(mem.dict_empty_bytes),
+            z3.If(
+                count <= 5,
+                z3.IntVal(mem.dict_header_bytes),
+                z3.If(
+                    count <= 85,
+                    z3.IntVal(struct_overhead) + 51 * count,
+                    z3.If(
+                        count <= 21_845,
+                        z3.IntVal(struct_overhead) + 54 * count,
+                        z3.If(
+                            count <= 1_431_655_765,
+                            z3.IntVal(struct_overhead) + 60 * count,
+                            z3.IntVal(struct_overhead) + 72 * count,
+                        ),
+                    ),
+                ),
+            ),
+        )
+    else:
+        up = mem.dict_header_bytes + count * mem.dict_entry_bytes
+
+    if mem == DEFAULT_MEMORY_MODEL:
+        # Compact unicode tables hold 16 B/entry plus >= 1 B index per ~1.5 slots (>= 17 B/entry).
+        lo = z3.If(
+            count <= 0,
+            z3.IntVal(mem.dict_empty_bytes),
+            z3.If(
+                count <= 5,
+                z3.IntVal(mem.dict_header_bytes),
+                z3.IntVal(struct_overhead) + 17 * count,
+            ),
+        )
+    else:
+        lo = z3.If(count <= 0, z3.IntVal(mem.dict_empty_bytes), z3.IntVal(mem.dict_header_bytes))
+    return (up, lo)
 _ZERO_ALLOC_CALLS: frozenset[str] = frozenset(
     {
         "builtins.len",
@@ -1304,7 +1356,7 @@ def _stmts_alloc_impl(
                     cur.env.pop(nm, None)
                     cur.lengths.pop(nm, None)
             continue
-        if isinstance(stmt, ast.TypeAlias):
+        if _TYPE_ALIAS_NODE is not None and isinstance(stmt, _TYPE_ALIAS_NODE):
             if isinstance(stmt.name, ast.Name):
                 cur.env.pop(stmt.name.id, None)
                 cur.lengths.pop(stmt.name.id, None)
@@ -2688,7 +2740,8 @@ def _expr_alloc_bytes(
                 if ll is None or rl is None:
                     return None
                 if lk == "dict":
-                    tu = tu + mem.dict_header_bytes + (ll + rl) * mem.dict_entry_bytes
+                    up_add, _ = _dict_table_z3_bounds(ll + rl, mem, z3)
+                    tu = tu + up_add
                 else:
                     tu = tu + mem.set_header_bytes + (ll + rl) * mem.set_entry_bytes
             return _AllocBound(tu, tl)
@@ -3088,8 +3141,8 @@ def _expr_alloc_bytes(
                 if canon in ("builtins.set", "builtins.frozenset"):
                     add_u = mem.set_header_bytes + cnt * (mem.set_entry_bytes + extra_elem)
                     return _AllocBound(tu + add_u, tl + mem.set_header_bytes)
-                add_u = mem.dict_header_bytes + (cnt + len(node.keywords)) * mem.dict_entry_bytes
-                return _AllocBound(tu + add_u, tl + mem.dict_header_bytes)
+                add_u, add_l = _dict_table_z3_bounds(cnt + len(node.keywords), mem, z3)
+                return _AllocBound(tu + add_u, tl + add_l)
             return None
 
         if canon in ("builtins.bytes", "builtins.bytearray"):
@@ -3174,8 +3227,8 @@ def _expr_alloc_bytes(
                     )
                     return None
                 if rkind == "dict" or canon == "dict.copy":
-                    add = mem.dict_header_bytes + rlen * mem.dict_entry_bytes
-                    return _AllocBound(tu + add, tl + add)
+                    up_add, lo_add = _dict_table_z3_bounds(rlen, mem, z3)
+                    return _AllocBound(tu + up_add, tl + lo_add)
                 if rkind == "set" or canon == "set.copy":
                     add = mem.set_header_bytes + rlen * mem.set_entry_bytes
                     return _AllocBound(tu + add, tl + add)

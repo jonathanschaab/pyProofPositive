@@ -396,7 +396,7 @@ def check_thread_safe_all(
 
     # Step 1: Bottom-up SCC fixed-point of locks each function may acquire (for recursive deadlock checks).
     locks_may_acquire: dict[str, set[str]] = {k: set() for k in callgraph.functions}
-    for scc in callgraph.tarjan_scc():
+    for scc in callgraph.tarjan_scc(include_deferred=True):
         changed = True
         iters = 0
         cap = max(32, len(scc) * 2 + 8)

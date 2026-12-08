@@ -487,7 +487,7 @@ def compute_effect_summaries(
         cfg_cache[key] = built
         return built
 
-    for scc in callgraph.tarjan_scc():
+    for scc in callgraph.tarjan_scc(include_deferred=True):
         max_iters = min(_MAX_SCC_ITERATIONS_CAP, max(32, len(scc) * 2 + 8))
         changed = True
         iterations = 0

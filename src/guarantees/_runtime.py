@@ -467,19 +467,31 @@ def _call_predicate(
             if k not in used:
                 kw_args[k] = v
 
+    pending_err: GuaranteeViolationError | None = None
     try:
         return bool(predicate(*pos_args, **kw_args))
     except GuaranteeViolationError:
         raise
     except Exception as exc:  # noqa: BLE001
-        raise GuaranteeViolationError(
-            function=qualname,
-            guarantee=guarantee,
-            detail=f"Predicate raised {type(exc).__name__}: {exc}",
-            inputs=bound_args,
-            result=None if result is UNSET else result,
-            redacted_keys=redacted,
-        ) from exc
+        if redacted:
+            pending_err = GuaranteeViolationError(
+                function=qualname,
+                guarantee=guarantee,
+                detail=f"Predicate raised {type(exc).__name__} (details redacted).",
+                inputs=bound_args,
+                result=None if result is UNSET else result,
+                redacted_keys=redacted,
+            )
+        else:
+            raise GuaranteeViolationError(
+                function=qualname,
+                guarantee=guarantee,
+                detail=f"Predicate raised {type(exc).__name__}: {exc}",
+                inputs=bound_args,
+                result=None if result is UNSET else result,
+                redacted_keys=redacted,
+            ) from exc
+    raise pending_err
 
 
 def _build_wrapper(
@@ -540,11 +552,21 @@ def _build_wrapper(
         saved_shapes = [(name, get_runtime_shape(arg_map[name])) for name in resolved_shape_args if name in arg_map]
         return arg_map, saved_shapes
 
-    def _check_exc(exc: BaseException, arg_map: dict[str, Any]) -> None:
+    def _check_exc(exc: BaseException, arg_map: dict[str, Any]) -> GuaranteeViolationError | None:
         if isinstance(exc, GuaranteeViolationError):
-            return
+            return None
         for nr in no_raise_specs:
             if not isinstance(exc, nr.allowed):
+                if redacted:
+                    # Returned and raised outside the `except` handler so neither
+                    # `__cause__` nor `__context__` retains the secret-bearing exception.
+                    return GuaranteeViolationError(
+                        function=qualname,
+                        guarantee="no_raise",
+                        detail=f"Unexpected {type(exc).__name__} (details redacted).",
+                        inputs=arg_map,
+                        redacted_keys=redacted,
+                    )
                 raise GuaranteeViolationError(
                     function=qualname,
                     guarantee="no_raise",
@@ -552,6 +574,7 @@ def _build_wrapper(
                     inputs=arg_map,
                     redacted_keys=redacted,
                 ) from exc
+        return None
 
     def _register(fn_obj: Callable[..., Any]) -> Callable[..., Any]:
         fn_obj.__guarantees__ = all_specs  # type: ignore[attr-defined]
@@ -565,12 +588,16 @@ def _build_wrapper(
         @functools.wraps(orig)
         async def asyncgen_wrapper(*args: Any, **kwargs: Any) -> Any:
             arg_map, _ = _run_pre(args, kwargs)
+            pending: GuaranteeViolationError | None = None
             try:
                 async for item in orig(*args, **kwargs):
                     yield item
             except BaseException as exc:  # noqa: BLE001
-                _check_exc(exc, arg_map)
-                raise
+                pending = _check_exc(exc, arg_map)
+                if pending is None:
+                    raise
+            if pending is not None:
+                raise pending
 
         return _register(asyncgen_wrapper)
 
@@ -579,11 +606,15 @@ def _build_wrapper(
         @functools.wraps(orig)
         def gen_wrapper(*args: Any, **kwargs: Any) -> Any:
             arg_map, _ = _run_pre(args, kwargs)
+            pending: GuaranteeViolationError | None = None
             try:
                 yield from orig(*args, **kwargs)
             except BaseException as exc:  # noqa: BLE001
-                _check_exc(exc, arg_map)
-                raise
+                pending = _check_exc(exc, arg_map)
+                if pending is None:
+                    raise
+            if pending is not None:
+                raise pending
 
         return _register(gen_wrapper)
 
@@ -592,11 +623,15 @@ def _build_wrapper(
         @functools.wraps(orig)
         async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
             arg_map, saved_shapes = _run_pre(args, kwargs)
+            pending: GuaranteeViolationError | None = None
             try:
                 result = await orig(*args, **kwargs)
             except BaseException as exc:  # noqa: BLE001
-                _check_exc(exc, arg_map)
-                raise
+                pending = _check_exc(exc, arg_map)
+                if pending is None:
+                    raise
+            if pending is not None:
+                raise pending
             _check_postconditions(
                 qualname=qualname,
                 arg_map=arg_map,
@@ -614,11 +649,15 @@ def _build_wrapper(
     @functools.wraps(orig)
     def sync_wrapper(*args: Any, **kwargs: Any) -> Any:
         arg_map, saved_shapes = _run_pre(args, kwargs)
+        pending: GuaranteeViolationError | None = None
         try:
             result = orig(*args, **kwargs)
         except BaseException as exc:  # noqa: BLE001
-            _check_exc(exc, arg_map)
-            raise
+            pending = _check_exc(exc, arg_map)
+            if pending is None:
+                raise
+        if pending is not None:
+            raise pending
         _check_postconditions(
             qualname=qualname,
             arg_map=arg_map,
@@ -644,34 +683,51 @@ def _check_numeric_bound(
     arg_map: dict[str, Any],
     redacted: frozenset[str],
 ) -> None:
+    shown_res = "<redacted>" if redacted else safe_repr(result)
     if isinstance(result, bool):
         raise GuaranteeViolationError(
             function=qualname,
             guarantee="returns",
-            detail=f"Boolean return value {result!r} is not valid for numeric bound {op_name}={bound!r}.",
+            detail=f"Boolean return value {shown_res} is not valid for numeric bound {op_name}={bound!r}.",
             inputs=arg_map,
             result=result,
             redacted_keys=redacted,
         )
+    pending_cmp_err: GuaranteeViolationError | None = None
     try:
         ok = bool(cmp_fn(result, bound))
     except (TypeError, ValueError) as exc:
-        raise GuaranteeViolationError(
-            function=qualname,
-            guarantee="returns",
-            detail=(
-                f"Return value {safe_repr(result)} ({type(result).__name__}) "
-                f"cannot be compared against {op_name}={bound!r}: {exc}"
-            ),
-            inputs=arg_map,
-            result=result,
-            redacted_keys=redacted,
-        ) from exc
+        if redacted:
+            pending_cmp_err = GuaranteeViolationError(
+                function=qualname,
+                guarantee="returns",
+                detail=(
+                    f"Return value <redacted> ({type(result).__name__}) "
+                    f"cannot be compared against {op_name}={bound!r} (details redacted)."
+                ),
+                inputs=arg_map,
+                result=result,
+                redacted_keys=redacted,
+            )
+        else:
+            raise GuaranteeViolationError(
+                function=qualname,
+                guarantee="returns",
+                detail=(
+                    f"Return value {safe_repr(result)} ({type(result).__name__}) "
+                    f"cannot be compared against {op_name}={bound!r}: {exc}"
+                ),
+                inputs=arg_map,
+                result=result,
+                redacted_keys=redacted,
+            ) from exc
+    if pending_cmp_err is not None:
+        raise pending_cmp_err
     if not ok:
         raise GuaranteeViolationError(
             function=qualname,
             guarantee="returns",
-            detail=f"Return value {safe_repr(result)} violates {op_name}={bound!r}.",
+            detail=f"Return value {shown_res} violates {op_name}={bound!r}.",
             inputs=arg_map,
             result=result,
             redacted_keys=redacted,
@@ -689,6 +745,7 @@ def _check_postconditions(
     ensures_compiled: list[tuple[Callable[..., Any], tuple[inspect.Parameter, ...]]],
     redacted: frozenset[str],
 ) -> None:
+    shown_res = "<redacted>" if redacted else safe_repr(result)
     # Check expected return types across all stacked @returns specs before ordering bounds.
     for rspec in returns_specs:
         if rspec.expected_type is not UNSET and not _matches_strict_type(
@@ -699,7 +756,7 @@ def _check_postconditions(
                 guarantee="returns",
                 detail=(
                     f"Expected return type {rspec.expected_type!r}, "
-                    f"got {type(result).__name__} ({safe_repr(result)})."
+                    f"got {type(result).__name__} ({shown_res})."
                 ),
                 inputs=arg_map,
                 result=result,
@@ -732,7 +789,7 @@ def _check_postconditions(
                 function=qualname,
                 guarantee="returns",
                 detail=(
-                    f"Return value {safe_repr(result)} not in allowed set "
+                    f"Return value {shown_res} not in allowed set "
                     f"{sorted(rspec.in_set, key=safe_repr)!r}."
                 ),
                 inputs=arg_map,
@@ -744,7 +801,7 @@ def _check_postconditions(
         raise GuaranteeViolationError(
             function=qualname,
             guarantee="no_nan_or_inf",
-            detail=f"Return value contains NaN or Inf: {safe_repr(result)}.",
+            detail=f"Return value contains NaN or Inf: {shown_res}.",
             inputs=arg_map,
             result=result,
             redacted_keys=redacted,
@@ -772,7 +829,7 @@ def _check_postconditions(
             raise GuaranteeViolationError(
                 function=qualname,
                 guarantee="ensures",
-                detail=f"Postcondition predicate returned False for result={safe_repr(result)}.",
+                detail=f"Postcondition predicate returned False for result={shown_res}.",
                 inputs=arg_map,
                 result=result,
                 redacted_keys=redacted,

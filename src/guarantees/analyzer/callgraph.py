@@ -20,26 +20,38 @@ class CallSite:
     location: SourceLocation
     is_awaited: bool
     resolved: ResolvedRef
+    is_deferred: bool = False
 
 
 class CallGraph:
-    """Directed call graph over parsed workspace functions with bottom-up SCC ordering."""
+    """Directed call graph over parsed workspace functions with bottom-up SCC ordering.
+
+    ``edges`` holds calls executed eagerly or inside ``lambda`` bodies and
+    generator expressions that are invoked, consumed, passed to a callee, or
+    stored outside a bare local variable. Calls inside unactivated ``lambda``
+    bodies and unconsumed generator expressions are recorded separately in
+    ``deferred_edges`` so unused deferred closures/generators do not introduce
+    spurious recursion edges.
+    """
 
     def __init__(
         self,
         functions: dict[str, tuple[ParsedFunction, ParsedModule]],
         edges: dict[str, tuple[CallSite, ...]],
         *,
+        deferred_edges: dict[str, tuple[CallSite, ...]] | None = None,
         canonical_collisions: dict[str, tuple[str, ...]] | None = None,
         canonical_to_key: dict[str, str] | None = None,
     ) -> None:
         self.functions = functions
         self.edges = edges
+        self.deferred_edges: dict[str, tuple[CallSite, ...]] = deferred_edges or {}
         self.canonical_collisions: dict[str, tuple[str, ...]] = canonical_collisions or {}
         self.canonical_to_key: dict[str, str] = canonical_to_key or {
             k: k for k in functions
         }
         self._sccs: list[tuple[str, ...]] | None = None
+        self._sccs_with_deferred: list[tuple[str, ...]] | None = None
         self._scc_index: dict[str, tuple[str, ...]] = {}
 
     @classmethod
@@ -61,11 +73,21 @@ class CallGraph:
         canonical_to_key = {c: ks[-1] for c, ks in by_canonical.items() if len(ks) == 1}
 
         edges: dict[str, tuple[CallSite, ...]] = {}
+        deferred_edges: dict[str, tuple[CallSite, ...]] = {}
         for key, (fn, mod) in functions.items():
             if mod.scope is None:
                 edges[key] = ()
+                deferred_edges[key] = ()
                 continue
-            sites: list[CallSite] = []
+            eager_sites: list[CallSite] = []
+            deferred_sites: list[CallSite] = []
+            fn_scope = mod.scope.scopes.get(id(fn.node))
+            non_local_names = (
+                (fn_scope.globals_declared | fn_scope.nonlocals_declared)
+                if fn_scope is not None
+                else frozenset()
+            )
+            activated_ids = _find_activated_deferred_ids(fn.node.body, non_local_names)
             _collect_call_sites(
                 body=fn.node.body,
                 caller_key=key,
@@ -74,12 +96,16 @@ class CallGraph:
                 id_to_key=id_to_key,
                 canonical_to_key=canonical_to_key,
                 awaited_call_ids=_find_awaited_call_ids(fn.node),
-                out=sites,
+                activated_deferred_ids=activated_ids,
+                eager_out=eager_sites,
+                deferred_out=deferred_sites,
             )
-            edges[key] = tuple(sites)
+            edges[key] = tuple(eager_sites)
+            deferred_edges[key] = tuple(deferred_sites)
         return cls(
             functions=functions,
             edges=edges,
+            deferred_edges=deferred_edges,
             canonical_collisions=collisions,
             canonical_to_key=canonical_to_key,
         )
@@ -97,20 +123,29 @@ class CallGraph:
                 return k
         return fn.canonical_name
 
-    def call_sites(self, key: str) -> tuple[CallSite, ...]:
+    def call_sites(self, key: str, *, include_deferred: bool = False) -> tuple[CallSite, ...]:
+        if include_deferred:
+            return self.edges.get(key, ()) + self.deferred_edges.get(key, ())
         return self.edges.get(key, ())
 
-    def workspace_callees(self, key: str) -> tuple[str, ...]:
+    def deferred_call_sites(self, key: str) -> tuple[CallSite, ...]:
+        """Return calls residing solely inside unactivated ``lambda`` or generator bodies."""
+        return self.deferred_edges.get(key, ())
+
+    def workspace_callees(self, key: str, *, include_deferred: bool = False) -> tuple[str, ...]:
         seen: list[str] = []
-        for site in self.edges.get(key, ()):
+        for site in self.call_sites(key, include_deferred=include_deferred):
             if site.callee_key is not None and site.callee_key in self.functions:
                 if site.callee_key not in seen:
                     seen.append(site.callee_key)
         return tuple(seen)
 
-    def tarjan_scc(self) -> list[tuple[str, ...]]:
+    def tarjan_scc(self, *, include_deferred: bool = False) -> list[tuple[str, ...]]:
         """Return strongly connected components in bottom-up order (callees before callers)."""
-        if self._sccs is not None:
+        if include_deferred:
+            if self._sccs_with_deferred is not None:
+                return self._sccs_with_deferred
+        elif self._sccs is not None:
             return self._sccs
 
         index_counter = 0
@@ -128,7 +163,9 @@ class CallGraph:
             index_counter += 1
             tarjan_stack.append(root)
             on_stack.add(root)
-            call_stack.append((root, self.workspace_callees(root), 0))
+            call_stack.append(
+                (root, self.workspace_callees(root, include_deferred=include_deferred), 0)
+            )
 
             while call_stack:
                 node, nbrs, pos = call_stack[-1]
@@ -140,7 +177,13 @@ class CallGraph:
                         index_counter += 1
                         tarjan_stack.append(nbr)
                         on_stack.add(nbr)
-                        call_stack.append((nbr, self.workspace_callees(nbr), 0))
+                        call_stack.append(
+                            (
+                                nbr,
+                                self.workspace_callees(nbr, include_deferred=include_deferred),
+                                0,
+                            )
+                        )
                     elif nbr in on_stack:
                         if index[nbr] < lowlink[node]:
                             lowlink[node] = index[nbr]
@@ -160,10 +203,14 @@ class CallGraph:
                                 break
                         comp_tuple = tuple(sorted(comp))
                         result.append(comp_tuple)
-                        for member in comp_tuple:
-                            self._scc_index[member] = comp_tuple
+                        if not include_deferred:
+                            for member in comp_tuple:
+                                self._scc_index[member] = comp_tuple
 
-        self._sccs = result
+        if include_deferred:
+            self._sccs_with_deferred = result
+        else:
+            self._sccs = result
         return result
 
     def scc_of(self, key: str) -> tuple[str, ...]:
@@ -175,6 +222,190 @@ class CallGraph:
         if len(comp) > 1:
             return True
         return key in self.workspace_callees(key)
+
+
+def _find_activated_deferred_ids(
+    body: list[ast.stmt], non_local_names: frozenset[str]
+) -> set[int]:
+    """Return node IDs of ``Lambda`` / ``GeneratorExp`` objects that may execute during a call.
+
+    A ``Lambda`` body or ``GeneratorExp`` (beyond its eager outermost iterable) stays
+    deferred only when discarded (bare expression statement), returned directly, or
+    assigned exclusively to local variable names that are themselves never invoked,
+    iterated, passed into a call, unpacked, stored in a container/attribute, or read
+    in any other expression context. Activation propagates transitively through local
+    variable aliases and into the bodies of already-activated deferred expressions.
+    """
+    deferred_nodes: dict[int, ast.Lambda | ast.GeneratorExp] = {}
+    var_to_deferred: dict[str, set[int]] = {}
+    alias_rev: dict[str, set[str]] = {}  # dst -> {src} so activating dst activates src
+    activated_ids: set[int] = set()
+    activated_vars: set[str] = set()
+    scanned_deferred_bodies: set[int] = set()
+
+    def _visit_passive_value(expr: ast.expr, bound_targets: tuple[str, ...]) -> None:
+        if isinstance(expr, (ast.Lambda, ast.GeneratorExp)):
+            nid = id(expr)
+            deferred_nodes[nid] = expr
+            for t in bound_targets:
+                var_to_deferred.setdefault(t, set()).add(nid)
+            _visit_deferred_eager_parts(expr)
+            return
+        if isinstance(expr, ast.Name) and isinstance(expr.ctx, ast.Load):
+            for t in bound_targets:
+                if t != expr.id:
+                    alias_rev.setdefault(t, set()).add(expr.id)
+            return
+        if isinstance(expr, ast.IfExp):
+            _visit_active_expr(expr.test)
+            _visit_passive_value(expr.body, bound_targets)
+            _visit_passive_value(expr.orelse, bound_targets)
+            return
+        _visit_active_expr(expr)
+
+    def _visit_deferred_eager_parts(node: ast.Lambda | ast.GeneratorExp) -> None:
+        if isinstance(node, ast.Lambda):
+            for d in node.args.defaults:
+                _visit_active_expr(d)
+            for d in node.args.kw_defaults:
+                if d is not None:
+                    _visit_active_expr(d)
+        elif node.generators:
+            # GeneratorExp's outermost iterable evaluates eagerly on creation.
+            _visit_active_expr(node.generators[0].iter)
+
+    def _visit_deferred_body(node: ast.Lambda | ast.GeneratorExp) -> None:
+        if isinstance(node, ast.Lambda):
+            _visit_active_expr(node.body)
+        else:
+            for gi, gen in enumerate(node.generators):
+                if gi > 0:
+                    _visit_active_expr(gen.iter)
+                for cond in gen.ifs:
+                    _visit_active_expr(cond)
+            _visit_active_expr(node.elt)
+
+    def _visit_active_expr(node: ast.AST) -> None:
+        stack: list[ast.AST] = [node]
+        while stack:
+            cur = stack.pop()
+            if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            if isinstance(cur, (ast.Lambda, ast.GeneratorExp)):
+                nid = id(cur)
+                deferred_nodes[nid] = cur
+                activated_ids.add(nid)
+                _visit_deferred_eager_parts(cur)
+                continue
+            if isinstance(cur, ast.Name) and isinstance(cur.ctx, ast.Load):
+                activated_vars.add(cur.id)
+                continue
+            if isinstance(cur, ast.NamedExpr):
+                if cur.target.id in non_local_names:
+                    _visit_active_expr(cur.value)
+                else:
+                    # The NamedExpr result itself sits inside an active expression context.
+                    _visit_active_expr(cur.value)
+                    activated_vars.add(cur.target.id)
+                continue
+            stack.extend(ast.iter_child_nodes(cur))
+
+    def _visit_stmts(stmts: list[ast.stmt]) -> None:
+        for stmt in stmts:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                # Decorators, default arguments, and class headers evaluate eagerly;
+                # outer locals read inside a nested def/class body may be captured and invoked.
+                for dec in stmt.decorator_list:
+                    _visit_active_expr(dec)
+                if isinstance(stmt, ast.ClassDef):
+                    for base in stmt.bases:
+                        _visit_active_expr(base)
+                    for kw in stmt.keywords:
+                        _visit_active_expr(kw.value)
+                else:
+                    for default in stmt.args.defaults:
+                        _visit_active_expr(default)
+                    for kw_default in stmt.args.kw_defaults:
+                        if kw_default is not None:
+                            _visit_active_expr(kw_default)
+                for body_stmt in stmt.body:
+                    for sub in ast.walk(body_stmt):
+                        if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load):
+                            activated_vars.add(sub.id)
+                continue
+            if isinstance(stmt, ast.Expr):
+                _visit_passive_value(stmt.value, ())
+                continue
+            if isinstance(stmt, ast.Return):
+                if stmt.value is not None:
+                    _visit_passive_value(stmt.value, ())
+                continue
+            if isinstance(stmt, ast.Assign):
+                if all(
+                    isinstance(t, ast.Name) and t.id not in non_local_names
+                    for t in stmt.targets
+                ):
+                    tnames = tuple(t.id for t in stmt.targets if isinstance(t, ast.Name))
+                    _visit_passive_value(stmt.value, tnames)
+                else:
+                    for t in stmt.targets:
+                        _visit_active_expr(t)
+                    _visit_active_expr(stmt.value)
+                continue
+            if isinstance(stmt, ast.AnnAssign):
+                if stmt.value is not None:
+                    if isinstance(stmt.target, ast.Name) and stmt.target.id not in non_local_names:
+                        _visit_passive_value(stmt.value, (stmt.target.id,))
+                    else:
+                        _visit_active_expr(stmt.target)
+                        _visit_active_expr(stmt.value)
+                continue
+            for field_name, field_val in ast.iter_fields(stmt):
+                if isinstance(field_val, list):
+                    sub_stmts: list[ast.stmt] = []
+                    for item in field_val:
+                        if isinstance(item, ast.stmt):
+                            sub_stmts.append(item)
+                        elif isinstance(item, ast.ExceptHandler):
+                            if item.type is not None:
+                                _visit_active_expr(item.type)
+                            _visit_stmts(item.body)
+                        elif isinstance(item, ast.match_case):
+                            if item.guard is not None:
+                                _visit_active_expr(item.guard)
+                            _visit_stmts(item.body)
+                        elif isinstance(item, ast.AST):
+                            _visit_active_expr(item)
+                    if sub_stmts:
+                        _visit_stmts(sub_stmts)
+                elif isinstance(field_val, ast.AST):
+                    if field_name != "annotation":
+                        _visit_active_expr(field_val)
+
+    _visit_stmts(body)
+
+    # Fixed-point closure over local variable aliases and activated deferred bodies.
+    changed = True
+    while changed:
+        changed = False
+        var_work = list(activated_vars)
+        while var_work:
+            v = var_work.pop()
+            for src in alias_rev.get(v, ()):
+                if src not in activated_vars:
+                    activated_vars.add(src)
+                    var_work.append(src)
+                    changed = True
+            for nid in var_to_deferred.get(v, ()):
+                if nid not in activated_ids:
+                    activated_ids.add(nid)
+                    changed = True
+        for nid in list(activated_ids - scanned_deferred_bodies):
+            scanned_deferred_bodies.add(nid)
+            _visit_deferred_body(deferred_nodes[nid])
+            changed = True
+
+    return activated_ids
 
 
 def _find_awaited_call_ids(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> set[int]:
@@ -191,7 +422,11 @@ def _find_awaited_call_ids(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> set[in
             for tgt in node.targets:
                 if isinstance(tgt, ast.Name):
                     assigned_calls.setdefault(tgt.id, []).append(id(node.value))
-        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and isinstance(node.value, ast.Call):
+        elif (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and isinstance(node.value, ast.Call)
+        ):
             assigned_calls.setdefault(node.target.id, []).append(id(node.value))
     for vname in awaited_vars:
         awaited.update(assigned_calls.get(vname, ()))
@@ -207,19 +442,27 @@ def _collect_call_sites(
     id_to_key: dict[int, str],
     canonical_to_key: dict[str, str],
     awaited_call_ids: set[int],
-    out: list[CallSite],
+    activated_deferred_ids: set[int],
+    eager_out: list[CallSite],
+    deferred_out: list[CallSite],
 ) -> None:
     assert mod.scope is not None
-    # Stack holds (node, active_scope_id) in reverse order so sites emit top-to-bottom.
-    stack: list[tuple[ast.AST, int]] = [(s, scope_id) for s in reversed(body)]
+    # Stack holds (node, active_scope_id, is_deferred) in reverse order so sites emit top-to-bottom.
+    stack: list[tuple[ast.AST, int, bool]] = [(s, scope_id, False) for s in reversed(body)]
     while stack:
-        node, cur_sid = stack.pop()
+        node, cur_sid, is_def = stack.pop()
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             continue
-        next_sid = id(node) if (
-            isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp, ast.Lambda))
-            and id(node) in mod.scope.scopes
-        ) else cur_sid
+        next_sid = (
+            id(node)
+            if (
+                isinstance(
+                    node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp, ast.Lambda)
+                )
+                and id(node) in mod.scope.scopes
+            )
+            else cur_sid
+        )
         if isinstance(node, ast.Call):
             ref = mod.scope.resolve_call(node.func, cur_sid)
             callee_key: str | None = None
@@ -227,34 +470,42 @@ def _collect_call_sites(
                 callee_key = id_to_key[ref.local_func_node_id]
             elif ref.canonical is not None:
                 callee_key = canonical_to_key.get(ref.canonical, ref.canonical)
-            out.append(
-                CallSite(
-                    caller_key=caller_key,
-                    callee_key=callee_key,
-                    call_node=node,
-                    location=SourceLocation.from_node(mod.filename, node),
-                    is_awaited=id(node) in awaited_call_ids,
-                    resolved=ref,
-                )
+            site = CallSite(
+                caller_key=caller_key,
+                callee_key=callee_key,
+                call_node=node,
+                location=SourceLocation.from_node(mod.filename, node),
+                is_awaited=id(node) in awaited_call_ids,
+                resolved=ref,
+                is_deferred=is_def,
             )
-        if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
-            # First generator's iter evaluates in enclosing scope; everything else in child scope.
-            children: list[tuple[ast.AST, int]] = []
-            for gi, gen in enumerate(node.generators):
-                children.append((gen.iter, cur_sid if gi == 0 else next_sid))
-                for cond in gen.ifs:
-                    children.append((cond, next_sid))
-            if isinstance(node, ast.DictComp):
-                children.append((node.key, next_sid))
-                children.append((node.value, next_sid))
+            if is_def:
+                deferred_out.append(site)
             else:
-                children.append((node.elt, next_sid))
+                eager_out.append(site)
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            # First generator's iter evaluates eagerly in the enclosing scope;
+            # GeneratorExp's inner clauses execute lazily unless activated.
+            body_def = is_def or (
+                isinstance(node, ast.GeneratorExp) and id(node) not in activated_deferred_ids
+            )
+            children: list[tuple[ast.AST, int, bool]] = []
+            for gi, gen in enumerate(node.generators):
+                children.append((gen.iter, cur_sid if gi == 0 else next_sid, is_def if gi == 0 else body_def))
+                for cond in gen.ifs:
+                    children.append((cond, next_sid, body_def))
+            if isinstance(node, ast.DictComp):
+                children.append((node.key, next_sid, body_def))
+                children.append((node.value, next_sid, body_def))
+            else:
+                children.append((node.elt, next_sid, body_def))
             stack.extend(reversed(children))
             continue
         if isinstance(node, ast.Lambda):
-            children = [(d, cur_sid) for d in node.args.defaults]
-            children.extend((d, cur_sid) for d in node.args.kw_defaults if d is not None)
-            children.append((node.body, next_sid))
+            body_def = is_def or (id(node) not in activated_deferred_ids)
+            children = [(d, cur_sid, is_def) for d in node.args.defaults]
+            children.extend((d, cur_sid, is_def) for d in node.args.kw_defaults if d is not None)
+            children.append((node.body, next_sid, body_def))
             stack.extend(reversed(children))
             continue
-        stack.extend((c, next_sid) for c in reversed(list(ast.iter_child_nodes(node))))
+        stack.extend((c, next_sid, is_def) for c in reversed(list(ast.iter_child_nodes(node))))

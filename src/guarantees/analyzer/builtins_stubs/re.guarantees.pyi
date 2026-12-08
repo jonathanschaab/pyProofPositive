@@ -7,12 +7,12 @@
 def escape(pattern: str) -> str: ...
 
 @pure
-@no_raise(allowed=(re.PatternError, TypeError))
+@no_raise(allowed=(re.PatternError, TypeError, OverflowError))
 def match(pattern: str, string: str) -> object: ...
 
 @pure
-@no_raise(allowed=(re.PatternError, TypeError))
+@no_raise(allowed=(re.PatternError, TypeError, OverflowError))
 def search(pattern: str, string: str) -> object: ...
 
-@no_raise(allowed=(re.PatternError, TypeError, IndexError))
+@no_raise(allowed=(re.PatternError, TypeError, IndexError, OverflowError))
 def sub(pattern: str, repl: str, string: str) -> str: ...

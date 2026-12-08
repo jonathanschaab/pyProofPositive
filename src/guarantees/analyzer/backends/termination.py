@@ -101,6 +101,7 @@ from guarantees.analyzer.stubs import StubRegistry
 from guarantees.specs import GuaranteeKind
 
 _BUILTIN_MUTABLE_TYPE_NAMES: frozenset[str] = frozenset({"list", "dict", "set", "bytearray"})
+_TYPE_ALIAS_NODE: type[ast.AST] | None = getattr(ast, "TypeAlias", None)
 _SNAPSHOT_ITER_BUILTINS: frozenset[str] = frozenset(
     {
         "builtins.list",
@@ -2144,7 +2145,7 @@ def collect_guarded_calls(
                 for kw in stmt.keywords:
                     cur_over = _scan_expr(kw.value, cur_pc, cur_env, cur_over)
                 cur_env.pop(stmt.name, None)
-            elif isinstance(stmt, ast.TypeAlias):
+            elif _TYPE_ALIAS_NODE is not None and isinstance(stmt, _TYPE_ALIAS_NODE):
                 if isinstance(stmt.name, ast.Name):
                     cur_env.pop(stmt.name.id, None)
             else:

@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import pathlib
+import platform
 import re
+import struct
+import sys
 from unittest.mock import patch
 
 import pytest
@@ -2075,3 +2078,173 @@ def test_all_proof_basis_values_are_producible_and_reason_codes_are_referenced()
         referenced_codes.update(re.findall(r"ReasonCode\.([A-Z_]+)", text))
     declared_codes = {rc.name for rc in ReasonCode}
     assert referenced_codes == declared_codes
+
+
+@pytest.mark.parametrize("n", [0, 1, 5, 6, 85, 86, 171, 21_846])
+def test_dict_table_bytes_upper_bounds_cpython_64bit_dict_copy(n: int) -> None:
+    from guarantees.analyzer.cost_model import DEFAULT_MEMORY_MODEL
+
+    predicted = DEFAULT_MEMORY_MODEL.dict_table_bytes(n)
+    if platform.python_implementation() == "CPython" and struct.calcsize("P") == 8:
+        actual = sys.getsizeof({i: i for i in range(n)}.copy())
+        assert predicted >= actual
+        if n > 0:
+            assert predicted == actual
+
+
+@pytest.mark.parametrize(
+    "n",
+    [0, 1, 5, 6, 86, 171, 21_846, 174_763, 1_431_655_766],
+)
+def test_dict_linear_memory_bound_dominates_exact_table_across_index_widths(n: int) -> None:
+    from guarantees.analyzer.cost_model import DEFAULT_MEMORY_MODEL
+
+    linear = DEFAULT_MEMORY_MODEL.dict_header_bytes + DEFAULT_MEMORY_MODEL.dict_entry_bytes * n
+    assert linear >= DEFAULT_MEMORY_MODEL.dict_table_bytes(n)
+
+
+@pytest.mark.parametrize(
+    ("budget", "expected_outcome", "expected_reason"),
+    [
+        (4500, Outcome.INCONCLUSIVE, ReasonCode.MEMORY_UNPROVEN),
+        (5000, Outcome.VERIFIED, None),
+    ],
+    ids=["tight_budget_below_resize_table", "sufficient_budget_verifies"],
+)
+def test_dict_copy_memory_check_accounts_for_table_resize_at_86_entries(
+    budget: int, expected_outcome: Outcome, expected_reason: ReasonCode | None
+) -> None:
+    src = f"""
+from guarantees import max_memory, requires
+
+@requires(lambda d: len(d) == 86)
+@max_memory(bytes={budget})
+def clone_dict(d: dict[int, int]) -> dict[int, int]:
+    return d.copy()
+"""
+    res = find_check(analyze_source(src), "max_memory", function="clone_dict")
+    assert res.outcome is expected_outcome
+    assert res.reason_code is expected_reason
+
+
+def test_dict_copy_symbolic_large_table_rejects_48b_per_entry_budget() -> None:
+    # At n = 174_763, 4-byte dk_indices push CPython dict.copy() to 10_485_848 B (~60 B/entry).
+    src = """
+from guarantees import max_memory, requires
+
+@requires(lambda d: len(d) <= 174763)
+@max_memory(bytes=9000000)
+def clone_large(d: dict[int, int]) -> dict[int, int]:
+    return d.copy()
+"""
+    res = find_check(analyze_source(src), "max_memory", function="clone_large")
+    assert res.outcome is Outcome.INCONCLUSIVE
+    assert res.reason_code is ReasonCode.MEMORY_UNPROVEN
+
+
+@pytest.mark.parametrize(
+    ("body", "check_terminates"),
+    [
+        ("_ = lambda: f(x)\n    return x", True),
+        ("lambda: f(x)\n    return x", True),
+        ("return lambda: f(x)", False),
+        ("cb = lambda: f(x)\n    return cb", False),
+        ("g = (f(i) for i in range(x))\n    return x", True),
+    ],
+    ids=[
+        "discarded_lambda_assignment",
+        "bare_lambda_expr",
+        "returned_lambda",
+        "returned_lambda_local",
+        "unconsumed_generator_expr",
+    ],
+)
+def test_callgraph_keeps_unactivated_deferred_self_calls_non_recursive(
+    body: str, check_terminates: bool
+) -> None:
+    ret_ann = "int" if check_terminates else "object"
+    src = f"""
+from guarantees import terminates
+
+@terminates
+def f(x: int) -> {ret_ann}:
+    {body}
+"""
+    mod = parse_source(src)
+    cg = CallGraph.build([mod])
+    key = cg.key_for_function(mod.functions[0])
+    assert cg.is_recursive(key) is False
+    assert any(s.callee_key == key and s.is_deferred for s in cg.deferred_call_sites(key))
+    assert all(s.callee_key != key for s in cg.call_sites(key))
+    assert any(
+        s.callee_key == key and s.is_deferred
+        for s in cg.call_sites(key, include_deferred=True)
+    )
+    if check_terminates:
+        res = find_check(analyze_source(src), "terminates", function="f")
+        assert res.outcome is Outcome.VERIFIED
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "return (lambda: f(x))()",
+        "cb = lambda: f(x)\n    return cb()",
+        "a = lambda: f(x)\n    b = a\n    return b()",
+        "inner = lambda: f(x)\n    outer = lambda: inner()\n    return outer()",
+        "cb = lambda: f(x)\n    def inner() -> int:\n        return cb()\n    return inner()",
+        "cb = lambda fn: f(x)\n    @cb\n    def inner() -> int:\n        return 0\n    return x",
+        "xs = [x]\n    return len(sorted(xs, key=lambda y: f(y)))",
+        "return len(list(f(i) for i in range(x)))",
+        "g = (f(i) for i in range(x))\n    return sum(g)",
+        "for y in (f(i) for i in range(x)):\n        return y\n    return x",
+        "return 1 if x in (f(i) for i in range(x)) else 0",
+        "_ = lambda y=f(x): y\n    return x",
+        "g = (i for i in f(x))\n    return x",
+    ],
+    ids=[
+        "immediate_lambda_call",
+        "local_lambda_call",
+        "aliased_lambda_call",
+        "nested_activated_lambda",
+        "closure_captured_lambda",
+        "decorator_activated_lambda",
+        "callback_passed_to_sorted",
+        "generator_passed_to_list",
+        "generator_local_passed_to_sum",
+        "generator_in_for_loop",
+        "generator_in_membership_test",
+        "eager_lambda_default_arg",
+        "eager_generator_outer_iterable",
+    ],
+)
+def test_callgraph_marks_activated_and_eager_deferred_parts_recursive(body: str) -> None:
+    src = f"""
+def f(x: int) -> int:
+    {body}
+"""
+    mod = parse_source(src)
+    cg = CallGraph.build([mod])
+    fn = next(fn for fn in mod.functions if fn.qualname == "f")
+    key = cg.key_for_function(fn)
+    assert cg.is_recursive(key) is True
+    assert any(s.callee_key == key and not s.is_deferred for s in cg.call_sites(key))
+
+
+def test_effects_scc_ordering_independent_of_deferred_helper_name() -> None:
+    def _run(helper_name: str) -> Outcome:
+        src = f"""
+from guarantees import pure
+
+@pure
+def m_caller(n: int) -> int:
+    g = ({helper_name}(i) for i in range(n))
+    return n
+
+def {helper_name}(x: int) -> int:
+    print(x)
+    return x
+"""
+        return find_check(analyze_source(src), "pure", function="m_caller").outcome
+
+    assert _run("_a_impure") is _run("_z_impure")

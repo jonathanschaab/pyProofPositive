@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import sys
 from types import MappingProxyType
 
 import pytest
@@ -61,7 +62,14 @@ def _lower_fn(source: str, name: str = "f"):  # type: ignore[no-untyped-def]
         ("s.symmetric_difference_update(other)", {"s"}),
         ("list.append(xs, 1)", {"xs"}),
         ("builtins.list.append(xs, 1)", {"xs"}),
-        ("type Alias = int", {"Alias"}),
+        pytest.param(
+            "type Alias = int",
+            {"Alias"},
+            marks=pytest.mark.skipif(
+                sys.version_info < (3, 12),
+                reason="PEP 695 type alias syntax requires Python 3.12+",
+            ),
+        ),
     ],
 )
 def test_collect_modified_vars_captures_binding_and_mutation_forms(
@@ -424,6 +432,10 @@ def f(xs: list[int], flag: bool) -> int:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.skipif(
+    sys.version_info < (3, 12),
+    reason="PEP 695 type alias syntax requires Python 3.12+",
+)
 def test_type_alias_lowers_to_unsupported_stmt_instr() -> None:
     cfg = _lower_fn("def f(x: int) -> int:\n    type X = int\n    return x\n")
     unsup = cfg.unsupported_stmts()

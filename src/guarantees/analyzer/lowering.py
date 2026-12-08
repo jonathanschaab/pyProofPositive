@@ -102,6 +102,7 @@ _UNSIZED_ITERATOR_CALLS: frozenset[str] = frozenset(
     }
 )
 _MAX_FINALLY_INLINE_DEPTH = 4
+_TYPE_ALIAS_NODE: type[ast.AST] | None = getattr(ast, "TypeAlias", None)
 
 
 def lower_to_ssa(
@@ -270,7 +271,7 @@ def collect_modified_vars(
                     continue
                 bound = alias.asname or alias.name.split(".", 1)[0]
                 modified.add(bound)
-        elif isinstance(node, ast.TypeAlias):
+        elif _TYPE_ALIAS_NODE is not None and isinstance(node, _TYPE_ALIAS_NODE):
             if isinstance(node.name, ast.Name):
                 modified.add(node.name.id)
         elif isinstance(node, ast.Call):
@@ -588,17 +589,34 @@ class _SSABuilder:
         self._active_handlers: list[tuple[_MutableBlock, ...]] = []
         self._finally_inline_depth = 0
         self.param_types: dict[str, StaticType] = {}
+        ann_scope = mod.scope
+        ann_scope_id: int | None = None
+        if ann_scope is not None:
+            fscope = ann_scope.scopes.get(self._fn_scope_id)
+            ann_scope_id = (
+                fscope.parent_id
+                if fscope is not None and fscope.parent_id is not None
+                else ann_scope.module_scope_id
+            )
         args = fn.node.args
         for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs):
-            self.param_types[arg.arg] = parse_type_annotation(arg.annotation)
+            self.param_types[arg.arg] = parse_type_annotation(
+                arg.annotation, scope=ann_scope, scope_id=ann_scope_id
+            )
             self._local_names.add(arg.arg)
         if args.vararg is not None:
-            self.param_types[args.vararg.arg] = parse_type_annotation(args.vararg.annotation)
+            self.param_types[args.vararg.arg] = parse_type_annotation(
+                args.vararg.annotation, scope=ann_scope, scope_id=ann_scope_id
+            )
             self._local_names.add(args.vararg.arg)
         if args.kwarg is not None:
-            self.param_types[args.kwarg.arg] = parse_type_annotation(args.kwarg.annotation)
+            self.param_types[args.kwarg.arg] = parse_type_annotation(
+                args.kwarg.annotation, scope=ann_scope, scope_id=ann_scope_id
+            )
             self._local_names.add(args.kwarg.arg)
-        self.return_type = parse_type_annotation(fn.node.returns)
+        self.return_type = parse_type_annotation(
+            fn.node.returns, scope=ann_scope, scope_id=ann_scope_id
+        )
 
     def _loc(self, node: ast.AST) -> SourceLocation:
         return SourceLocation.from_node(self.fn.filename, node)
@@ -1537,7 +1555,9 @@ class _SSABuilder:
                     )
 
             elif isinstance(stmt, ast.AnnAssign):
-                ann_t = parse_type_annotation(stmt.annotation)
+                ann_t = parse_type_annotation(
+                    stmt.annotation, scope=self.mod.scope, scope_id=self._fn_scope_id
+                )
                 if stmt.value is not None:
                     self._emit_expr_ghosts(stmt.value, cur_bb, cur_env)
                     rhs_reads = self._reads_for(stmt.value, env=cur_env)

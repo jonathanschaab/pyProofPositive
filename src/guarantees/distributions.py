@@ -184,8 +184,16 @@ class Categorical(Distribution):
         total = math.fsum(scaled)
         if not (total > 0.0 and math.isfinite(total)):
             raise InvalidSpecError("Categorical weights could not be normalized cleanly.")
-        normalized = tuple((k, sw / total) for (k, _), sw in zip(parsed, scaled))
-        object.__setattr__(self, "entries", normalized)
+        normalized_items: list[tuple[Any, float]] = []
+        for (k, orig_w), sw in zip(parsed, scaled):
+            prob = sw / total
+            if not (prob > 0.0 and math.isfinite(prob)):
+                raise InvalidSpecError(
+                    f"Categorical weight {orig_w!r} for key {k!r} underflows to zero "
+                    f"when normalized against maximum weight {w_max!r}."
+                )
+            normalized_items.append((k, prob))
+        object.__setattr__(self, "entries", tuple(normalized_items))
 
     def __replace__(self, /, **changes: Any) -> Categorical:
         unknown = set(changes) - {"entries"}

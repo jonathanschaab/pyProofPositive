@@ -192,30 +192,123 @@ def _check_header_expressions(
             _check_annotation_shadowing(param.annotation, parent_scope_id, scope, filename, hints)
     if fn.node.returns is not None:
         _check_annotation_shadowing(fn.node.returns, parent_scope_id, scope, filename, hints)
+    for g in fn.guarantees:
+        if g.returns_type_ast is not None:
+            _check_annotation_shadowing(g.returns_type_ast, parent_scope_id, scope, filename, hints)
 
     # Check default argument expressions for eval/exec/reflection/shadowing.
     for default in (*fn.node.args.defaults, *(d for d in fn.node.args.kw_defaults if d is not None)):
         _check_expr_for_shadow_or_exec(default, parent_scope_id, scope, filename, hints, check_calls=True)
 
 
+_MAX_FORWARD_REF_DEPTH = 8
+
+
+def _annotation_subscript_base_name(node: ast.expr) -> str | None:
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        return node.attr
+    return None
+
+
 def _check_annotation_shadowing(
-    ann: ast.AST, scope_id: int, scope: ModuleScope, filename: str, hints: list[Hint]
+    ann: ast.AST,
+    scope_id: int,
+    scope: ModuleScope,
+    filename: str,
+    hints: list[Hint],
+    *,
+    loc_node: ast.AST | None = None,
+    depth: int = 0,
 ) -> None:
-    for node in ast.walk(ann):
-        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
-            shadow = scope.is_builtin_shadowed(node.id, scope_id)
-            if shadow is not None:
-                hints.append(
-                    Hint(
-                        code=ReasonCode.SHADOWED_BUILTIN,
-                        message=(
-                            f"Builtin type `{node.id}` in annotation is shadowed by a "
-                            f"`{shadow.kind.value}` binding at line {shadow.location.line}."
-                        ),
-                        location=SourceLocation.from_node(filename, node),
-                        suggestion=f"Rename the binding shadowing `{node.id}`.",
-                    )
+    """Validate annotation ASTs and parsed string forward references against lexical scope."""
+    report_node = loc_node if loc_node is not None else ann
+
+    if isinstance(ann, ast.Constant) and isinstance(ann.value, str):
+        if depth >= _MAX_FORWARD_REF_DEPTH:
+            return
+        try:
+            inner = ast.parse(ann.value, mode="eval").body
+        except SyntaxError:
+            return
+        _check_annotation_shadowing(
+            inner,
+            scope_id,
+            scope,
+            filename,
+            hints,
+            loc_node=ann if loc_node is None else loc_node,
+            depth=depth + 1,
+        )
+        return
+
+    if isinstance(ann, ast.Name) and isinstance(ann.ctx, ast.Load):
+        shadow = scope.is_builtin_shadowed(ann.id, scope_id)
+        if shadow is not None:
+            hints.append(
+                Hint(
+                    code=ReasonCode.SHADOWED_BUILTIN,
+                    message=(
+                        f"Builtin type `{ann.id}` in annotation is shadowed by a "
+                        f"`{shadow.kind.value}` binding at line {shadow.location.line}."
+                    ),
+                    location=SourceLocation.from_node(filename, report_node),
+                    suggestion=f"Rename the binding shadowing `{ann.id}`.",
                 )
+            )
+        return
+
+    if isinstance(ann, ast.Attribute) and ann.attr in _REFLECTION_DUNDER_ATTRS:
+        hints.append(
+            Hint(
+                code=ReasonCode.DYNAMIC_REFLECTION,
+                message=f"Dunder reflection attribute `{ann.attr}` in annotation is outside the verifiable subset.",
+                location=SourceLocation.from_node(filename, report_node),
+                suggestion="Avoid accessing low-level Python reflection attributes in annotations.",
+            )
+        )
+
+    if isinstance(ann, ast.Call):
+        ref = scope.resolve_call(ann.func, scope_id)
+        call_hints: list[Hint] = []
+        _check_dynamic_builtin_call(ann, ref, filename, call_hints)
+        if loc_node is not None:
+            fixed_loc = SourceLocation.from_node(filename, loc_node)
+            call_hints = [
+                Hint(code=h.code, message=h.message, location=fixed_loc, suggestion=h.suggestion)
+                for h in call_hints
+            ]
+        hints.extend(call_hints)
+
+    if isinstance(ann, ast.Subscript):
+        _check_annotation_shadowing(
+            ann.value, scope_id, scope, filename, hints, loc_node=loc_node, depth=depth
+        )
+        base_name = _annotation_subscript_base_name(ann.value)
+        if base_name == "Literal":
+            # Literal arguments are runtime values (e.g. Literal["int"]), not forward refs.
+            return
+        if base_name == "Annotated":
+            elts = list(ann.slice.elts) if isinstance(ann.slice, ast.Tuple) else [ann.slice]
+            if elts:
+                _check_annotation_shadowing(
+                    elts[0], scope_id, scope, filename, hints, loc_node=loc_node, depth=depth
+                )
+            for meta in elts[1:]:
+                _check_expr_for_shadow_or_exec(
+                    meta, scope_id, scope, filename, hints, check_calls=True
+                )
+            return
+        _check_annotation_shadowing(
+            ann.slice, scope_id, scope, filename, hints, loc_node=loc_node, depth=depth
+        )
+        return
+
+    for child in ast.iter_child_nodes(ann):
+        _check_annotation_shadowing(
+            child, scope_id, scope, filename, hints, loc_node=loc_node, depth=depth
+        )
 
 
 def _check_expr_for_shadow_or_exec(
@@ -443,6 +536,9 @@ def _check_fn_recursive(
                 )
             )
             continue
+
+        if isinstance(node, ast.AnnAssign):
+            _check_annotation_shadowing(node.annotation, cur_sid, scope, filename, hints)
 
         if isinstance(node, ast.Attribute) and node.attr in _REFLECTION_DUNDER_ATTRS:
             hints.append(

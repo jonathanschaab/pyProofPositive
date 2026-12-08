@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import ast
 from dataclasses import dataclass
-from typing import Union
+from typing import TYPE_CHECKING, Union
 
 from guarantees.analyzer.parser import extract_shape_from_annotation
+
+if TYPE_CHECKING:
+    from guarantees.analyzer.scope import ModuleScope
 
 
 @dataclass(frozen=True, slots=True)
@@ -184,8 +187,71 @@ def _collapse_union(arms: list[StaticType], raw_node: ast.expr) -> StaticType:
     return UnknownType(ast.unparse(raw_node))
 
 
-def parse_type_annotation(node: ast.expr | None) -> StaticType:
-    """Convert a PEP 484 type annotation AST node into a :data:`StaticType`."""
+_MAX_FORWARD_REF_DEPTH = 8
+
+
+def _is_shadowed_builtin_name(
+    name: str, scope: ModuleScope | None, scope_id: int | None
+) -> bool:
+    if scope is None or scope_id is None:
+        return False
+    return scope.is_builtin_shadowed(name, scope_id) is not None
+
+
+def _is_trusted_typing_name(
+    name: str, scope: ModuleScope | None, scope_id: int | None
+) -> bool:
+    if scope is None or scope_id is None:
+        return True
+    if scope.is_builtin_shadowed(name, scope_id) is not None:
+        return False
+    ref = scope.resolve_name(name, scope_id)
+    if ref.kind == "unknown":
+        return True
+    if ref.kind == "builtin":
+        return not ref.is_shadowed_builtin
+    if ref.kind == "import" and ref.canonical is not None:
+        prefix = ref.canonical.rsplit(".", 1)[0] if "." in ref.canonical else ref.canonical
+        return prefix in _TRUSTED_TYPING_MODULES
+    return False
+
+
+def _resolve_trusted_attr(
+    node: ast.Attribute,
+    trusted_modules: frozenset[str],
+    scope: ModuleScope | None,
+    scope_id: int | None,
+) -> str | None:
+    full = _dotted_path(node)
+    if full is None or "." not in full:
+        return None
+    if scope is not None and scope_id is not None:
+        ref = scope.resolve_call(node, scope_id)
+        if ref.is_shadowed_builtin:
+            return None
+        if ref.kind in ("local", "param", "global", "local_func", "class"):
+            return None
+        if ref.canonical is not None and "." in ref.canonical:
+            c_prefix, c_attr = ref.canonical.rsplit(".", 1)
+            if ref.kind == "import" or c_prefix == "builtins":
+                return c_attr if c_prefix in trusted_modules else None
+    prefix, attr = full.rsplit(".", 1)
+    return attr if prefix in trusted_modules else None
+
+
+def parse_type_annotation(
+    node: ast.expr | None,
+    *,
+    scope: ModuleScope | None = None,
+    scope_id: int | None = None,
+    _depth: int = 0,
+) -> StaticType:
+    """Convert a PEP 484 type annotation AST node into a :data:`StaticType`.
+
+    When ``scope`` and ``scope_id`` are provided, builtin and typing names
+    (including those inside string forward-reference annotations) are checked
+    against lexical bindings and shadowed names degrade to :class:`UnknownType`.
+    """
     if node is None:
         return UnknownType("unannotated")
 
@@ -197,56 +263,80 @@ def parse_type_annotation(node: ast.expr | None) -> StaticType:
         if node.value is None:
             return NONE_T
         if isinstance(node.value, str):
+            if _depth >= _MAX_FORWARD_REF_DEPTH:
+                return UnknownType(node.value)
             try:
                 inner = ast.parse(node.value, mode="eval").body
-                return parse_type_annotation(inner)
             except SyntaxError:
                 return UnknownType(node.value)
+            return parse_type_annotation(inner, scope=scope, scope_id=scope_id, _depth=_depth + 1)
 
     if isinstance(node, ast.Name):
+        if _is_shadowed_builtin_name(node.id, scope, scope_id):
+            return UnknownType(node.id)
+        if node.id in (
+            "List",
+            "Sequence",
+            "Dict",
+            "Mapping",
+            "Set",
+            "FrozenSet",
+            "Tuple",
+            "NoneType",
+        ) and not _is_trusted_typing_name(node.id, scope, scope_id):
+            return UnknownType(node.id)
         return _primitive_by_name(node.id)
 
     if isinstance(node, ast.Attribute):
         full = _dotted_path(node) or ast.unparse(node)
-        mod_prefix = full.rsplit(".", 1)[0] if "." in full else ""
-        if mod_prefix in _TRUSTED_PRIM_MODULES:
-            return _primitive_by_name(node.attr, full=full)
-        if mod_prefix in ("typing", "typing_extensions", "collections.abc"):
-            return _typing_bare_by_name(node.attr, full=full)
-        if full == "types.NoneType":
+        prim_attr = _resolve_trusted_attr(node, _TRUSTED_PRIM_MODULES, scope, scope_id)
+        if prim_attr is not None:
+            return _primitive_by_name(prim_attr, full=full)
+        typ_attr = _resolve_trusted_attr(
+            node, frozenset({"typing", "typing_extensions", "collections.abc"}), scope, scope_id
+        )
+        if typ_attr is not None:
+            return _typing_bare_by_name(typ_attr, full=full)
+        if full == "types.NoneType" and _resolve_trusted_attr(
+            node, frozenset({"types"}), scope, scope_id
+        ) == "NoneType":
             return NONE_T
         return UnknownType(full)
 
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
-        arms = [parse_type_annotation(arm) for arm in _flatten_bitor(node)]
+        arms = [
+            parse_type_annotation(arm, scope=scope, scope_id=scope_id, _depth=_depth)
+            for arm in _flatten_bitor(node)
+        ]
         return _collapse_union(arms, node)
 
     if isinstance(node, ast.Subscript):
-        base = _qualified_generic_base(node.value)
+        base = _qualified_generic_base(node.value, scope=scope, scope_id=scope_id)
         if base is None:
             return UnknownType(ast.unparse(node))
         slice_elts = (
             list(node.slice.elts) if isinstance(node.slice, ast.Tuple) else [node.slice]
         )
+        sub_kw = {"scope": scope, "scope_id": scope_id, "_depth": _depth}
         if base in ("list", "List"):
-            elem = parse_type_annotation(slice_elts[0]) if slice_elts else UnknownType()
+            elem = parse_type_annotation(slice_elts[0], **sub_kw) if slice_elts else UnknownType()
             return ListType(elem)
         if base == "Sequence":
-            elem = parse_type_annotation(slice_elts[0]) if slice_elts else UnknownType()
+            elem = parse_type_annotation(slice_elts[0], **sub_kw) if slice_elts else UnknownType()
             return SequenceType(elem)
         if base in ("dict", "Dict"):
-            k = parse_type_annotation(slice_elts[0]) if len(slice_elts) >= 1 else UnknownType()
-            v = parse_type_annotation(slice_elts[1]) if len(slice_elts) >= 2 else UnknownType()
+            k = parse_type_annotation(slice_elts[0], **sub_kw) if len(slice_elts) >= 1 else UnknownType()
+            v = parse_type_annotation(slice_elts[1], **sub_kw) if len(slice_elts) >= 2 else UnknownType()
             return DictType(k, v)
         if base == "Mapping":
-            k = parse_type_annotation(slice_elts[0]) if len(slice_elts) >= 1 else UnknownType()
-            v = parse_type_annotation(slice_elts[1]) if len(slice_elts) >= 2 else UnknownType()
+            k = parse_type_annotation(slice_elts[0], **sub_kw) if len(slice_elts) >= 1 else UnknownType()
+            v = parse_type_annotation(slice_elts[1], **sub_kw) if len(slice_elts) >= 2 else UnknownType()
             return MappingType(k, v)
         if base in ("set", "Set"):
-            elem = parse_type_annotation(slice_elts[0]) if slice_elts else UnknownType()
+            elem = parse_type_annotation(slice_elts[0], **sub_kw) if slice_elts else UnknownType()
             return SetType(elem)
         if base in ("frozenset", "FrozenSet"):
-            elem = parse_type_annotation(slice_elts[0]) if slice_elts else UnknownType()
+            elem = parse_type_annotation(slice_elts[0], **sub_kw) if slice_elts else UnknownType()
             return FrozenSetType(elem)
         if base in ("tuple", "Tuple"):
             if (
@@ -254,28 +344,36 @@ def parse_type_annotation(node: ast.expr | None) -> StaticType:
                 and isinstance(slice_elts[1], ast.Constant)
                 and slice_elts[1].value is Ellipsis
             ):
-                return TupleType(elems=(parse_type_annotation(slice_elts[0]),), homogeneous=True)
-            return TupleType(elems=tuple(parse_type_annotation(e) for e in slice_elts))
+                return TupleType(
+                    elems=(parse_type_annotation(slice_elts[0], **sub_kw),), homogeneous=True
+                )
+            return TupleType(elems=tuple(parse_type_annotation(e, **sub_kw) for e in slice_elts))
         if base == "Optional" and len(slice_elts) == 1:
-            return make_optional(parse_type_annotation(slice_elts[0]))
+            return make_optional(parse_type_annotation(slice_elts[0], **sub_kw))
         if base == "Union" and slice_elts:
-            arms = [parse_type_annotation(e) for e in slice_elts]
+            arms = [parse_type_annotation(e, **sub_kw) for e in slice_elts]
             return _collapse_union(arms, node)
         if base == "Annotated" and slice_elts:
-            return parse_type_annotation(slice_elts[0])
+            return parse_type_annotation(slice_elts[0], **sub_kw)
 
     return UnknownType(ast.unparse(node))
 
 
-def _qualified_generic_base(node: ast.expr) -> str | None:
+def _qualified_generic_base(
+    node: ast.expr,
+    *,
+    scope: ModuleScope | None = None,
+    scope_id: int | None = None,
+) -> str | None:
     if isinstance(node, ast.Name):
+        if _is_shadowed_builtin_name(node.id, scope, scope_id):
+            return None
+        if node.id not in ("list", "dict", "set", "frozenset", "tuple"):
+            if not _is_trusted_typing_name(node.id, scope, scope_id):
+                return None
         return node.id
-    full = _dotted_path(node)
-    if full is None or "." not in full:
-        return None
-    prefix, attr = full.rsplit(".", 1)
-    if prefix in _TRUSTED_TYPING_MODULES:
-        return attr
+    if isinstance(node, ast.Attribute):
+        return _resolve_trusted_attr(node, _TRUSTED_TYPING_MODULES, scope, scope_id)
     return None
 
 

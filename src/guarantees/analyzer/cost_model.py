@@ -30,12 +30,35 @@ class MemoryModel:
     tuple_slot_bytes: int = 8
     dict_header_bytes: int = 224  # min 8-slot table on non-empty dict (e.g. {1: 1} == 224 B)
     dict_empty_bytes: int = 64
-    dict_entry_bytes: int = 48  # covers 2/3 load factor resizing
+    dict_entry_bytes: int = 72  # worst-case 64-bit combined table (2/3 load, power-of-2 doubling, up to 8 B indices)
     set_header_bytes: int = 216
     set_entry_bytes: int = 128  # conservative bound covering 8->32 slot resize at 5 items (728 B)
     str_header_bytes: int = 76  # worst-case compact UCS-4 header across CPython 3.11-3.14
     str_char_bytes: int = 4  # worst-case UCS-4 code points
     bytes_header_bytes: int = 33
+
+    def dict_table_bytes(self, count: int) -> int:
+        """Worst-case 64-bit CPython combined ``dict`` allocation (bytes) for ``count`` items.
+
+        Models power-of-2 table capacity ``S >= 8`` with ``(S * 2) // 3 >= count``
+        and the ``dk_indices`` element width (1, 2, 4, or 8 bytes).
+        """
+        if count <= 0:
+            return self.dict_empty_bytes
+        if count <= 5:
+            return self.dict_header_bytes
+        capacity = 1 << ((3 * count) // 2).bit_length()
+        if capacity <= 128:
+            index_width = 1
+        elif capacity <= 32_768:
+            index_width = 2
+        elif capacity <= (1 << 31):
+            index_width = 4
+        else:
+            index_width = 8
+        usable = (capacity * 2) // 3
+        struct_overhead = self.dict_header_bytes - (8 * 1 + 5 * 24)
+        return max(self.dict_header_bytes, struct_overhead + capacity * index_width + usable * 24)
 
 
 DEFAULT_MEMORY_MODEL = MemoryModel()

@@ -45,14 +45,14 @@ Every verification check returns one of three `Outcome` values paired with a mac
   - `int`: `32 B` (covers up to `~2**60`; small ints are `28 B`), `float`: `24 B`, `bool` / `None`: `0 B` (singletons), ref slot: `8 B`
   - `list`: `56 B` header + `8 B`/slot (`12 B`/append slot + `48 B` small-list overallocation overhead)
   - `tuple`: `48 B` header + `8 B`/slot
-  - `dict`: `64 B` empty / `224 B` non-empty header + `48 B`/entry (covers 8-slot minimum table and 2/3 load factor resizing)
+  - `dict`: `64 B` empty / `224 B` non-empty header + `72 B`/entry worst-case linear upper bound across 1-, 2-, 4-, and 8-byte `dk_indices` at 2/3 load factor (`dict.copy()`, `dict(x)`, and `dict | dict` use exact `dict_table_bytes(n)` power-of-2 capacity for concrete sizes and piecewise `51` / `54` / `60` / `72 B`/entry `dk_indices` tiers for symbolic sizes)
   - `set`: `216 B` header + `128 B`/entry (covers 8 -> 32 slot resize at 5 elements)
   - `str`: `76 B` header + `4 B`/char (worst-case compact UCS-4 representation)
   - `bytes`: `33 B` header + `1 B`/byte
 
 ## 4. Trust Assumptions & Residual Unsoundness
 
-1. **Trusted `.guarantees.pyi` stubs**: Stub annotations are assumed as axioms. An inaccurate stub (user-supplied or bundled) can cause unsound proofs. Stub lookup uses strict precedence: CLI `--stubs` > `pyproject.toml` `[tool.guarantees].stub_paths` > sibling `*.guarantees.pyi` > bundled stdlib stubs. A stub declaration with any decorator diagnostic (for example a malformed `@requires`) is never trusted: calls through it are rejected as `INCONCLUSIVE` (`INVALID_SPEC`), and the malformed entry still shadows lower-precedence stubs so it cannot silently fall back to a different contract.
+1. **Trusted `.guarantees.pyi` stubs**: Stub annotations are assumed as axioms. An inaccurate stub (user-supplied or bundled) can cause unsound proofs. Stub lookup uses strict precedence: CLI `--stubs` > `pyproject.toml` `[tool.guarantees].stub_paths` > sibling `*.guarantees.pyi` > bundled stdlib stubs. A stub declaration with any decorator diagnostic (for example a malformed `@requires`) is never trusted: calls through it are rejected as `INCONCLUSIVE` (`INVALID_SPEC`), and the malformed entry still shadows lower-precedence stubs so it cannot silently fall back to a different contract. Likewise, a stub file that fails to read or parse reserves its entire module namespace (blocking fallback to lower-precedence stubs for that module) while keeping any valid higher-precedence stub intact.
 2. **Context-sensitive sanitizer caveats in bundled stubs**:
    - `html.escape` (`@sanitizer(sink="html")`) escapes HTML text/quoted-attribute metacharacters only when `quote=True` (the default); it does **not** sanitize unquoted HTML attributes, `href="javascript:..."` URLs, inline `<script>` blocks, or CSS contexts.
    - `shlex.quote` (`@sanitizer(sink="shell")`) quotes strictly for POSIX shells and is **unsafe** on Windows `cmd.exe` command lines.

@@ -64,7 +64,7 @@ class GuaranteeViolationError(GuaranteeError, AssertionError):
             }
         else:
             self.inputs = {}
-        self.result = result
+        self.result = "<redacted>" if (redacted_keys and result is not None) else result
         parts = [f"Runtime guarantee violation in {function} (@{guarantee}): {detail}"]
         if self.inputs:
             formatted = ", ".join(f"{k}={safe_repr(v)}" for k, v in self.inputs.items())

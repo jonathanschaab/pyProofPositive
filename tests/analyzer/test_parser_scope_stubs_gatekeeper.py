@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import sys
 from pathlib import Path
 
 import pytest
@@ -355,7 +356,13 @@ def test_resolve_decorator_shadowing_and_declaration_order(shadow_src: str) -> N
         "for len in range(1):\n    pass",
         "try:\n    pass\nexcept ValueError as len:\n    pass",
         "match 1:\n    case len:\n        pass",
-        "type len = int",
+        pytest.param(
+            "type len = int",
+            marks=pytest.mark.skipif(
+                sys.version_info < (3, 12),
+                reason="PEP 695 type alias syntax requires Python 3.12+",
+            ),
+        ),
         "_ = (len := 5)",
         "_ = [(len := i) for i in range(1)]",
         "with open('x') as len:\n    pass",
@@ -388,7 +395,13 @@ def f(arr: list[int]) -> int:
         "x = (len := 1)\n    return len + x",
         "for len in range(2):\n        pass\n    return len",
         "match n:\n        case len:\n            return len",
-        "type len = int\n    return n + (0 if len else 1)",
+        pytest.param(
+            "type len = int\n    return n + (0 if len else 1)",
+            marks=pytest.mark.skipif(
+                sys.version_info < (3, 12),
+                reason="PEP 695 type alias syntax requires Python 3.12+",
+            ),
+        ),
         "import math as len\n    return len.floor(n)",
         "from math import floor as len\n    return len(n)",
         "try:\n        y = 1\n    except ValueError as len:\n        return 1\n    return len(arr)",
@@ -410,7 +423,7 @@ def f(n: int, arr: list[int]) -> int:
     assert res.reason_code is ReasonCode.SHADOWED_BUILTIN
 
 
-def test_param_and_pep695_type_param_shadowing_builtin() -> None:
+def test_param_shadowing_builtin() -> None:
     param_src = """
 from guarantees import pure
 
@@ -421,6 +434,12 @@ def f(len: int) -> int:
     rep = analyze_source(param_src)
     assert find_check(rep, "pure", function="f").reason_code is ReasonCode.SHADOWED_BUILTIN
 
+
+@pytest.mark.skipif(
+    sys.version_info < (3, 12),
+    reason="PEP 695 type parameter syntax requires Python 3.12+",
+)
+def test_pep695_type_param_shadowing_builtin() -> None:
     fn_tp_src = """
 from guarantees import pure
 
@@ -428,7 +447,10 @@ from guarantees import pure
 def g[len](arr: list[int]) -> int:
     return len(arr)
 """
-    assert find_check(analyze_source(fn_tp_src), "pure", function="g").reason_code is ReasonCode.SHADOWED_BUILTIN
+    assert (
+        find_check(analyze_source(fn_tp_src), "pure", function="g").reason_code
+        is ReasonCode.SHADOWED_BUILTIN
+    )
 
     cls_tp_src = """
 from guarantees import pure
@@ -1034,10 +1056,14 @@ def test_malformed_stub_override_shadows_lower_precedence_stub(tmp_path: Path) -
 @pytest.mark.parametrize(
     ("allowed", "outcome", "reason"),
     [
-        ("re.PatternError, TypeError", Outcome.REFUTED, ReasonCode.UNHANDLED_RAISE),
-        ("re.PatternError, TypeError, IndexError", Outcome.VERIFIED, None),
+        ("re.PatternError, TypeError, OverflowError", Outcome.REFUTED, ReasonCode.UNHANDLED_RAISE),
+        (
+            "re.PatternError, TypeError, IndexError, OverflowError",
+            Outcome.VERIFIED,
+            None,
+        ),
     ],
-    ids=["unknown_group_index_error_escapes", "index_error_allowed"],
+    ids=["unknown_group_index_error_escapes", "index_and_overflow_allowed"],
 )
 def test_re_sub_stub_declares_unknown_group_index_error(
     allowed: str, outcome: Outcome, reason: ReasonCode | None
@@ -1052,3 +1078,307 @@ def test_re_sub_stub_declares_unknown_group_index_error(
     res = find_check(analyze_source(src), "no_raise", function="f")
     assert res.outcome is outcome
     assert res.reason_code is reason
+
+
+@pytest.mark.parametrize(
+    ("canonical", "call_stmt", "base_allowed", "ret_type", "allowed_outcome", "allowed_reason"),
+    [
+        (
+            "re.match",
+            "return re.match(pat, s) is not None",
+            "re.PatternError, TypeError",
+            "bool",
+            Outcome.INCONCLUSIVE,
+            ReasonCode.UNSUPPORTED_CONSTRUCT,
+        ),
+        (
+            "re.search",
+            "return re.search(pat, s) is not None",
+            "re.PatternError, TypeError",
+            "bool",
+            Outcome.INCONCLUSIVE,
+            ReasonCode.UNSUPPORTED_CONSTRUCT,
+        ),
+        (
+            "re.sub",
+            'return re.sub(pat, "x", s)',
+            "re.PatternError, TypeError, IndexError",
+            "str",
+            Outcome.VERIFIED,
+            None,
+        ),
+    ],
+    ids=["re_match", "re_search", "re_sub"],
+)
+def test_re_stubs_declare_overflow_error_for_large_quantifiers(
+    canonical: str,
+    call_stmt: str,
+    base_allowed: str,
+    ret_type: str,
+    allowed_outcome: Outcome,
+    allowed_reason: ReasonCode | None,
+) -> None:
+    entry = StubRegistry.load().lookup(canonical)
+    assert entry is not None
+    no_raise_specs = entry.get(GuaranteeKind.NO_RAISE)
+    assert any("OverflowError" in spec.allowed_exceptions for spec in no_raise_specs)
+
+    src_missing = (
+        "import re\n"
+        "from guarantees import no_raise\n\n"
+        f"@no_raise(allowed=({base_allowed}))\n"
+        f"def f(pat: str, s: str) -> {ret_type}:\n"
+        f"    {call_stmt}\n"
+    )
+    refuted = find_check(analyze_source(src_missing), "no_raise", function="f")
+    assert refuted.outcome is Outcome.REFUTED
+    assert refuted.reason_code is ReasonCode.UNHANDLED_RAISE
+    assert refuted.counterexample is not None
+    assert refuted.counterexample.exception_type == "OverflowError"
+
+    src_allowed = (
+        "import re\n"
+        "from guarantees import no_raise\n\n"
+        f"@no_raise(allowed=({base_allowed}, OverflowError))\n"
+        f"def f(pat: str, s: str) -> {ret_type}:\n"
+        f"    {call_stmt}\n"
+    )
+    with_allowed = find_check(analyze_source(src_allowed), "no_raise", function="f")
+    assert with_allowed.outcome is allowed_outcome
+    assert with_allowed.reason_code is allowed_reason
+
+
+@pytest.mark.parametrize(
+    "raw_bytes",
+    [
+        b"def sqrt(x: float -> float: ...\n",
+        b"\xff\xfe\x00invalid utf-8 stub",
+    ],
+    ids=["syntax_error", "invalid_utf8"],
+)
+def test_invalid_cli_stub_file_blocks_lower_precedence_fallback(
+    tmp_path: Path, raw_bytes: bytes
+) -> None:
+    bad_stub = tmp_path / "math.guarantees.pyi"
+    bad_stub.write_bytes(raw_bytes)
+
+    reg = StubRegistry.load(cli_dirs=(tmp_path,))
+    assert reg.lookup("math.sqrt") is None
+    reason = reg.invalid_reason("math.sqrt")
+    assert reason is not None and "math.guarantees.pyi" in reason
+
+    src = """
+import math
+from guarantees import pure
+
+@pure
+def f(x: float) -> float:
+    return math.sqrt(x)
+"""
+    cfg = AnalyzerConfig(stub_paths=(tmp_path,))
+    res = find_check(analyze_source(src, config=cfg), "pure", function="f")
+    assert res.outcome is Outcome.INCONCLUSIVE
+    assert res.proof_basis is ProofBasis.GATEKEEPER_REJECTED
+    assert res.reason_code is ReasonCode.INVALID_SPEC
+
+
+def test_invalid_builtins_and_container_stub_files_block_scoped_namespaces(
+    tmp_path: Path,
+) -> None:
+    builtins_dir = tmp_path / "builtins_bad"
+    builtins_dir.mkdir()
+    (builtins_dir / "builtins.guarantees.pyi").write_text(
+        "def len(x -> int: ...\n", encoding="utf-8"
+    )
+    reg_b = StubRegistry.load(cli_dirs=(builtins_dir,))
+    assert reg_b.lookup("builtins.len") is None
+    assert reg_b.invalid_reason("builtins.len") is not None
+    assert reg_b.lookup("list.append") is None
+    assert reg_b.invalid_reason("list.append") is not None
+    assert reg_b.lookup("builtins.list.append") is None
+    assert reg_b.invalid_reason("builtins.list.append") is not None
+
+    list_dir = tmp_path / "list_bad"
+    list_dir.mkdir()
+    (list_dir / "list.guarantees.pyi").write_text(
+        "def append(self, x -> None: ...\n", encoding="utf-8"
+    )
+    reg_l = StubRegistry.load(cli_dirs=(list_dir,))
+    assert reg_l.lookup("list.append") is None
+    assert reg_l.invalid_reason("list.append") is not None
+    assert reg_l.lookup("builtins.list.append") is None
+    assert reg_l.invalid_reason("builtins.list.append") is not None
+    assert reg_l.lookup("builtins.len") is not None
+    assert reg_l.invalid_reason("builtins.len") is None
+
+
+def test_invalid_lower_precedence_stub_file_preserves_valid_higher_precedence_entry(
+    tmp_path: Path,
+) -> None:
+    cli_dir = tmp_path / "cli"
+    sib_dir = tmp_path / "sibling"
+    cli_dir.mkdir()
+    sib_dir.mkdir()
+    (cli_dir / "math.guarantees.pyi").write_text(
+        "from guarantees import pure\n@pure\ndef sqrt(x: float) -> float: ...\n",
+        encoding="utf-8",
+    )
+    (sib_dir / "math.guarantees.pyi").write_text(
+        "def floor(x: float -> int: ...\n", encoding="utf-8"
+    )
+
+    reg = StubRegistry.load(cli_dirs=(cli_dir,), sibling_dirs=(sib_dir,))
+    sqrt_entry = reg.lookup("math.sqrt")
+    assert sqrt_entry is not None
+    assert sqrt_entry.precedence_tier == "cli"
+    assert reg.invalid_reason("math.sqrt") is None
+
+    assert reg.lookup("math.floor") is None
+    assert reg.invalid_reason("math.floor") is not None
+
+
+@pytest.mark.parametrize(
+    "src",
+    [
+        """
+from guarantees import no_raise
+int = str
+
+@no_raise
+def f(x: 'int') -> 'int':
+    return x + 1
+""",
+        """
+from guarantees import no_raise
+int = str
+
+@no_raise
+def f(xs: list['int']) -> int:
+    return len(xs)
+""",
+        """
+from guarantees import no_raise
+int = str
+
+@no_raise
+def f(xs: 'list[int]') -> int:
+    return len(xs)
+""",
+        """
+from guarantees import no_raise
+int = str
+
+@no_raise
+def f(x: float) -> float:
+    y: 'int' = 'a'
+    return x + (0.0 if y else 1.0)
+""",
+        """
+from guarantees import returns
+int = str
+
+@returns(type='int')
+def f(x: float) -> float:
+    return x
+""",
+    ],
+    ids=[
+        "param_and_return_forward_ref",
+        "generic_arg_forward_ref",
+        "whole_generic_forward_ref",
+        "local_annassign_forward_ref",
+        "returns_decorator_forward_ref",
+    ],
+)
+def test_string_forward_ref_annotation_respects_builtin_shadowing(src: str) -> None:
+    rep = analyze_source(src)
+    res = rep.results[0]
+    assert res.outcome is Outcome.INCONCLUSIVE
+    assert res.proof_basis is ProofBasis.GATEKEEPER_REJECTED
+    assert res.reason_code is ReasonCode.SHADOWED_BUILTIN
+
+
+@pytest.mark.parametrize(
+    "ann_literal",
+    [
+        "\"eval('int')\"",
+        "'int.__class__'",
+    ],
+    ids=["dynamic_eval_in_forward_ref", "reflection_dunder_in_forward_ref"],
+)
+def test_string_forward_ref_rejects_dynamic_and_reflection_constructs(
+    ann_literal: str,
+) -> None:
+    src = f"""
+from guarantees import no_raise
+
+@no_raise
+def f(x: {ann_literal}) -> int:
+    return 1
+"""
+    res = find_check(analyze_source(src), "no_raise", function="f")
+    assert res.outcome is Outcome.INCONCLUSIVE
+    assert res.proof_basis is ProofBasis.GATEKEEPER_REJECTED
+
+
+def test_string_forward_ref_positive_controls_and_literal_annotated_strings() -> None:
+    from guarantees.analyzer.types import IntType, UnknownType, parse_type_annotation
+
+    clean_src = """
+from guarantees import no_raise
+
+@no_raise
+def f(x: 'int') -> 'int':
+    return x + 1
+"""
+    assert find_check(analyze_source(clean_src), "no_raise", function="f").outcome is Outcome.VERIFIED
+
+    literal_src = """
+from typing import Annotated, Literal
+from guarantees import no_raise
+len = 99
+
+@no_raise
+def f(mode: Literal['len'], x: Annotated[int, 'len']) -> int:
+    return x + (1 if mode == 'len' else 0)
+"""
+    lit_res = find_check(analyze_source(literal_src), "no_raise", function="f")
+    assert lit_res.reason_code is not ReasonCode.SHADOWED_BUILTIN
+
+    shadow_mod = parse_source("int = str\ndef f(x: 'int') -> 'int':\n    return x\n")
+    assert shadow_mod.scope is not None
+    parsed_shadow = parse_type_annotation(
+        ast.Constant("int"), scope=shadow_mod.scope, scope_id=shadow_mod.scope.module_scope_id
+    )
+    assert isinstance(parsed_shadow, UnknownType)
+
+    plain_mod = parse_source("def f(x: 'int') -> 'int':\n    return x\n")
+    assert plain_mod.scope is not None
+    parsed_plain = parse_type_annotation(
+        ast.Constant("int"), scope=plain_mod.scope, scope_id=plain_mod.scope.module_scope_id
+    )
+    assert isinstance(parsed_plain, IntType)
+
+
+def test_analyzer_pipeline_succeeds_without_ast_type_alias_node(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from guarantees.analyzer import lowering, scope
+    from guarantees.analyzer.backends import complexity, memory, termination
+
+    for mod in (scope, lowering, complexity, memory, termination):
+        monkeypatch.setattr(mod, "_TYPE_ALIAS_NODE", None)
+    monkeypatch.setattr(complexity, "_TYPE_ALIAS_NODES", ())
+
+    src = """
+from guarantees import complexity, max_memory, no_raise, terminates, O
+
+@no_raise
+@terminates
+@complexity(O("1"))
+@max_memory(bytes=512)
+def f(x: int) -> int:
+    return x + 1
+"""
+    rep = analyze_source(src)
+    assert all(r.outcome is Outcome.VERIFIED for r in rep.results)

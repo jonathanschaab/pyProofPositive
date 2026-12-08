@@ -84,6 +84,10 @@ from guarantees.exceptions import InvalidSpecError
 from guarantees.specs import GuaranteeKind
 
 _ASYMPTOTIC_PROBE_THRESHOLD = 10**18
+_TYPE_ALIAS_NODE: type[ast.AST] | None = getattr(ast, "TypeAlias", None)
+_TYPE_ALIAS_NODES: tuple[type[ast.AST], ...] = (
+    (_TYPE_ALIAS_NODE,) if _TYPE_ALIAS_NODE is not None else ()
+)
 _IMMUTABLE_SEQ_KINDS: frozenset[str] = frozenset({"str", "bytes", "tuple"})
 _SEQ_KINDS: frozenset[str] = _IMMUTABLE_SEQ_KINDS | frozenset({"list", "bytearray"})
 _HASH_KINDS: frozenset[str] = frozenset({"set", "frozenset", "dict", "mapping"})
@@ -2512,7 +2516,7 @@ def _infer_stmts_impl(
                     sizes[nm] = None
                     types.pop(nm, None)
             continue
-        if isinstance(stmt, ast.TypeAlias):
+        if _TYPE_ALIAS_NODE is not None and isinstance(stmt, _TYPE_ALIAS_NODE):
             if isinstance(stmt.name, ast.Name):
                 sizes[stmt.name.id] = None
             continue
@@ -3680,7 +3684,7 @@ def _max_same_path_rec_calls(
                     if not cr[2]:
                         c_max_fall = max(c_max_fall, gc + cr[1])
                 cur_fall = base + c_max_fall
-            elif isinstance(stmt, (ast.Pass, ast.Global, ast.Nonlocal, ast.Import, ast.ImportFrom, ast.TypeAlias)):
+            elif isinstance(stmt, (ast.Pass, ast.Global, ast.Nonlocal, ast.Import, ast.ImportFrom, *_TYPE_ALIAS_NODES)):
                 continue
             elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 if any(_has_rec(d) for d in stmt.decorator_list):

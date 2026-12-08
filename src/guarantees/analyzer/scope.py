@@ -23,6 +23,7 @@ from guarantees.specs import GuaranteeKind
 
 GUARANTEE_DECORATOR_NAMES: frozenset[str] = frozenset(k.value for k in GuaranteeKind)
 _AMBIGUOUS_TYPE = "<ambiguous>"
+_TYPE_ALIAS_NODE: type[ast.AST] | None = getattr(ast, "TypeAlias", None)
 
 SHADOWABLE_BUILTINS: frozenset[str] = (
     frozenset(
@@ -1187,7 +1188,7 @@ class _ScopeBuilder:
                 for s in case.body:
                     self._visit_stmt(s, scope, enclosing_class=enclosing_class, in_method_of=in_method_of)
             return
-        if isinstance(stmt, ast.TypeAlias):
+        if _TYPE_ALIAS_NODE is not None and isinstance(stmt, _TYPE_ALIAS_NODE):
             self._bind_name(stmt.name.id, BindingKind.TYPE_PARAM, stmt, scope)
             return
         for child in ast.iter_child_nodes(stmt):

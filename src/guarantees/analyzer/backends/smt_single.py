@@ -1068,8 +1068,16 @@ def check_returns(
     max_paths: int = DEFAULT_MAX_PATHS,
 ) -> CheckResult:
     require_z3()
+    ann_scope_id: int | None = None
+    if mod.scope is not None:
+        fscope = mod.scope.scopes.get(id(fn.node))
+        ann_scope_id = (
+            fscope.parent_id
+            if fscope is not None and fscope.parent_id is not None
+            else mod.scope.module_scope_id
+        )
     expected_t = (
-        parse_type_annotation(spec.returns_type_ast)
+        parse_type_annotation(spec.returns_type_ast, scope=mod.scope, scope_id=ann_scope_id)
         if spec.returns_type_ast is not None
         else None
     )

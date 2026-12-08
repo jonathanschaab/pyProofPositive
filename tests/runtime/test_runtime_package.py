@@ -1316,16 +1316,29 @@ def test_shape_immutability_replace_and_validation() -> None:
     with pytest.raises(AttributeError):
         del s.dims
 
-    s2 = copy.replace(s, dims=(2, "m // 2"))
+    s2 = s.__replace__(dims=(2, "m // 2"))
     assert s2 == Shape(2, "m // 2")
     with pytest.raises(TypeError):
-        copy.replace(s, bad=1)
+        s.__replace__(bad=1)
     with pytest.raises(InvalidSpecError):
-        copy.replace(s, dims=(-1,))
+        s.__replace__(dims=(-1,))
 
     for bad_dim in (-1, True, "", "   ", "import os", "-3", "2 - 5", "n // 0", "4 // (2 - 2)", 1.5):
         with pytest.raises(InvalidSpecError):
             Shape(bad_dim)  # type: ignore[arg-type]
+
+
+@pytest.mark.skipif(
+    sys.version_info < (3, 13),
+    reason="copy.replace requires Python 3.13+",
+)
+def test_shape_copy_replace() -> None:
+    s = Shape("batch", 3, "n + 1")
+    assert copy.replace(s, dims=(2, "m // 2")) == Shape(2, "m // 2")
+    with pytest.raises(TypeError):
+        copy.replace(s, bad=1)
+    with pytest.raises(InvalidSpecError):
+        copy.replace(s, dims=(-1,))
 
 
 def test_get_runtime_shape_handles_arrays_cycles_and_invalid_values() -> None:
@@ -1488,3 +1501,129 @@ def test_list_dist_singleton_element_pmf_keeps_length_weights() -> None:
     pmf = dist.enumerate_pmf()
     assert pmf is not None
     assert sorted((tuple(v), p) for v, p in pmf) == [((), 0.25), ((7, 7), 0.75)]
+
+
+def test_categorical_rejects_weight_underflow_to_zero() -> None:
+    with pytest.raises(InvalidSpecError):
+        Categorical({"a": 1e308, "b": 1e-320})
+
+    c = Categorical({"a": 1e300, "b": 1e299})
+    assert {k for k, _ in c.entries} == {"a", "b"}
+    assert all(p > 0.0 and math.isfinite(p) for _, p in c.entries)
+    assert eval(repr(c), {"Categorical": Categorical}) == c
+    assert c.__replace__() == c
+
+
+def test_runtime_no_raise_redacts_secret_exception_text_and_clears_chaining(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GUARANTEES_RUNTIME_CHECK", "1")
+    secret = "s3cr3t-bearer-token-xyz"
+
+    @no_leak(["token"])
+    @no_raise
+    def fail_sync(token: str) -> int:
+        raise ValueError(f"bad token: {secret}")
+
+    with pytest.raises(GuaranteeViolationError) as exc_info:
+        fail_sync(secret)
+
+    err = exc_info.value
+    assert secret not in str(err)
+    assert secret not in err.detail
+    assert err.inputs == {"token": "<redacted>"}
+    assert secret.encode() not in pickle.dumps(err)
+    assert err.__cause__ is None
+    assert err.__context__ is None
+
+    @no_leak(["token"])
+    @no_raise
+    async def fail_async(token: str) -> int:
+        raise ValueError(token)
+
+    with pytest.raises(GuaranteeViolationError) as async_info:
+        asyncio.run(fail_async(secret))
+    assert secret not in str(async_info.value)
+    assert async_info.value.__cause__ is None
+    assert async_info.value.__context__ is None
+
+    @no_leak(["token"])
+    @no_raise
+    def fail_gen(token: str):
+        yield 1
+        raise ValueError(token)
+
+    with pytest.raises(GuaranteeViolationError) as gen_info:
+        list(fail_gen(secret))
+    assert secret not in str(gen_info.value)
+    assert gen_info.value.__cause__ is None
+    assert gen_info.value.__context__ is None
+
+    @no_leak(["token"])
+    @no_raise
+    async def fail_agen(token: str):
+        yield 1
+        raise ValueError(token)
+
+    async def _drain_agen() -> None:
+        async for _ in fail_agen(secret):
+            pass
+
+    with pytest.raises(GuaranteeViolationError) as agen_info:
+        asyncio.run(_drain_agen())
+    assert secret not in str(agen_info.value)
+    assert agen_info.value.__cause__ is None
+    assert agen_info.value.__context__ is None
+
+
+def test_runtime_redacts_predicate_exception_and_secret_return_value(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GUARANTEES_RUNTIME_CHECK", "1")
+    secret = "private-api-key-9876"
+
+    def _boom(token: str) -> bool:
+        raise RuntimeError(token)
+
+    @no_leak(["token"])
+    @requires(_boom)
+    def with_bad_pred(token: str) -> int:
+        return 1
+
+    with pytest.raises(GuaranteeViolationError) as pred_info:
+        with_bad_pred(secret)
+    assert secret not in str(pred_info.value)
+    assert pred_info.value.__cause__ is None
+    assert pred_info.value.__context__ is None
+
+    @no_leak(["token"])
+    @returns(type=int)
+    def leak_type(token: str) -> Any:
+        return token
+
+    with pytest.raises(GuaranteeViolationError) as type_info:
+        leak_type(secret)
+    assert type_info.value.result == "<redacted>"
+    assert secret not in str(type_info.value)
+    assert secret not in type_info.value.detail
+
+    @constant_time(["pin"])
+    @returns(ge=100)
+    def leak_bound(pin: int) -> int:
+        return pin
+
+    with pytest.raises(GuaranteeViolationError) as bound_info:
+        leak_bound(42)
+    assert bound_info.value.result == "<redacted>"
+    assert "42" not in str(bound_info.value)
+    assert "42" not in bound_info.value.detail
+
+    # Negative control: functions without secret-parameter annotations preserve detail and cause.
+    @no_raise
+    def public_fail(msg: str) -> int:
+        raise ValueError(msg)
+
+    with pytest.raises(GuaranteeViolationError) as pub_info:
+        public_fail("visible-error-detail")
+    assert "visible-error-detail" in pub_info.value.detail
+    assert isinstance(pub_info.value.__cause__, ValueError)

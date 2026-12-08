@@ -63,6 +63,7 @@ class StubRegistry:
 
     def __init__(self) -> None:
         self._entries: dict[str, StubEntry] = {}
+        self._invalid_modules: dict[str, str] = {}
         self._diagnostics: list[str] = []
 
     @classmethod
@@ -106,10 +107,31 @@ class StubRegistry:
 
     def _load_stub_file(self, path: Path, tier: str) -> None:
         parsed = parse_file(path, is_stub=True)
+        file_msgs: list[str] = []
         for diag in parsed.diagnostics:
             msg = f"Stub diagnostic in {path.name}:{diag.location.line}: {diag.message}"
             _LOG.info(msg)
             self._diagnostics.append(msg)
+            file_msgs.append(msg)
+        container_mods = ("list", "dict", "set", "str", "tuple", "bytes")
+        if file_msgs:
+            # Block this module from silently falling back to lower-precedence stubs
+            # (e.g. a syntax-invalid CLI `math.guarantees.pyi` must shadow bundled math).
+            file_reason = "; ".join(file_msgs)
+            self._invalid_modules.setdefault(parsed.module_name, file_reason)
+            if parsed.module_name in container_mods:
+                self._invalid_modules.setdefault(f"builtins.{parsed.module_name}", file_reason)
+            for fn in parsed.functions:
+                for diag in fn.diagnostics:
+                    msg = (
+                        f"Stub diagnostic in {path.name}:{diag.location.line} "
+                        f"({fn.qualname}): {diag.message}"
+                    )
+                    _LOG.info(msg)
+                    self._diagnostics.append(msg)
+            return
+        if self._module_blocked(parsed.module_name):
+            return
         seen_in_file: set[str] = set()
         for fn in parsed.functions:
             fn_msgs: list[str] = []
@@ -138,16 +160,48 @@ class StubRegistry:
                 precedence_tier=tier,
                 invalid_reason="; ".join(fn_msgs) if fn_msgs else None,
             )
+            if self._module_invalid_reason(canonical) is not None:
+                continue
             if canonical not in self._entries:
                 self._entries[canonical] = entry
             # Keep builtin container aliases consistent between `list.m` and `builtins.list.m`.
             if parsed.module_name == "builtins" and "." in fn.qualname:
-                if fn.qualname not in self._entries:
+                if fn.qualname not in self._entries and self._module_invalid_reason(fn.qualname) is None:
                     self._entries[fn.qualname] = entry
-            elif parsed.module_name in ("list", "dict", "set", "str", "tuple", "bytes"):
+            elif parsed.module_name in container_mods:
                 b_key = f"builtins.{canonical}"
-                if b_key not in self._entries:
+                if b_key not in self._entries and self._module_invalid_reason(b_key) is None:
                     self._entries[b_key] = entry
+
+    def _module_blocked(self, module_name: str) -> bool:
+        if module_name in self._invalid_modules:
+            return True
+        if module_name in ("list", "dict", "set", "str", "tuple", "bytes"):
+            return "builtins" in self._invalid_modules or f"builtins.{module_name}" in self._invalid_modules
+        return False
+
+    def _module_invalid_reason(self, canonical_name: str | None) -> str | None:
+        if not canonical_name or not self._invalid_modules:
+            return None
+        parts = canonical_name.split(".")
+        for end in range(len(parts) - 1, 0, -1):
+            prefix = ".".join(parts[:end])
+            reason = self._invalid_modules.get(prefix)
+            if reason is not None:
+                return reason
+        if not canonical_name.startswith("builtins."):
+            head = parts[0]
+            if head in ("list", "dict", "set", "str", "tuple", "bytes") and "builtins" in self._invalid_modules:
+                return self._invalid_modules["builtins"]
+        else:
+            short = canonical_name[len("builtins.") :]
+            short_parts = short.split(".")
+            for end in range(len(short_parts) - 1, 0, -1):
+                prefix = ".".join(short_parts[:end])
+                reason = self._invalid_modules.get(prefix)
+                if reason is not None:
+                    return reason
+        return None
 
     def _resolve(self, canonical_name: str | None) -> StubEntry | None:
         if not canonical_name:
@@ -163,14 +217,16 @@ class StubRegistry:
     def lookup(self, canonical_name: str | None) -> StubEntry | None:
         """Return the trusted stub for ``canonical_name``, or ``None`` if absent or invalid."""
         entry = self._resolve(canonical_name)
-        if entry is None or entry.invalid_reason is not None:
-            return None
-        return entry
+        if entry is not None:
+            return None if entry.invalid_reason is not None else entry
+        return None
 
     def invalid_reason(self, canonical_name: str | None) -> str | None:
         """Return the diagnostic text when the highest-precedence stub is malformed."""
         entry = self._resolve(canonical_name)
-        return entry.invalid_reason if entry is not None else None
+        if entry is not None:
+            return entry.invalid_reason
+        return self._module_invalid_reason(canonical_name)
 
     @property
     def diagnostics(self) -> tuple[str, ...]:
