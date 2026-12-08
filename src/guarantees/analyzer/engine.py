@@ -180,11 +180,17 @@ def _discover_python_files(paths: list[Path]) -> list[tuple[Path, Path | None]]:
     return found
 
 
-def _collect_tensor_var_names(fn: ParsedFunction) -> set[str]:
+def _collect_tensor_var_names(fn: ParsedFunction, mod: ParsedModule) -> set[str]:
     """Identify local names initialized from ``Shape``-annotated parameters or ops."""
+    from guarantees.analyzer.types import annotation_scope_id
+
+    ann_sid = annotation_scope_id(fn.node, mod.scope)
+    body_sid = id(fn.node) if mod.scope is not None else None
     tensor_vars: set[str] = set()
     for arg in fn.iter_arg_nodes():
-        if isinstance(parse_type_annotation(arg.annotation), TensorType):
+        if isinstance(
+            parse_type_annotation(arg.annotation, scope=mod.scope, scope_id=ann_sid), TensorType
+        ):
             tensor_vars.add(arg.arg)
     changed = True
     while changed:
@@ -197,9 +203,10 @@ def _collect_tensor_var_names(fn: ParsedFunction) -> set[str]:
                             tensor_vars.add(tgt.id)
                             changed = True
             elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-                if isinstance(parse_type_annotation(node.annotation), TensorType) or (
-                    node.value is not None and _expr_is_tensor_like(node.value, tensor_vars)
-                ):
+                if isinstance(
+                    parse_type_annotation(node.annotation, scope=mod.scope, scope_id=body_sid),
+                    TensorType,
+                ) or (node.value is not None and _expr_is_tensor_like(node.value, tensor_vars)):
                     if node.target.id not in tensor_vars:
                         tensor_vars.add(node.target.id)
                         changed = True
@@ -298,7 +305,7 @@ def _find_allowlisted_shape_gate_callees(
         if isinstance(node, ast.Call):
             calls_by_loc.setdefault((node.lineno, node.col_offset), []).append(node)
 
-    tensor_vars = _collect_tensor_var_names(fn)
+    tensor_vars = _collect_tensor_var_names(fn, mod)
     sid = id(fn.node)
     allowlisted_labels: set[str] = set()
 

@@ -2248,3 +2248,181 @@ def {helper_name}(x: int) -> int:
         return find_check(analyze_source(src), "pure", function="m_caller").outcome
 
     assert _run("_a_impure") is _run("_z_impure")
+
+
+@pytest.mark.parametrize(
+    "src",
+    [
+        """
+from guarantees import complexity, O
+
+@complexity(O("n"))
+def f(n: int) -> list[int]:
+    return sum(([i] for i in range(n)), [])
+""",
+        """
+from guarantees import complexity, O
+
+@complexity(O("n"))
+def f(matrix: list[list[int]]) -> list[int]:
+    return sum(matrix, [])
+""",
+        """
+from guarantees import complexity, O
+
+@complexity(O("n"))
+def f(matrix: list[list[int]]) -> list[int]:
+    return sum(matrix, start=[])
+""",
+        """
+from guarantees import complexity, O
+
+@complexity(O("n"))
+def f(rows: list[tuple[int, ...]]) -> tuple[int, ...]:
+    return sum(rows, ())
+""",
+        """
+from guarantees import complexity, O
+
+@complexity(O("n"))
+def f(xs: list[int], acc: object) -> object:
+    return sum(xs, acc)
+""",
+        """
+from guarantees import complexity, O
+
+@complexity(O("n"))
+def f(xs: list[object]) -> object:
+    return sum(xs)
+""",
+        """
+from guarantees import complexity, O
+
+@complexity(O("n"))
+def f(matrix: list[list[int]]) -> object:
+    return sum(matrix)
+""",
+    ],
+    ids=[
+        "generator_list_concat",
+        "matrix_positional_list_start",
+        "matrix_keyword_list_start",
+        "tuple_concat",
+        "unknown_start_type",
+        "unknown_element_type",
+        "nested_list_element_type",
+    ],
+)
+def test_sum_complexity_rejects_sequence_and_non_numeric_sums(src: str) -> None:
+    res = find_check(analyze_source(src), "complexity", function="f")
+    assert res.outcome is Outcome.INCONCLUSIVE
+    assert res.reason_code is ReasonCode.COMPLEXITY_UNPROVEN
+
+
+@pytest.mark.parametrize(
+    "src",
+    [
+        """
+from guarantees import complexity, O
+
+@complexity(O("n"))
+def f(xs: list[int]) -> int:
+    return sum(xs)
+""",
+        """
+from guarantees import complexity, O
+
+@complexity(O("n"))
+def f(xs: list[int]) -> int:
+    return sum(xs, 0)
+""",
+        """
+from guarantees import complexity, O
+
+@complexity(O("n"))
+def f(xs: list[int], base: float) -> float:
+    return sum(xs, start=base)
+""",
+        """
+from guarantees import complexity, O
+
+@complexity(O("n"))
+def f(n: int) -> int:
+    return sum(range(n))
+""",
+        """
+from guarantees import complexity, O
+
+@complexity(O("n"))
+def f(n: int) -> int:
+    return sum(i * i for i in range(n))
+""",
+        """
+from guarantees import complexity, O
+
+@complexity(O("n"))
+def f(xs: list[int]) -> int:
+    return sum(x + 1 for x in xs)
+""",
+        """
+from guarantees import complexity, O
+
+@complexity(O("n"))
+def f(data: bytes) -> int:
+    return sum(data)
+""",
+    ],
+    ids=[
+        "list_int",
+        "list_int_positional_zero",
+        "list_int_keyword_float_start",
+        "range_n",
+        "genexpr_range_int",
+        "genexpr_list_int",
+        "bytes_param",
+    ],
+)
+def test_sum_complexity_verifies_linear_for_numeric_summands(src: str) -> None:
+    res = find_check(analyze_source(src), "complexity", function="f")
+    assert res.outcome is Outcome.VERIFIED
+    assert res.reason_code is None
+
+
+def test_sum_lowering_marks_sequence_sum_tick_unknown_and_numeric_linear() -> None:
+    from guarantees.analyzer.ir import GhostTick
+
+    bad_mod = parse_source("def f(matrix: list[list[int]]) -> list[int]:\n    return sum(matrix, [])\n")
+    bad_cfg = lower_to_ssa(bad_mod.functions[0], bad_mod)
+    bad_ticks = [
+        ins
+        for bb in bad_cfg.blocks.values()
+        for ins in bb.instrs
+        if isinstance(ins, GhostTick) and ins.canonical_callee == "builtins.sum"
+    ]
+    assert len(bad_ticks) == 1
+    assert bad_ticks[0].is_unknown is True
+
+    ok_mod = parse_source("def f(xs: list[int]) -> int:\n    return sum(xs, 0)\n")
+    ok_cfg = lower_to_ssa(ok_mod.functions[0], ok_mod)
+    ok_ticks = [
+        ins
+        for bb in ok_cfg.blocks.values()
+        for ins in bb.instrs
+        if isinstance(ins, GhostTick) and ins.canonical_callee == "builtins.sum"
+    ]
+    assert len(ok_ticks) == 1
+    assert ok_ticks[0].is_unknown is False
+    assert ok_ticks[0].cost_expr == "n"
+
+
+def test_percentile_complexity_rejects_sequence_sum_linear_bound() -> None:
+    src = """
+from guarantees import DiscreteUniform, O, input_dist, percentile_complexity
+
+@input_dist(n=DiscreteUniform(1, 5))
+@percentile_complexity(0.9, O("n"))
+def f(n: int) -> list[int]:
+    return sum(([i] for i in range(n)), [])
+"""
+    res = find_check(analyze_source(src), "percentile_complexity", function="f")
+    assert res.outcome is not Outcome.VERIFIED

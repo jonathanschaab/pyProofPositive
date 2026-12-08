@@ -83,6 +83,7 @@ from guarantees.analyzer.ir import (
     StaticType,
     StrType,
     TryPopInstr,
+    TopType,
     TupleType,
     UnknownType,
     format_static_type,
@@ -714,7 +715,11 @@ def _sym_eq(
         return z3.And(*parts) if parts else z3.BoolVal(True)
 
     if at != bt:
-        if observational and not isinstance(at, UnknownType) and not isinstance(bt, UnknownType):
+        if (
+            observational
+            and not isinstance(at, (UnknownType, TopType))
+            and not isinstance(bt, (UnknownType, TopType))
+        ):
             return z3.BoolVal(False)
         return None
 
@@ -770,7 +775,7 @@ def _coerce_symval_to_type(
     z3 = require_z3()
     src_t = flatten_optional_type(sv.typ)
     dst_t = flatten_optional_type(target_typ)
-    if isinstance(dst_t, UnknownType):
+    if isinstance(dst_t, (UnknownType, TopType)):
         return sv
     if src_t == dst_t:
         return sv
@@ -2449,7 +2454,9 @@ def check_roundtrip(
     inv_param_typ = base_inv_cfg.param_types.get(inv_param_key, UnknownType("unannotated"))
     decl_f_ret = flatten_optional_type(base_cfg.return_type)
     decl_inv_p = flatten_optional_type(inv_param_typ)
-    if not isinstance(decl_f_ret, UnknownType) and not isinstance(decl_inv_p, UnknownType):
+    if not isinstance(decl_f_ret, (UnknownType, TopType)) and not isinstance(
+        decl_inv_p, (UnknownType, TopType)
+    ):
         if strict_types_compatible(decl_f_ret, decl_inv_p) is False:
             return _rel_inconclusive(
                 fn,

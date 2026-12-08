@@ -204,11 +204,16 @@ def _check_header_expressions(
 _MAX_FORWARD_REF_DEPTH = 8
 
 
-def _annotation_subscript_base_name(node: ast.expr) -> str | None:
-    if isinstance(node, ast.Name):
-        return node.id
-    if isinstance(node, ast.Attribute):
-        return node.attr
+def _canonical_annotation_subscript_base(
+    node: ast.expr, scope: ModuleScope, scope_id: int
+) -> str | None:
+    ref = scope.resolve_call(node, scope_id)
+    if ref.is_shadowed_builtin:
+        return None
+    if ref.canonical in ("typing.Literal", "typing_extensions.Literal"):
+        return "Literal"
+    if ref.canonical in ("typing.Annotated", "typing_extensions.Annotated"):
+        return "Annotated"
     return None
 
 
@@ -285,7 +290,7 @@ def _check_annotation_shadowing(
         _check_annotation_shadowing(
             ann.value, scope_id, scope, filename, hints, loc_node=loc_node, depth=depth
         )
-        base_name = _annotation_subscript_base_name(ann.value)
+        base_name = _canonical_annotation_subscript_base(ann.value, scope, scope_id)
         if base_name == "Literal":
             # Literal arguments are runtime values (e.g. Literal["int"]), not forward refs.
             return

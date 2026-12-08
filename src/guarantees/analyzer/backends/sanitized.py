@@ -254,6 +254,41 @@ def _is_unbound_method_call(call: ast.Call, scope: ModuleScope, scope_id: int) -
     return False
 
 
+def _html_escape_quotes_enabled(call: ast.Call) -> bool:
+    """Return True only when ``html.escape`` provably keeps ``quote=True`` enabled."""
+    if any(isinstance(a, ast.Starred) for a in call.args):
+        return False
+    if any(kw.arg is None for kw in call.keywords):
+        return False
+    if len(call.args) > 2:
+        return False
+    quote_kw = [kw.value for kw in call.keywords if kw.arg == "quote"]
+    if len(quote_kw) > 1:
+        return False
+    if any(kw.arg not in ("s", "quote") for kw in call.keywords):
+        return False
+    has_pos_quote = len(call.args) == 2
+    if has_pos_quote and quote_kw:
+        return False
+    if not has_pos_quote and not quote_kw:
+        return True  # Default parameter is quote=True.
+    quote_expr = call.args[1] if has_pos_quote else quote_kw[0]
+    return isinstance(quote_expr, ast.Constant) and quote_expr.value is True
+
+
+def _sanitizer_call_preconditions_met(
+    stub_canonical: str,
+    target_sink: str,
+    call: ast.Call,
+    *,
+    is_builtin_stub: bool,
+) -> bool:
+    """Return True when builtin sanitizer arguments satisfy the contract's preconditions."""
+    if is_builtin_stub and stub_canonical == "html.escape" and target_sink == "html":
+        return _html_escape_quotes_enabled(call)
+    return True
+
+
 def _sanitizer_cleaned_param_indices(
     target_fn: ParsedFunction, target_sink: str
 ) -> set[int] | None:
@@ -1221,7 +1256,12 @@ def _run_san_cfg(
                     ctx.record_violation(loc, stub.canonical_name, path)
 
             cleaned_idx = _sanitizer_cleaned_param_indices(stub.function, ctx.target_sink)
-            if cleaned_idx is not None:
+            if cleaned_idx is not None and _sanitizer_call_preconditions_met(
+                stub.canonical_name,
+                ctx.target_sink,
+                call,
+                is_builtin_stub=stub.precedence_tier == "builtin",
+            ):
                 is_bound_stub = (
                     stub.function.has_implicit_receiver()
                     and isinstance(call.func, ast.Attribute)

@@ -312,8 +312,14 @@ def build_param_pre(
     param_syms: dict[str, SymVal] = {}
     hints: list[Hint] = []
 
+    from guarantees.analyzer.types import annotation_scope_id
+
+    ann_scope = ctx.module.scope if ctx.module is not None else None
+    ann_sid = annotation_scope_id(fn.node, ann_scope)
     for arg in explicit_param_nodes(fn):
-        pt = flatten_optional_type(parse_type_annotation(arg.annotation))
+        pt = flatten_optional_type(
+            parse_type_annotation(arg.annotation, scope=ann_scope, scope_id=ann_sid)
+        )
         origin_pref = f"param:{arg.arg}" if is_mutable_container_type(pt) else None
         sv = ctx.fresh_sym(arg.arg, pt, origin_prefix=origin_pref)
         if sv is None:

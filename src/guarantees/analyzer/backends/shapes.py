@@ -570,11 +570,14 @@ def _analyze_shapes(
     env: dict[str, tuple[Any, ...]] = {}
     param_shapes: dict[str, tuple[Any, ...]] = {}
 
+    from guarantees.analyzer.types import annotation_scope_id
+
+    ann_sid = annotation_scope_id(fn.node, mod.scope)
     for arg in raw_args:
         if arg.arg == recv_name:
             continue
         pkey = f"{arg.arg}{suffix}"
-        pt = parse_type_annotation(arg.annotation)
+        pt = parse_type_annotation(arg.annotation, scope=mod.scope, scope_id=ann_sid)
         aloc = SourceLocation.from_node(fn.filename, arg)
         if isinstance(pt, TensorType):
             parsed_dims: list[Any] = []

@@ -19,6 +19,7 @@ from guarantees.analyzer.parser import ParsedFunction
 from guarantees.analyzer.results import SourceLocation
 from guarantees.analyzer.scope import collect_target_names
 from guarantees.analyzer.types import (
+    ANY_T,
     BOOL_T,
     BYTES_T,
     EMPTY_DICT_T,
@@ -26,6 +27,7 @@ from guarantees.analyzer.types import (
     FLOAT_T,
     INT_T,
     NONE_T,
+    OBJECT_T,
     STR_T,
     BoolType,
     BytesType,
@@ -44,8 +46,10 @@ from guarantees.analyzer.types import (
     StaticType,
     StrType,
     TensorType,
+    TopType,
     TupleType,
     UnknownType,
+    annotation_scope_id,
     format_static_type,
     make_optional,
     parse_type_annotation,
@@ -53,6 +57,7 @@ from guarantees.analyzer.types import (
 )
 
 __all__ = [
+    "ANY_T",
     "BOOL_T",
     "BYTES_T",
     "EMPTY_DICT_T",
@@ -60,6 +65,7 @@ __all__ = [
     "FLOAT_T",
     "INT_T",
     "NONE_T",
+    "OBJECT_T",
     "STR_T",
     "AssertInstr",
     "AssignInstr",
@@ -107,6 +113,7 @@ __all__ = [
     "StrType",
     "TERMINATOR_TYPES",
     "TensorType",
+    "TopType",
     "TryIR",
     "TryPopInstr",
     "TryPushInstr",
@@ -117,6 +124,7 @@ __all__ = [
     "UnsupportedStmtInstr",
     "WithEnterInstr",
     "WithExitInstr",
+    "annotation_scope_id",
     "collect_free_reads",
     "format_static_type",
     "make_optional",

@@ -10,7 +10,7 @@ bodies, CSS contexts, or unquoted attributes.
 @no_raise(allowed=(TypeError,))
 @sanitizer(sink="html", arg="s")
 @complexity(O("n"))
-def escape(s: str) -> str: ...
+def escape(s: str, quote: bool = True) -> str: ...
 
 @pure
 @terminates

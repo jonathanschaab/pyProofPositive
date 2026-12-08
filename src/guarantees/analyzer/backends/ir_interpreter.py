@@ -2990,7 +2990,26 @@ class _SSAInterpreter:
                 return (True, dict(items, **kwargs), False)
             if canon == "builtins.sum":
                 rest = args[1:]
-                res = sum(items, *rest, **kwargs)
+                if len(rest) > 1 or any(k != "start" for k in kwargs) or (rest and "start" in kwargs):
+                    res = sum(items, *rest, **kwargs)
+                    return (True, res, args_c and _is_const_value(res))
+                start_val = kwargs["start"] if "start" in kwargs else (rest[0] if rest else 0)
+                if not isinstance(start_val, (int, float, bool)):
+                    if self.track_bigo:
+                        raise InterpreterUnsupportedError(
+                            "`sum()` with a non-numeric start value has nonlinear concatenation cost."
+                        )
+                    if isinstance(start_val, (list, tuple)):
+                        acc_seq: Any = list(start_val) if isinstance(start_val, list) else tuple(start_val)
+                        running_len = len(acc_seq)
+                        for item in items:
+                            if not isinstance(item, type(acc_seq)):
+                                acc_seq = acc_seq + item
+                            running_len += len(item)
+                            self._step(max(1, running_len))
+                            acc_seq = acc_seq + item
+                        return (True, acc_seq, args_c and _is_const_value(acc_seq))
+                res = sum(items, start_val)
                 if isinstance(res, int):
                     _check_bigint_limit(res, "sum()")
                 return (True, res, args_c and _is_const_value(res))

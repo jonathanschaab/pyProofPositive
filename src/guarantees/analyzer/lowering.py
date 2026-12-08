@@ -21,6 +21,7 @@ from guarantees.analyzer.ir import (
     AttrSetInstr,
     AugAssignInstr,
     BasicBlock,
+    BoolType,
     BranchInstr,
     BytesType,
     CFGEdge,
@@ -29,6 +30,7 @@ from guarantees.analyzer.ir import (
     EdgeKind,
     ExceptMatchInstr,
     ExprInstr,
+    FloatType,
     ForIterStepInstr,
     FrozenSetType,
     FuncOrClassDefInstr,
@@ -38,6 +40,7 @@ from guarantees.analyzer.ir import (
     IRInstr,
     ImportInstr,
     IndexSetInstr,
+    IntType,
     JumpInstr,
     ListType,
     LoopIR,
@@ -49,6 +52,7 @@ from guarantees.analyzer.ir import (
     SSACFG,
     SSAVar,
     ScopeDeclInstr,
+    SequenceType,
     SetType,
     StaticType,
     StrType,
@@ -1037,6 +1041,166 @@ class _SSABuilder:
             return (f"tuple_{suffix}", self.mem.tuple_header_bytes, self.mem.tuple_slot_bytes)
         return (f"list_{suffix}", self.mem.list_header_bytes, self.mem.list_slot_bytes)
 
+    def _is_provably_numeric_sum_call(
+        self, node: ast.Call, env: Mapping[str, SSAVar], scope_id: int
+    ) -> bool:
+        if any(isinstance(a, ast.Starred) for a in node.args) or any(
+            kw.arg is None or kw.arg != "start" for kw in node.keywords
+        ):
+            return False
+        if not node.args or len(node.args) > 2:
+            return False
+        start_kws = [kw.value for kw in node.keywords if kw.arg == "start"]
+        if len(start_kws) > 1 or (len(node.args) == 2 and start_kws):
+            return False
+        modified_vars = collect_modified_vars(self.fn.node.body)
+        start_expr = node.args[1] if len(node.args) == 2 else (start_kws[0] if start_kws else None)
+        if start_expr is not None and not self._expr_is_numeric(
+            start_expr, env, {}, scope_id, modified_vars
+        ):
+            return False
+        return self._iter_has_numeric_elems(node.args[0], env, {}, scope_id, modified_vars)
+
+    def _expr_is_numeric(
+        self,
+        expr: ast.expr,
+        env: Mapping[str, SSAVar],
+        bound_num: Mapping[str, bool],
+        scope_id: int,
+        modified_vars: AbstractSet[str],
+        depth: int = 0,
+    ) -> bool:
+        if depth > 6:
+            return False
+        if isinstance(expr, ast.Constant):
+            return isinstance(expr.value, (int, float, bool))
+        if isinstance(expr, ast.Name):
+            if expr.id in bound_num:
+                return bound_num[expr.id]
+            sv = env.get(expr.id)
+            if sv is not None and isinstance(sv.typ, (IntType, FloatType, BoolType)):
+                return expr.id not in modified_vars
+            if expr.id not in modified_vars and expr.id in self.param_types:
+                return isinstance(self.param_types[expr.id], (IntType, FloatType, BoolType))
+            return False
+        if isinstance(expr, ast.UnaryOp):
+            if isinstance(expr.op, ast.Not):
+                return True
+            return self._expr_is_numeric(
+                expr.operand, env, bound_num, scope_id, modified_vars, depth + 1
+            )
+        if isinstance(expr, ast.BinOp):
+            return self._expr_is_numeric(
+                expr.left, env, bound_num, scope_id, modified_vars, depth + 1
+            ) and self._expr_is_numeric(
+                expr.right, env, bound_num, scope_id, modified_vars, depth + 1
+            )
+        if isinstance(expr, ast.IfExp):
+            return self._expr_is_numeric(
+                expr.body, env, bound_num, scope_id, modified_vars, depth + 1
+            ) and self._expr_is_numeric(
+                expr.orelse, env, bound_num, scope_id, modified_vars, depth + 1
+            )
+        if isinstance(expr, ast.Compare):
+            return True
+        if isinstance(expr, ast.Call) and self.mod.scope is not None:
+            ref = self.mod.scope.resolve_call(expr.func, scope_id)
+            if not ref.is_shadowed_builtin and ref.canonical in (
+                "builtins.len",
+                "builtins.int",
+                "builtins.float",
+                "builtins.bool",
+                "builtins.abs",
+                "builtins.round",
+                "builtins.ord",
+            ):
+                return True
+        return False
+
+    def _iter_has_numeric_elems(
+        self,
+        it_expr: ast.expr,
+        env: Mapping[str, SSAVar],
+        bound_num: Mapping[str, bool],
+        scope_id: int,
+        modified_vars: AbstractSet[str],
+        depth: int = 0,
+    ) -> bool:
+        if depth > 6:
+            return False
+        if isinstance(it_expr, ast.Constant) and isinstance(it_expr.value, bytes):
+            return True
+        if (
+            isinstance(it_expr, ast.Name)
+            and it_expr.id not in bound_num
+            and it_expr.id not in modified_vars
+        ):
+            pt = self.param_types.get(it_expr.id)
+            if isinstance(pt, BytesType):
+                return True
+            if isinstance(pt, (ListType, SequenceType, SetType, FrozenSetType)):
+                return isinstance(pt.elem, (IntType, FloatType, BoolType))
+            if isinstance(pt, (DictType, MappingType)):
+                return isinstance(pt.key, (IntType, FloatType, BoolType))
+            if isinstance(pt, TupleType):
+                return all(isinstance(e, (IntType, FloatType, BoolType)) for e in pt.elems)
+            return False
+        if isinstance(it_expr, ast.Subscript) and isinstance(it_expr.slice, ast.Slice):
+            return self._iter_has_numeric_elems(
+                it_expr.value, env, bound_num, scope_id, modified_vars, depth + 1
+            )
+        if isinstance(it_expr, (ast.List, ast.Tuple, ast.Set)):
+            return all(
+                not isinstance(e, ast.Starred)
+                and self._expr_is_numeric(e, env, bound_num, scope_id, modified_vars, depth + 1)
+                for e in it_expr.elts
+            )
+        if isinstance(it_expr, (ast.ListComp, ast.SetComp, ast.GeneratorExp)):
+            inner_num = dict(bound_num)
+            comp_sid = (
+                id(it_expr)
+                if (self.mod.scope is not None and id(it_expr) in self.mod.scope.scopes)
+                else scope_id
+            )
+            for gi, gen in enumerate(it_expr.generators):
+                iter_sid = scope_id if gi == 0 else comp_sid
+                elem_is_num = self._iter_has_numeric_elems(
+                    gen.iter, env, inner_num, iter_sid, modified_vars, depth + 1
+                )
+                for tgt in ast.walk(gen.target):
+                    if isinstance(tgt, ast.Name):
+                        inner_num[tgt.id] = False
+                if isinstance(gen.target, ast.Name):
+                    inner_num[gen.target.id] = elem_is_num
+            return self._expr_is_numeric(
+                it_expr.elt, env, inner_num, comp_sid, modified_vars, depth + 1
+            )
+        if isinstance(it_expr, ast.Call) and self.mod.scope is not None:
+            ref = self.mod.scope.resolve_call(it_expr.func, scope_id)
+            if ref.is_shadowed_builtin:
+                return False
+            if ref.canonical == "builtins.range":
+                return True
+            if (
+                ref.canonical
+                in (
+                    "builtins.reversed",
+                    "builtins.sorted",
+                    "builtins.iter",
+                    "builtins.list",
+                    "builtins.tuple",
+                    "builtins.set",
+                    "builtins.frozenset",
+                )
+                and len(it_expr.args) == 1
+                and not isinstance(it_expr.args[0], ast.Starred)
+                and not any(kw.arg is None or kw.arg == "key" for kw in it_expr.keywords)
+            ):
+                return self._iter_has_numeric_elems(
+                    it_expr.args[0], env, bound_num, scope_id, modified_vars, depth + 1
+                )
+        return False
+
     def _emit_call_ghosts(
         self,
         node: ast.Call,
@@ -1089,6 +1253,19 @@ class _SSABuilder:
                         location=loc,
                         canonical_callee=canon,
                         is_conditional=conditional,
+                    )
+                )
+            elif spec.size_source == "numeric_sum":
+                is_num = self._is_provably_numeric_sum_call(node, env, scope_id)
+                bb.instrs.append(
+                    GhostTick(
+                        cost_expr="n" if is_num else "unknown",
+                        units=1,
+                        location=loc,
+                        size_expr=node.args[0] if (is_num and node.args) else None,
+                        canonical_callee=canon,
+                        is_conditional=conditional,
+                        is_unknown=not is_num,
                     )
                 )
             elif spec.size_source in ("self_times_arg1", "self_times_arg0"):

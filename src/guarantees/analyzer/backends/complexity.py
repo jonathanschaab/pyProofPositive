@@ -64,6 +64,7 @@ from guarantees.analyzer.ir import (
     StaticType,
     StrType,
     TupleType,
+    annotation_scope_id,
     parse_type_annotation,
 )
 from guarantees.analyzer.lowering import collect_modified_vars
@@ -1802,6 +1803,26 @@ def infer_expr_complexity(
             )
             pos_args = node.args[1:] if unbound else node.args
 
+            if pspec.size_source == "numeric_sum":
+                if not _is_numeric_sum_call(
+                    pos_args=pos_args,
+                    keywords=node.keywords,
+                    fn=fn,
+                    cur_types=cur_types,
+                    mod=mod,
+                    cur_sid=cur_sid,
+                ):
+                    _note(
+                        ReasonCode.COMPLEXITY_UNPROVEN,
+                        (
+                            f"Call `{ast.unparse(node)}` on line {node.lineno} cannot use the "
+                            f"linear `sum()` rule without provably numeric summands and start value."
+                        ),
+                        node,
+                        "Sequence concatenation via `sum(..., [])` is quadratic; use a numeric iterable/start or an explicit loop.",
+                    )
+                    return None
+
             op_sz = _primitive_operand_size(
                 canon=canon,
                 size_source=pspec.size_source,
@@ -1978,6 +1999,184 @@ def infer_expr_complexity(
     return _eval(expr, eff_sizes, eff_types, fn_sid)
 
 
+_NUMERIC_SUM_KINDS: frozenset[str] = frozenset({"int", "float", "bool"})
+_NUMERIC_SUM_PASSTHROUGH_CALLS: frozenset[str] = frozenset(
+    {
+        "builtins.reversed",
+        "builtins.sorted",
+        "builtins.iter",
+        "builtins.list",
+        "builtins.tuple",
+        "builtins.set",
+        "builtins.frozenset",
+    }
+)
+
+
+def _numeric_elem_kind_from_static_type(t: StaticType) -> str | None:
+    inner = flatten_optional_type(t)
+    if isinstance(inner, BytesType):
+        return "int"
+    if isinstance(inner, (EmptyListType, EmptyDictType)):
+        return "int"
+    if isinstance(inner, (ListType, SequenceType, SetType, FrozenSetType)):
+        return _kind_from_type(inner.elem) if isinstance(inner.elem, (IntType, FloatType, BoolType)) else None
+    if isinstance(inner, (DictType, MappingType)):
+        return _kind_from_type(inner.key) if isinstance(inner.key, (IntType, FloatType, BoolType)) else None
+    if isinstance(inner, TupleType):
+        if not inner.elems:
+            return "int"
+        if all(isinstance(e, (IntType, FloatType, BoolType)) for e in inner.elems):
+            return "float" if any(isinstance(e, FloatType) for e in inner.elems) else "int"
+    return None
+
+
+def _iterable_numeric_elem_kind(
+    expr: ast.expr,
+    *,
+    param_elem_kinds: Mapping[str, str],
+    modified_vars: AbstractSet[str],
+    cur_types: Mapping[str, str],
+    mod: ParsedModule,
+    cur_sid: int,
+    depth: int = 0,
+) -> str | None:
+    if depth > 6:
+        return None
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, bytes):
+        return "int"
+    if isinstance(expr, ast.Name):
+        if cur_types.get(expr.id) == "bytes":
+            return "int"
+        if expr.id not in modified_vars:
+            return param_elem_kinds.get(expr.id)
+        return None
+    if isinstance(expr, ast.Subscript) and isinstance(expr.slice, ast.Slice):
+        return _iterable_numeric_elem_kind(
+            expr.value,
+            param_elem_kinds=param_elem_kinds,
+            modified_vars=modified_vars,
+            cur_types=cur_types,
+            mod=mod,
+            cur_sid=cur_sid,
+            depth=depth + 1,
+        )
+    if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+        if not expr.elts:
+            return "int"
+        if any(isinstance(e, ast.Starred) for e in expr.elts):
+            return None
+        kinds = [_infer_expr_kind(e, cur_types, mod, cur_sid) for e in expr.elts]
+        if all(k in _NUMERIC_SUM_KINDS for k in kinds):
+            return "float" if "float" in kinds else "int"
+        return None
+    if isinstance(expr, (ast.ListComp, ast.SetComp, ast.GeneratorExp)):
+        comp_types = dict(cur_types)
+        comp_sid = id(expr) if (mod.scope is not None and id(expr) in mod.scope.scopes) else cur_sid
+        comp_modified = set(modified_vars)
+        for gi, gen in enumerate(expr.generators):
+            iter_sid = cur_sid if gi == 0 else comp_sid
+            ek = _iterable_numeric_elem_kind(
+                gen.iter,
+                param_elem_kinds=param_elem_kinds,
+                modified_vars=comp_modified,
+                cur_types=comp_types,
+                mod=mod,
+                cur_sid=iter_sid,
+                depth=depth + 1,
+            )
+            for tname, _ in collect_target_names(gen.target):
+                comp_modified.add(tname)
+                comp_types.pop(tname, None)
+            if isinstance(gen.target, ast.Name) and ek is not None:
+                comp_types[gen.target.id] = ek
+        elt_kind = _infer_expr_kind(expr.elt, comp_types, mod, comp_sid)
+        return elt_kind if elt_kind in _NUMERIC_SUM_KINDS else None
+    if isinstance(expr, ast.Call) and mod.scope is not None:
+        cref = mod.scope.resolve_call(expr.func, cur_sid)
+        if cref.is_shadowed_builtin:
+            return None
+        if cref.canonical == "builtins.range":
+            return "int"
+        if (
+            cref.canonical in _NUMERIC_SUM_PASSTHROUGH_CALLS
+            and len(expr.args) == 1
+            and not isinstance(expr.args[0], ast.Starred)
+            and not any(kw.arg is None or kw.arg == "key" for kw in expr.keywords)
+        ):
+            return _iterable_numeric_elem_kind(
+                expr.args[0],
+                param_elem_kinds=param_elem_kinds,
+                modified_vars=modified_vars,
+                cur_types=cur_types,
+                mod=mod,
+                cur_sid=cur_sid,
+                depth=depth + 1,
+            )
+        if cref.canonical in ("list.copy", "builtins.list.copy", "set.copy", "builtins.set.copy"):
+            unbound = is_unbound_container_call(expr, mod, cur_sid)
+            recv = (
+                expr.args[0]
+                if (unbound and expr.args)
+                else (expr.func.value if isinstance(expr.func, ast.Attribute) else None)
+            )
+            if recv is not None and not isinstance(recv, ast.Starred):
+                return _iterable_numeric_elem_kind(
+                    recv,
+                    param_elem_kinds=param_elem_kinds,
+                    modified_vars=modified_vars,
+                    cur_types=cur_types,
+                    mod=mod,
+                    cur_sid=cur_sid,
+                    depth=depth + 1,
+                )
+    return None
+
+
+def _is_numeric_sum_call(
+    *,
+    pos_args: Sequence[ast.expr],
+    keywords: Sequence[ast.keyword],
+    fn: ParsedFunction,
+    cur_types: Mapping[str, str],
+    mod: ParsedModule,
+    cur_sid: int,
+) -> bool:
+    """Return True only when ``sum(iterable, start=0)`` has numeric start and element types."""
+    if not pos_args or len(pos_args) > 2:
+        return False
+    start_kws = [kw.value for kw in keywords if kw.arg == "start"]
+    if len(start_kws) > 1 or any(kw.arg != "start" for kw in keywords):
+        return False
+    if len(pos_args) == 2 and start_kws:
+        return False
+    start_expr = pos_args[1] if len(pos_args) == 2 else (start_kws[0] if start_kws else None)
+    if start_expr is not None:
+        if _infer_expr_kind(start_expr, cur_types, mod, cur_sid) not in _NUMERIC_SUM_KINDS:
+            return False
+    ann_sid = annotation_scope_id(fn.node, mod.scope)
+    param_elem_kinds: dict[str, str] = {}
+    for arg in explicit_param_nodes(fn):
+        if arg.annotation is None:
+            continue
+        pt = parse_type_annotation(arg.annotation, scope=mod.scope, scope_id=ann_sid)
+        ek = _numeric_elem_kind_from_static_type(pt)
+        if ek is not None:
+            param_elem_kinds[arg.arg] = ek
+    modified_vars = collect_modified_vars(fn.node.body)
+    return (
+        _iterable_numeric_elem_kind(
+            pos_args[0],
+            param_elem_kinds=param_elem_kinds,
+            modified_vars=modified_vars,
+            cur_types=cur_types,
+            mod=mod,
+            cur_sid=cur_sid,
+        )
+        is not None
+    )
+
+
 def _primitive_operand_size(
     *,
     canon: str,
@@ -1999,7 +2198,7 @@ def _primitive_operand_size(
         return BigO.constant()
     if size_source == "self":
         return _sz(recv_expr) if recv_expr is not None else None
-    if size_source == "arg0":
+    if size_source in ("arg0", "numeric_sum"):
         if not pos_args:
             return BigO.constant()
         return _sz(pos_args[0], iterable=(canon in _ITERABLE_ARG0_BUILTINS))
@@ -2552,7 +2751,9 @@ def _infer_stmts_impl(
                 upper, lower = upper.add(cb.upper), lower.add(cb.lower)
                 _update_assign_target(stmt.target, stmt.value)
             if isinstance(stmt.target, ast.Name):
-                ak = _kind_from_type(parse_type_annotation(stmt.annotation))
+                ak = _kind_from_type(
+                    parse_type_annotation(stmt.annotation, scope=mod.scope, scope_id=fn_sid)
+                )
                 if ak is not None:
                     types[stmt.target.id] = ak
         elif isinstance(stmt, ast.AugAssign):

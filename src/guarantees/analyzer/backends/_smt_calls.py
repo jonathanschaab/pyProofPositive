@@ -2878,9 +2878,15 @@ def bind_sym_args(
     # Enforce strict parameter type compatibility.
     cur_path = path_cond
     typed_bound: dict[str, SymVal] = {}
+    from guarantees.analyzer.types import annotation_scope_id
+
+    c_scope = callee_mod.scope if callee_mod is not None else None
+    c_sid = annotation_scope_id(fn.node, c_scope)
     for pname, sv in raw_bound.items():
         pnode = all_nodes_by_name[pname]
-        expected_t = flatten_optional_type(parse_type_annotation(pnode.annotation))
+        expected_t = flatten_optional_type(
+            parse_type_annotation(pnode.annotation, scope=c_scope, scope_id=c_sid)
+        )
         if allow_unannotated and isinstance(expected_t, UnknownType) and expected_t.raw == "unannotated":
             typed_bound[pname] = sv
             continue
@@ -3171,7 +3177,13 @@ def summarize_contract_call(
                         return None
                     caller_env[vname] = havoced
 
-    ret_t = flatten_optional_type(parse_type_annotation(callee.node.returns))
+    from guarantees.analyzer.types import annotation_scope_id
+
+    c_scope = callee_mod.scope if callee_mod is not None else None
+    c_sid = annotation_scope_id(callee.node, c_scope)
+    ret_t = flatten_optional_type(
+        parse_type_annotation(callee.node.returns, scope=c_scope, scope_id=c_sid)
+    )
     if isinstance(ret_t, NoneType):
         return SymVal(typ=NONE_T, val=None, is_none=z3.BoolVal(True))
 

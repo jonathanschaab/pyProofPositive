@@ -1651,3 +1651,72 @@ def no_sink_reached(user: str) -> str:
         or "0 reachable" in res.message.lower()
         or len(res.hints) > 0
     )
+
+
+@pytest.mark.parametrize(
+    ("escape_expr", "expected_outcome", "expected_reason"),
+    [
+        ("html.escape(user)", Outcome.VERIFIED, None),
+        ("html.escape(s=user)", Outcome.VERIFIED, None),
+        ("html.escape(user, True)", Outcome.VERIFIED, None),
+        ("html.escape(user, quote=True)", Outcome.VERIFIED, None),
+        ("html.escape(user, quote=False)", Outcome.REFUTED, ReasonCode.UNSANITIZED_SINK),
+        ("html.escape(user, False)", Outcome.REFUTED, ReasonCode.UNSANITIZED_SINK),
+        ("html.escape(s=user, quote=False)", Outcome.REFUTED, ReasonCode.UNSANITIZED_SINK),
+        ("html.escape(user, quote=flag)", Outcome.REFUTED, ReasonCode.UNSANITIZED_SINK),
+        ("html.escape(user, quote=1)", Outcome.REFUTED, ReasonCode.UNSANITIZED_SINK),
+        ("esc(user, quote=False)", Outcome.REFUTED, ReasonCode.UNSANITIZED_SINK),
+    ],
+    ids=[
+        "default_quote_true",
+        "keyword_s_default_quote_true",
+        "positional_quote_true",
+        "keyword_quote_true",
+        "keyword_quote_false",
+        "positional_quote_false",
+        "keyword_s_quote_false",
+        "dynamic_quote_flag",
+        "non_bool_literal_quote",
+        "aliased_import_quote_false",
+    ],
+)
+def test_html_escape_requires_provably_true_quote_for_html_sanitizer(
+    escape_expr: str,
+    expected_outcome: Outcome,
+    expected_reason: ReasonCode | None,
+) -> None:
+    src = f"""
+import html
+from html import escape as esc
+from guarantees import sanitized, sink
+
+@sink("html")
+def render_attr(value: str) -> None:
+    pass
+
+@sanitized(arg="user", sink="html")
+def render(user: str, flag: bool) -> None:
+    safe = {escape_expr}
+    render_attr(safe)
+"""
+    res = find_check(analyze_source(src), "sanitized", function="render")
+    assert res.outcome is expected_outcome
+    assert res.reason_code is expected_reason
+
+
+def test_html_escape_with_star_or_kwargs_is_not_trusted_as_sanitizer() -> None:
+    for call_expr in ("html.escape(*pair)", "html.escape(user, **opts)"):
+        src = f"""
+import html
+from guarantees import sanitized, sink
+
+@sink("html")
+def render_attr(value: str) -> None:
+    pass
+
+@sanitized(arg="user", sink="html")
+def render(user: str, pair: tuple[str, bool], opts: dict[str, bool]) -> None:
+    render_attr({call_expr})
+"""
+        res = find_check(analyze_source(src), "sanitized", function="render")
+        assert res.outcome is not Outcome.VERIFIED

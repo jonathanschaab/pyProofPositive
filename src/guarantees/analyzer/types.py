@@ -102,8 +102,17 @@ class TensorType:
 
 
 @dataclass(frozen=True, slots=True)
-class UnknownType:
+class TopType:
+    """Canonically resolved universal top type (``typing.Any`` or ``builtins.object``)."""
+
     raw: str = "object"
+
+
+@dataclass(frozen=True, slots=True)
+class UnknownType:
+    """Unresolved, shadowed, or unmodeled type annotation (never treated as a top type)."""
+
+    raw: str = "unknown"
 
 
 StaticType = Union[
@@ -124,6 +133,7 @@ StaticType = Union[
     EmptyListType,
     EmptyDictType,
     TensorType,
+    TopType,
     UnknownType,
 ]
 
@@ -135,10 +145,55 @@ BYTES_T = BytesType()
 NONE_T = NoneType()
 EMPTY_LIST_T = EmptyListType()
 EMPTY_DICT_T = EmptyDictType()
+ANY_T = TopType("Any")
+OBJECT_T = TopType("object")
 
 _TRUSTED_PRIM_MODULES = frozenset({"builtins"})
-_TRUSTED_TYPING_MODULES = frozenset({"typing", "typing_extensions", "collections.abc", "builtins"})
-_ANY_RAW_NAMES = frozenset({"Any", "typing.Any", "typing_extensions.Any", "object", "builtins.object"})
+_TYPING_ONLY_MODULES = frozenset({"typing", "typing_extensions"})
+_ABC_MODULES = frozenset({"collections.abc"})
+_TRUSTED_TYPING_MODULES = _TYPING_ONLY_MODULES | _ABC_MODULES | _TRUSTED_PRIM_MODULES
+_BUILTIN_TYPE_NAMES = frozenset(
+    {
+        "int",
+        "float",
+        "bool",
+        "str",
+        "bytes",
+        "None",
+        "list",
+        "dict",
+        "set",
+        "frozenset",
+        "tuple",
+        "object",
+    }
+)
+_TYPING_TYPE_NAMES = frozenset(
+    {
+        "Any",
+        "List",
+        "Sequence",
+        "Dict",
+        "Mapping",
+        "Set",
+        "FrozenSet",
+        "Tuple",
+        "Optional",
+        "Union",
+        "Annotated",
+    }
+)
+_ABC_TYPE_NAMES = frozenset({"Sequence", "Mapping"})
+
+
+def annotation_scope_id(fn_node: ast.AST, scope: ModuleScope | None) -> int | None:
+    """Return the enclosing lexical scope ID in which ``fn_node``'s annotations evaluate."""
+    if scope is None:
+        return None
+    fscope = scope.scopes.get(id(fn_node))
+    if fscope is not None and fscope.parent_id is not None:
+        return fscope.parent_id
+    return scope.module_scope_id
 
 
 def make_optional(inner: StaticType) -> StaticType:
@@ -190,30 +245,33 @@ def _collapse_union(arms: list[StaticType], raw_node: ast.expr) -> StaticType:
 _MAX_FORWARD_REF_DEPTH = 8
 
 
-def _is_shadowed_builtin_name(
+def _resolve_canonical_type_name(
     name: str, scope: ModuleScope | None, scope_id: int | None
-) -> bool:
+) -> tuple[str, str] | None:
+    """Resolve a bare annotation identifier to ``(canonical_module, canonical_symbol)``."""
     if scope is None or scope_id is None:
-        return False
-    return scope.is_builtin_shadowed(name, scope_id) is not None
-
-
-def _is_trusted_typing_name(
-    name: str, scope: ModuleScope | None, scope_id: int | None
-) -> bool:
-    if scope is None or scope_id is None:
-        return True
+        if name in _BUILTIN_TYPE_NAMES:
+            return ("builtins", name)
+        if name in _TYPING_TYPE_NAMES:
+            return ("typing", name)
+        if name == "NoneType":
+            return ("types", "NoneType")
+        return None
     if scope.is_builtin_shadowed(name, scope_id) is not None:
-        return False
+        return None
     ref = scope.resolve_name(name, scope_id)
-    if ref.kind == "unknown":
-        return True
     if ref.kind == "builtin":
-        return not ref.is_shadowed_builtin
-    if ref.kind == "import" and ref.canonical is not None:
-        prefix = ref.canonical.rsplit(".", 1)[0] if "." in ref.canonical else ref.canonical
-        return prefix in _TRUSTED_TYPING_MODULES
-    return False
+        if ref.is_shadowed_builtin:
+            return None
+        if ref.canonical is not None and "." in ref.canonical:
+            c_mod, c_sym = ref.canonical.rsplit(".", 1)
+            return (c_mod, c_sym) if c_mod == "builtins" else None
+        return ("builtins", name)
+    if ref.kind == "import" and ref.canonical is not None and "." in ref.canonical:
+        c_mod, c_sym = ref.canonical.rsplit(".", 1)
+        if c_mod in _TRUSTED_TYPING_MODULES or c_mod == "types":
+            return (c_mod, c_sym)
+    return None
 
 
 def _resolve_trusted_attr(
@@ -221,7 +279,8 @@ def _resolve_trusted_attr(
     trusted_modules: frozenset[str],
     scope: ModuleScope | None,
     scope_id: int | None,
-) -> str | None:
+) -> tuple[str, str] | None:
+    """Resolve an attribute annotation to ``(canonical_module, canonical_attr)``."""
     full = _dotted_path(node)
     if full is None or "." not in full:
         return None
@@ -229,14 +288,53 @@ def _resolve_trusted_attr(
         ref = scope.resolve_call(node, scope_id)
         if ref.is_shadowed_builtin:
             return None
-        if ref.kind in ("local", "param", "global", "local_func", "class"):
+        if ref.kind in ("local", "param", "global", "local_func", "class", "unknown"):
             return None
         if ref.canonical is not None and "." in ref.canonical:
             c_prefix, c_attr = ref.canonical.rsplit(".", 1)
-            if ref.kind == "import" or c_prefix == "builtins":
-                return c_attr if c_prefix in trusted_modules else None
+            if (ref.kind == "import" or c_prefix == "builtins") and c_prefix in trusted_modules:
+                return (c_prefix, c_attr)
+        return None
     prefix, attr = full.rsplit(".", 1)
-    return attr if prefix in trusted_modules else None
+    return (prefix, attr) if prefix in trusted_modules else None
+
+
+def _canonical_bare_type(mod_name: str, sym: str, *, raw: str) -> StaticType:
+    if mod_name == "builtins":
+        return _primitive_by_name(sym, full=raw)
+    if mod_name in _TYPING_ONLY_MODULES:
+        return _typing_bare_by_name(sym, full=raw)
+    if mod_name in _ABC_MODULES and sym in _ABC_TYPE_NAMES:
+        return _typing_bare_by_name(sym, full=raw)
+    if mod_name == "types" and sym == "NoneType":
+        return NONE_T
+    return UnknownType(raw)
+
+
+def _canonical_generic_kind(mod_name: str, sym: str) -> str | None:
+    if mod_name == "builtins":
+        return sym if sym in ("list", "dict", "set", "frozenset", "tuple") else None
+    if mod_name in _TYPING_ONLY_MODULES:
+        return (
+            sym
+            if sym
+            in (
+                "List",
+                "Sequence",
+                "Dict",
+                "Mapping",
+                "Set",
+                "FrozenSet",
+                "Tuple",
+                "Optional",
+                "Union",
+                "Annotated",
+            )
+            else None
+        )
+    if mod_name in _ABC_MODULES:
+        return sym if sym in _ABC_TYPE_NAMES else None
+    return None
 
 
 def parse_type_annotation(
@@ -248,14 +346,15 @@ def parse_type_annotation(
 ) -> StaticType:
     """Convert a PEP 484 type annotation AST node into a :data:`StaticType`.
 
-    When ``scope`` and ``scope_id`` are provided, builtin and typing names
-    (including those inside string forward-reference annotations) are checked
-    against lexical bindings and shadowed names degrade to :class:`UnknownType`.
+    When ``scope`` and ``scope_id`` are provided, builtin, typing, and ``Shape``
+    references (including those inside string forward-reference annotations) are
+    resolved to their canonical imported or builtin symbols; shadowed or
+    unresolved names degrade to :class:`UnknownType`.
     """
     if node is None:
         return UnknownType("unannotated")
 
-    shape_dims = extract_shape_from_annotation(node)
+    shape_dims = extract_shape_from_annotation(node, scope=scope, scope_id=scope_id)
     if shape_dims is not None:
         return TensorType(dims=shape_dims, base_name=ast.unparse(node))
 
@@ -272,36 +371,19 @@ def parse_type_annotation(
             return parse_type_annotation(inner, scope=scope, scope_id=scope_id, _depth=_depth + 1)
 
     if isinstance(node, ast.Name):
-        if _is_shadowed_builtin_name(node.id, scope, scope_id):
+        resolved = _resolve_canonical_type_name(node.id, scope, scope_id)
+        if resolved is None:
             return UnknownType(node.id)
-        if node.id in (
-            "List",
-            "Sequence",
-            "Dict",
-            "Mapping",
-            "Set",
-            "FrozenSet",
-            "Tuple",
-            "NoneType",
-        ) and not _is_trusted_typing_name(node.id, scope, scope_id):
-            return UnknownType(node.id)
-        return _primitive_by_name(node.id)
+        return _canonical_bare_type(resolved[0], resolved[1], raw=node.id)
 
     if isinstance(node, ast.Attribute):
         full = _dotted_path(node) or ast.unparse(node)
-        prim_attr = _resolve_trusted_attr(node, _TRUSTED_PRIM_MODULES, scope, scope_id)
-        if prim_attr is not None:
-            return _primitive_by_name(prim_attr, full=full)
-        typ_attr = _resolve_trusted_attr(
-            node, frozenset({"typing", "typing_extensions", "collections.abc"}), scope, scope_id
+        resolved = _resolve_trusted_attr(
+            node, _TRUSTED_TYPING_MODULES | frozenset({"types"}), scope, scope_id
         )
-        if typ_attr is not None:
-            return _typing_bare_by_name(typ_attr, full=full)
-        if full == "types.NoneType" and _resolve_trusted_attr(
-            node, frozenset({"types"}), scope, scope_id
-        ) == "NoneType":
-            return NONE_T
-        return UnknownType(full)
+        if resolved is None:
+            return UnknownType(full)
+        return _canonical_bare_type(resolved[0], resolved[1], raw=full)
 
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
         arms = [
@@ -366,32 +448,35 @@ def _qualified_generic_base(
     scope_id: int | None = None,
 ) -> str | None:
     if isinstance(node, ast.Name):
-        if _is_shadowed_builtin_name(node.id, scope, scope_id):
+        resolved = _resolve_canonical_type_name(node.id, scope, scope_id)
+        if resolved is None:
             return None
-        if node.id not in ("list", "dict", "set", "frozenset", "tuple"):
-            if not _is_trusted_typing_name(node.id, scope, scope_id):
-                return None
-        return node.id
+        return _canonical_generic_kind(resolved[0], resolved[1])
     if isinstance(node, ast.Attribute):
-        return _resolve_trusted_attr(node, _TRUSTED_TYPING_MODULES, scope, scope_id)
+        resolved = _resolve_trusted_attr(node, _TRUSTED_TYPING_MODULES, scope, scope_id)
+        if resolved is None:
+            return None
+        return _canonical_generic_kind(resolved[0], resolved[1])
     return None
 
 
 def _typing_bare_by_name(name: str, *, full: str) -> StaticType:
+    if name == "Any":
+        return ANY_T
     if name == "List":
-        return ListType(UnknownType())
+        return ListType(ANY_T)
     if name == "Sequence":
-        return SequenceType(UnknownType())
+        return SequenceType(ANY_T)
     if name == "Dict":
-        return DictType(UnknownType(), UnknownType())
+        return DictType(ANY_T, ANY_T)
     if name == "Mapping":
-        return MappingType(UnknownType(), UnknownType())
+        return MappingType(ANY_T, ANY_T)
     if name == "Set":
-        return SetType(UnknownType())
+        return SetType(ANY_T)
     if name == "FrozenSet":
-        return FrozenSetType(UnknownType())
+        return FrozenSetType(ANY_T)
     if name == "Tuple":
-        return TupleType(elems=(UnknownType(),), homogeneous=True)
+        return TupleType(elems=(ANY_T,), homogeneous=True)
     return UnknownType(full)
 
 
@@ -406,22 +491,20 @@ def _primitive_by_name(name: str, full: str | None = None) -> StaticType:
         return STR_T
     if name == "bytes":
         return BYTES_T
-    if name in ("None", "NoneType"):
+    if name == "None":
         return NONE_T
-    if name in ("list", "List"):
-        return ListType(UnknownType())
-    if name == "Sequence":
-        return SequenceType(UnknownType())
-    if name in ("dict", "Dict"):
-        return DictType(UnknownType(), UnknownType())
-    if name == "Mapping":
-        return MappingType(UnknownType(), UnknownType())
-    if name in ("set", "Set"):
-        return SetType(UnknownType())
-    if name in ("frozenset", "FrozenSet"):
-        return FrozenSetType(UnknownType())
-    if name in ("tuple", "Tuple"):
-        return TupleType(elems=(UnknownType(),), homogeneous=True)
+    if name == "object":
+        return OBJECT_T
+    if name == "list":
+        return ListType(ANY_T)
+    if name == "dict":
+        return DictType(ANY_T, ANY_T)
+    if name == "set":
+        return SetType(ANY_T)
+    if name == "frozenset":
+        return FrozenSetType(ANY_T)
+    if name == "tuple":
+        return TupleType(elems=(ANY_T,), homogeneous=True)
     return UnknownType(full or name)
 
 
@@ -462,14 +545,18 @@ def format_static_type(t: StaticType) -> str:
         return f"tuple[{', '.join(format_static_type(e) for e in t.elems)}]"
     if isinstance(t, TensorType):
         return f"Shape({', '.join(repr(d) for d in t.dims)})"
+    if isinstance(t, TopType):
+        return t.raw
     return t.raw
 
 
 def strict_types_compatible(actual: StaticType, expected: StaticType) -> bool | None:
     """Return True if ``actual`` strictly matches ``expected`` (bool != int), False if incompatible, None if unknown."""
+    if isinstance(expected, TopType):
+        return True
     if isinstance(expected, UnknownType):
-        return True if expected.raw in _ANY_RAW_NAMES else None
-    if isinstance(actual, UnknownType):
+        return None
+    if isinstance(actual, (UnknownType, TopType)):
         return None
     if isinstance(expected, OptionalType):
         if isinstance(actual, NoneType):
@@ -495,10 +582,10 @@ def strict_types_compatible(actual: StaticType, expected: StaticType) -> bool | 
         if isinstance(actual, EmptyListType):
             return True
         if isinstance(actual, ListType):
-            # Mutable list elements: compatible with unparameterized list (UnknownType) or identical elem types.
-            if isinstance(expected.elem, UnknownType) and expected.elem.raw in _ANY_RAW_NAMES:
+            # Mutable list elements: compatible with canonical TopType (`list`/`list[Any]`/`list[object]`) or identical elem types.
+            if isinstance(expected.elem, TopType):
                 return True
-            if isinstance(actual.elem, UnknownType):
+            if isinstance(actual.elem, (UnknownType, TopType)):
                 return None
             fwd = strict_types_compatible(actual.elem, expected.elem)
             rev = strict_types_compatible(expected.elem, actual.elem)

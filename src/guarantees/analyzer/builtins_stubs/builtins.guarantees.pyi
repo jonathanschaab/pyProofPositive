@@ -28,8 +28,7 @@ def max(iterable: object) -> object: ...
 @pure
 @terminates
 @no_raise(allowed=(TypeError,))
-@complexity(O("n"))
-def sum(iterable: object) -> object: ...
+def sum(iterable: object, start: object = 0) -> object: ...
 
 @pure
 @terminates

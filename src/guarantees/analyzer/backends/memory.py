@@ -1393,7 +1393,9 @@ def _stmts_alloc_impl(
                 up, lo = up + eb.upper, lo + eb.lower
                 _update_binding(stmt.target, stmt.value)
             if isinstance(stmt.target, ast.Name):
-                ak = _kind_from_static_type(parse_type_annotation(stmt.annotation))
+                ak = _kind_from_static_type(
+                    parse_type_annotation(stmt.annotation, scope=mod.scope, scope_id=fn_sid)
+                )
                 if ak is not None:
                     cur.types[stmt.target.id] = ak
         elif isinstance(stmt, ast.AugAssign):

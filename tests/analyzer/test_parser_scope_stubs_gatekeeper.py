@@ -1382,3 +1382,262 @@ def f(x: int) -> int:
 """
     rep = analyze_source(src)
     assert all(r.outcome is Outcome.VERIFIED for r in rep.results)
+
+
+def test_aliased_typing_imports_resolve_by_canonical_symbol() -> None:
+    from guarantees.analyzer.types import (
+        INT_T,
+        STR_T,
+        ListType,
+        MappingType,
+        OptionalType,
+        annotation_scope_id,
+        parse_type_annotation,
+    )
+
+    # `Optional as List`: `List[int]` is `int | None`, so `len(x)` raises TypeError.
+    src_optional_as_list = """
+from typing import Optional as List
+from guarantees import no_raise
+
+@no_raise
+def f(x: List[int]) -> int:
+    return len(x)
+"""
+    mod = parse_source(src_optional_as_list)
+    fn = mod.functions[0]
+    parsed_param = parse_type_annotation(
+        fn.node.args.args[0].annotation,
+        scope=mod.scope,
+        scope_id=annotation_scope_id(fn.node, mod.scope),
+    )
+    assert parsed_param == OptionalType(INT_T)
+    res = find_check(analyze_source(src_optional_as_list), "no_raise", function="f")
+    assert res.outcome is Outcome.REFUTED
+
+    # Positive aliases resolve to their canonical generic representations.
+    alias_src = """
+from typing import List as MyList
+from collections.abc import Mapping as Sequence
+
+def g(xs: MyList[int], m: Sequence[str, int]) -> int:
+    return len(xs) + len(m)
+"""
+    amod = parse_source(alias_src)
+    afn = amod.functions[0]
+    asid = annotation_scope_id(afn.node, amod.scope)
+    assert parse_type_annotation(
+        afn.node.args.args[0].annotation, scope=amod.scope, scope_id=asid
+    ) == ListType(INT_T)
+    assert parse_type_annotation(
+        afn.node.args.args[1].annotation, scope=amod.scope, scope_id=asid
+    ) == MappingType(STR_T, INT_T)
+
+    # `Optional as Literal` must NOT bypass string forward-ref shadowing checks.
+    spoofed_literal = """
+from typing import Optional as Literal
+from guarantees import no_raise
+int = str
+
+@no_raise
+def f(x: Literal['int']) -> int:
+    return 1
+"""
+    spoof_res = find_check(analyze_source(spoofed_literal), "no_raise", function="f")
+    assert spoof_res.outcome is Outcome.INCONCLUSIVE
+    assert spoof_res.reason_code is ReasonCode.SHADOWED_BUILTIN
+
+    # True `Literal as Lit` still skips literal string values.
+    aliased_literal = """
+from typing import Literal as Lit
+from guarantees import no_raise
+len = 99
+
+@no_raise
+def f(mode: Lit['len']) -> int:
+    return 1 if mode == 'len' else 0
+"""
+    assert (
+        find_check(analyze_source(aliased_literal), "no_raise", function="f").reason_code
+        is not ReasonCode.SHADOWED_BUILTIN
+    )
+
+
+def test_top_type_distinguished_from_shadowed_and_unresolved_any() -> None:
+    from guarantees.analyzer.types import (
+        ANY_T,
+        INT_T,
+        OBJECT_T,
+        ListType,
+        TopType,
+        UnknownType,
+        parse_type_annotation,
+        strict_types_compatible,
+    )
+
+    assert strict_types_compatible(INT_T, ANY_T) is True
+    assert strict_types_compatible(INT_T, OBJECT_T) is True
+    assert strict_types_compatible(INT_T, UnknownType("Any")) is None
+    assert strict_types_compatible(INT_T, UnknownType("object")) is None
+    assert strict_types_compatible(INT_T, UnknownType()) is None
+    assert strict_types_compatible(ListType(INT_T), ListType(ANY_T)) is True
+    assert strict_types_compatible(ListType(INT_T), ListType(UnknownType("Any"))) is None
+
+    for bad_src in (
+        """
+from guarantees import returns
+
+class Any:
+    pass
+
+@returns(type=Any)
+def f() -> int:
+    return 1
+""",
+        """
+from guarantees import returns
+
+@returns(type=Any)
+def f() -> int:
+    return 1
+""",
+        """
+from guarantees import returns
+
+class Any:
+    pass
+
+@returns(type=list[Any])
+def f() -> list[int]:
+    return [1]
+""",
+    ):
+        res = find_check(analyze_source(bad_src), "returns", function="f")
+        assert res.outcome is Outcome.INCONCLUSIVE
+
+    for ok_src in (
+        """
+from typing import Any
+from guarantees import returns
+
+@returns(type=Any)
+def f() -> int:
+    return 1
+""",
+        """
+from typing import Any as Anything
+from guarantees import returns
+
+@returns(type=Anything)
+def f() -> int:
+    return 1
+""",
+        """
+import typing as t
+from guarantees import returns
+
+@returns(type=t.Any)
+def f() -> int:
+    return 1
+""",
+        """
+from guarantees import returns
+
+@returns(type=object)
+def f() -> int:
+    return 1
+""",
+        """
+from guarantees import returns
+
+@returns(type=list)
+def f() -> list[int]:
+    return [1, 2]
+""",
+    ):
+        res = find_check(analyze_source(ok_src), "returns", function="f")
+        assert res.outcome is Outcome.VERIFIED
+
+    local_any_mod = parse_source("class Any:\n    pass\n")
+    assert local_any_mod.scope is not None
+    assert isinstance(
+        parse_type_annotation(
+            ast.Name(id="Any", ctx=ast.Load()),
+            scope=local_any_mod.scope,
+            scope_id=local_any_mod.scope.module_scope_id,
+        ),
+        UnknownType,
+    )
+    typing_any_mod = parse_source("from typing import Any\n")
+    assert typing_any_mod.scope is not None
+    assert isinstance(
+        parse_type_annotation(
+            ast.Name(id="Any", ctx=ast.Load()),
+            scope=typing_any_mod.scope,
+            scope_id=typing_any_mod.scope.module_scope_id,
+        ),
+        TopType,
+    )
+
+
+def test_parse_type_annotation_forwards_scope_to_shape_extraction() -> None:
+    from guarantees.analyzer.types import (
+        ANY_T,
+        TensorType,
+        annotation_scope_id,
+        parse_type_annotation,
+    )
+
+    shadowed_src = """
+from typing import Annotated, Any
+
+class Shape:
+    def __init__(self, *dims: int) -> None:
+        self.dims = dims
+
+def f(x: Annotated[Any, Shape(2, 3)]) -> int:
+    return 0
+"""
+    smod = parse_source(shadowed_src)
+    sfn = next(fn for fn in smod.functions if fn.qualname == "f")
+    parsed_shadow = parse_type_annotation(
+        sfn.node.args.args[0].annotation,
+        scope=smod.scope,
+        scope_id=annotation_scope_id(sfn.node, smod.scope),
+    )
+    assert not isinstance(parsed_shadow, TensorType)
+    assert parsed_shadow == ANY_T
+
+    aliased_src = """
+from typing import Annotated as Ann, Any
+from guarantees import Shape as S, preserves_shape
+
+@preserves_shape
+def f(x: Ann[Any, S(2, 3)], y: 'Ann[Any, S(2, 3)]') -> Ann[Any, S(2, 3)]:
+    return x
+"""
+    amod = parse_source(aliased_src)
+    afn = amod.functions[0]
+    asid = annotation_scope_id(afn.node, amod.scope)
+    px = parse_type_annotation(afn.node.args.args[0].annotation, scope=amod.scope, scope_id=asid)
+    py = parse_type_annotation(afn.node.args.args[1].annotation, scope=amod.scope, scope_id=asid)
+    assert isinstance(px, TensorType) and px.dims == (2, 3)
+    assert isinstance(py, TensorType) and py.dims == (2, 3)
+    assert find_check(analyze_source(aliased_src), "preserves_shape", function="f").outcome is Outcome.VERIFIED
+
+    shadowed_check_src = """
+from typing import Annotated, Any
+from guarantees import preserves_shape
+
+class Shape:
+    def __init__(self, *dims: int) -> None:
+        self.dims = dims
+
+@preserves_shape
+def f(x: Annotated[Any, Shape(2, 3)]) -> Annotated[Any, Shape(2, 3)]:
+    return x
+"""
+    assert (
+        find_check(analyze_source(shadowed_check_src), "preserves_shape", function="f").outcome
+        is Outcome.INCONCLUSIVE
+    )

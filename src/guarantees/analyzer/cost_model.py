@@ -72,6 +72,7 @@ class PrimitiveCostSpec:
     - ``"const"``: constant independent of operand sizes
     - ``"self"``: method receiver (``recv.method(...)``)
     - ``"arg0"``: first positional argument (``fn(x, ...)``)
+    - ``"numeric_sum"``: ``O(n)`` on ``arg0`` only when ``start`` (default ``0``) and iterable elements are provably numeric (``int``/``float``/``bool``); sequence concatenation (e.g. ``sum(xs, [])``) is unmodeled
     - ``"arg0_or_const"``: ``O(1)`` for 2+ scalar args (``min(a, b)``), ``arg0`` for 1-arg iterable
     - ``"self_plus_arg0"``: sum of receiver and first arg sizes
     - ``"self_times_arg1"``: product of receiver and second arg sizes (e.g. ``str.replace``)
@@ -107,7 +108,7 @@ PRIMITIVE_COST_SPECS: dict[str, PrimitiveCostSpec] = {
     "builtins.pow": PrimitiveCostSpec(None, "unknown"),
     "builtins.min": PrimitiveCostSpec(O("n"), "arg0_or_const", frozenset({"key"})),
     "builtins.max": PrimitiveCostSpec(O("n"), "arg0_or_const", frozenset({"key"})),
-    "builtins.sum": PrimitiveCostSpec(O("n"), "arg0"),
+    "builtins.sum": PrimitiveCostSpec(O("n"), "numeric_sum"),
     "builtins.all": PrimitiveCostSpec(O("n"), "arg0"),
     "builtins.any": PrimitiveCostSpec(O("n"), "arg0"),
     "builtins.list": PrimitiveCostSpec(O("n"), "arg0"),
