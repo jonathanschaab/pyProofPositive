@@ -3102,6 +3102,12 @@ class _SSAInterpreter:
             if mname == "append":
                 if len(recv) >= _MAX_SEQ_LEN:
                     raise StepLimitExceededError("list.append exceeded max length.")
+                if len(recv) > 0:
+                    self._step(len(recv))
+                    if self.track_bigo:
+                        if recv_sz is None:
+                            raise InterpreterUnsupportedError("Cannot bound `list.append` resize complexity.")
+                        self._record_bigo(recv_sz)
                 res = recv.append(*args, **kwargs)
                 if root is not None:
                     self.name_const[root] = False
@@ -3123,6 +3129,12 @@ class _SSAInterpreter:
                 items = self._materialize_iterable(args[0], "list.extend")
                 if len(recv) + len(items) > _MAX_SEQ_LEN:
                     raise StepLimitExceededError("list.extend exceeded max length.")
+                if items and len(recv) > 0:
+                    self._step(len(recv))
+                    if self.track_bigo:
+                        if recv_sz is None:
+                            raise InterpreterUnsupportedError("Cannot bound `list.extend` resize complexity.")
+                        self._record_bigo(recv_sz)
                 if self.track_bigo and items:
                     self._record_iter_arg_bigo("list.extend", arg_nodes[0], sizes, sid, nlogn=False)
                 if root is not None:
@@ -3154,21 +3166,35 @@ class _SSAInterpreter:
                     if recv_sz is None:
                         raise InterpreterUnsupportedError(f"Cannot bound `dict.{mname}` complexity.")
                     self._record_bigo(recv_sz)
-            elif mname == "update" and args:
-                other = args[0]
-                if isinstance(other, Mapping):
-                    self._check_seq_alloc(len(other), "dict.update")
-                    if len(recv) + len(other) > _MAX_SEQ_LEN:
-                        raise StepLimitExceededError("dict.update exceeded max length.")
-                    if self.track_bigo and len(other) > 0:
-                        self._record_iter_arg_bigo("dict.update", arg_nodes[0], sizes, sid, nlogn=False)
-                else:
-                    pairs = self._materialize_iterable(other, "dict.update")
-                    if len(recv) + len(pairs) > _MAX_SEQ_LEN:
-                        raise StepLimitExceededError("dict.update exceeded max length.")
-                    if self.track_bigo and pairs:
-                        self._record_iter_arg_bigo("dict.update", arg_nodes[0], sizes, sid, nlogn=False)
-                    args = [pairs, *args[1:]]
+            elif mname == "setdefault":
+                if len(recv) > 0:
+                    self._step(len(recv))
+                    if self.track_bigo:
+                        if recv_sz is None:
+                            raise InterpreterUnsupportedError("Cannot bound `dict.setdefault` resize complexity.")
+                        self._record_bigo(recv_sz)
+            elif mname == "update" and (args or kwargs):
+                if len(recv) > 0:
+                    self._step(len(recv))
+                    if self.track_bigo:
+                        if recv_sz is None:
+                            raise InterpreterUnsupportedError("Cannot bound `dict.update` resize complexity.")
+                        self._record_bigo(recv_sz)
+                if args:
+                    other = args[0]
+                    if isinstance(other, Mapping):
+                        self._check_seq_alloc(len(other), "dict.update")
+                        if len(recv) + len(other) > _MAX_SEQ_LEN:
+                            raise StepLimitExceededError("dict.update exceeded max length.")
+                        if self.track_bigo and len(other) > 0:
+                            self._record_iter_arg_bigo("dict.update", arg_nodes[0], sizes, sid, nlogn=False)
+                    else:
+                        pairs = self._materialize_iterable(other, "dict.update")
+                        if len(recv) + len(pairs) > _MAX_SEQ_LEN:
+                            raise StepLimitExceededError("dict.update exceeded max length.")
+                        if self.track_bigo and pairs:
+                            self._record_iter_arg_bigo("dict.update", arg_nodes[0], sizes, sid, nlogn=False)
+                        args = [pairs, *args[1:]]
                 if root is not None:
                     self.name_sizes[root] = None
             return (getattr(recv, mname)(*args, **kwargs), False)
@@ -3197,11 +3223,24 @@ class _SSAInterpreter:
                     if self.track_bigo and items:
                         self._record_iter_arg_bigo(f"set.{mname}", arg_nodes[idx_a], sizes, sid, nlogn=False)
                     mat_args.append(items)
+                if mname in ("update", "symmetric_difference_update") and total_added > 0 and len(recv) > 0:
+                    self._step(len(recv))
+                    if self.track_bigo:
+                        if recv_sz is None:
+                            raise InterpreterUnsupportedError(f"Cannot bound `set.{mname}` resize complexity.")
+                        self._record_bigo(recv_sz)
                 args = mat_args
                 if root is not None:
                     self.name_sizes[root] = None
-            elif mname == "add" and len(recv) >= _MAX_SEQ_LEN:
-                raise StepLimitExceededError("set.add exceeded max length.")
+            elif mname == "add":
+                if len(recv) >= _MAX_SEQ_LEN:
+                    raise StepLimitExceededError("set.add exceeded max length.")
+                if len(recv) > 0:
+                    self._step(len(recv))
+                    if self.track_bigo:
+                        if recv_sz is None:
+                            raise InterpreterUnsupportedError("Cannot bound `set.add` resize complexity.")
+                        self._record_bigo(recv_sz)
             return (getattr(recv, mname)(*args, **kwargs), False)
 
         if isinstance(recv, str) and mname in _STR_METHODS:

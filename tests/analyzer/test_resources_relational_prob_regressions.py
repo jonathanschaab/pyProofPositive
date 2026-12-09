@@ -1927,8 +1927,8 @@ def dos() -> object:
 def test_ir_interpreter_deep_copies_nested_sample_inputs() -> None:
     src = """
 def mutate_nested(mat: list[list[int]]) -> int:
-    mat[0].append(99)
-    return len(mat[0])
+    mat[0][0] = 99
+    return mat[0][0]
 """
     mod = parse_source(src)
     fn = mod.functions[0]
@@ -1936,7 +1936,7 @@ def mutate_nested(mat: list[list[int]]) -> int:
     stubs = StubRegistry.load()
     original = [[1, 2]]
     trace = run_safe_sample(fn, mod, {"mat": original}, {"mat": "n"}, cg, stubs, max_steps=1000)
-    assert trace.result == 3
+    assert trace.result == 99
     assert original == [[1, 2]]
 
 
@@ -2673,7 +2673,7 @@ def f(xs: list[int]) -> set[int]:
         for ins in bb.instrs
         if isinstance(ins, GhostAlloc) and ins.kind == "set_update"
     ]
-    assert len(ticks) == 2
+    assert len(ticks) == 3
     assert len(allocs) == 2
 
 
@@ -2810,3 +2810,137 @@ def test_str_strip_and_startswith_account_for_argument_size(
 ) -> None:
     res = find_check(analyze_source(src), "complexity", function="f")
     assert res.outcome is expected_outcome
+
+
+@pytest.mark.parametrize(
+    ("src", "expected_outcome"),
+    [
+        (
+            """
+from guarantees import O, complexity
+
+@complexity(O("1"))
+def f(arr: list[int], x: int) -> None:
+    arr.append(x)
+""",
+            Outcome.INCONCLUSIVE,
+        ),
+        (
+            """
+from guarantees import O, complexity
+
+@complexity(O("n"))
+def f(arr: list[int], x: int) -> None:
+    arr.append(x)
+""",
+            Outcome.VERIFIED,
+        ),
+        (
+            """
+from guarantees import O, complexity
+
+@complexity(O("1"))
+def f(arr: list[int], x: int) -> None:
+    arr.extend([x])
+""",
+            Outcome.INCONCLUSIVE,
+        ),
+        (
+            """
+from guarantees import O, complexity
+
+@complexity(O("n"))
+def f(arr: list[int], x: int) -> None:
+    arr.extend([x])
+""",
+            Outcome.VERIFIED,
+        ),
+        (
+            """
+from guarantees import O, complexity
+
+@complexity(O("1"))
+def f(s: set[int], x: int) -> None:
+    s.add(x)
+""",
+            Outcome.INCONCLUSIVE,
+        ),
+        (
+            """
+from guarantees import O, complexity
+
+@complexity(O("n"))
+def f(s: set[int], x: int) -> None:
+    s.add(x)
+""",
+            Outcome.VERIFIED,
+        ),
+        (
+            """
+from guarantees import O, complexity
+
+@complexity(O("1"))
+def f(d: dict[int, int], k: int) -> int:
+    return d.setdefault(k, 0)
+""",
+            Outcome.INCONCLUSIVE,
+        ),
+        (
+            """
+from guarantees import O, complexity
+
+@complexity(O("n"))
+def f(d: dict[int, int], k: int) -> int:
+    return d.setdefault(k, 0)
+""",
+            Outcome.VERIFIED,
+        ),
+        (
+            """
+from guarantees import O, complexity
+
+@complexity(O("1"))
+def f(d: dict[str, int]) -> None:
+    d.update(a=1)
+""",
+            Outcome.INCONCLUSIVE,
+        ),
+        (
+            """
+from guarantees import O, complexity
+
+@complexity(O("n"))
+def f(d: dict[str, int]) -> None:
+    d.update(a=1)
+""",
+            Outcome.VERIFIED,
+        ),
+    ],
+    ids=[
+        "list_append_not_worst_case_O1",
+        "list_append_worst_case_On",
+        "list_extend_const_not_worst_case_O1",
+        "list_extend_const_worst_case_On",
+        "set_add_not_worst_case_O1",
+        "set_add_worst_case_On",
+        "dict_setdefault_not_worst_case_O1",
+        "dict_setdefault_worst_case_On",
+        "dict_update_kw_not_worst_case_O1",
+        "dict_update_kw_worst_case_On",
+    ],
+)
+def test_container_resizing_insertions_charge_worst_case_self_cost(
+    src: str, expected_outcome: Outcome
+) -> None:
+    res = find_check(analyze_source(src), "complexity", function="f")
+    assert res.outcome is expected_outcome
+
+
+def test_list_append_stub_declares_linear_worst_case_complexity() -> None:
+    from guarantees.complexity import O
+    from guarantees.specs import GuaranteeKind
+
+    entry = StubRegistry.load().lookup("list.append")
+    assert entry is not None
+    specs = entry.get(GuaranteeKind.COMPLEXITY)
+    assert any(s.complexity_bound == O("n") for s in specs)

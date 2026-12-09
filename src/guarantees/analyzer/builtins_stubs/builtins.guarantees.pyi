@@ -5,13 +5,13 @@
 @no_raise(allowed=(TypeError, OverflowError))
 @complexity(O("1"))
 @returns(type=int, ge=0)
-def len(obj: object) -> int: ...
+def len(obj: object, /) -> int: ...
 
 @pure
 @terminates
 @no_raise(allowed=(TypeError,))
 @complexity(O("1"))
-def abs(x: object) -> object: ...
+def abs(x: object, /) -> object: ...
 
 @pure
 @terminates
@@ -28,37 +28,37 @@ def max(iterable: object) -> object: ...
 @pure
 @terminates
 @no_raise(allowed=(TypeError,))
-def sum(iterable: object, start: object = 0) -> object: ...
+def sum(iterable: object, /, start: object = 0) -> object: ...
 
 @pure
 @terminates
 @no_raise(allowed=(TypeError,))
 @complexity(O("n"))
-def all(iterable: object) -> bool: ...
+def all(iterable: object, /) -> bool: ...
 
 @pure
 @terminates
 @no_raise(allowed=(TypeError,))
 @complexity(O("n"))
-def any(iterable: object) -> bool: ...
+def any(iterable: object, /) -> bool: ...
 
 @pure
 @terminates
 @no_raise(allowed=(TypeError,))
 @complexity(O("n log n"))
-def sorted(iterable: object) -> list: ...
+def sorted(iterable: object, /) -> list: ...
 
 @pure
 @terminates
 @no_raise(allowed=(ValueError, TypeError))
 @complexity(O("1"))
-def range(stop: int) -> object: ...
+def range(stop: int, /) -> object: ...
 
 @pure
 @terminates
 @no_raise(allowed=(TypeError,))
 @complexity(O("1"))
-def enumerate(iterable: object) -> object: ...
+def enumerate(iterable: object, start: int = 0) -> object: ...
 
 @pure
 @terminates
@@ -70,73 +70,73 @@ def zip(a: object, b: object) -> object: ...
 @terminates
 @no_raise(allowed=(TypeError,))
 @complexity(O("1"))
-def reversed(seq: object) -> object: ...
+def reversed(seq: object, /) -> object: ...
 
 @pure
 @terminates
 @no_raise(allowed=(ValueError, TypeError, OverflowError))
 @complexity(O("n^2"))
-def int(x: object) -> int: ...
+def int(x: object = 0, /) -> int: ...
 
 @pure
 @terminates
 @no_raise(allowed=(ValueError, OverflowError, TypeError))
 @complexity(O("n"))
-def float(x: object) -> float: ...
+def float(x: object = 0.0, /) -> float: ...
 
 @pure
 @terminates
 @no_raise
 @complexity(O("1"))
-def bool(x: object) -> bool: ...
+def bool(x: object = False, /) -> bool: ...
 
 @pure
 @terminates
 @no_raise(allowed=(ValueError, UnicodeDecodeError, TypeError, LookupError))
 @complexity(O("n^2"))
-def str(x: object) -> str: ...
+def str(object: object = "") -> str: ...
 
 @pure
 @terminates
 @no_raise(allowed=(TypeError,))
 @complexity(O("n"))
-def list(x: object) -> list: ...
+def list(iterable: object = (), /) -> list: ...
 
 @pure
 @terminates
 @no_raise(allowed=(TypeError,))
 @complexity(O("n"))
-def tuple(x: object) -> tuple: ...
+def tuple(iterable: object = (), /) -> tuple: ...
 
 @pure
 @terminates
 @no_raise(allowed=(TypeError, ValueError))
 @complexity(O("n"))
-def dict(x: object) -> dict: ...
+def dict(x: object = (), /) -> dict: ...
 
 @pure
 @terminates
 @no_raise(allowed=(TypeError,))
 @complexity(O("n"))
-def set(x: object) -> set: ...
+def set(iterable: object = (), /) -> set: ...
 
 @pure
 @terminates
 @no_raise(allowed=(TypeError,))
 @complexity(O("n"))
-def frozenset(x: object) -> frozenset: ...
+def frozenset(iterable: object = (), /) -> frozenset: ...
 
 @pure
 @terminates
 @no_raise(allowed=(TypeError,))
 @complexity(O("1"))
-def isinstance(obj: object, cls: object) -> bool: ...
+def isinstance(obj: object, cls: object, /) -> bool: ...
 
 @pure
 @terminates
 @no_raise(allowed=(TypeError,))
 @complexity(O("1"))
-def issubclass(cls: object, parent: object) -> bool: ...
+def issubclass(cls: object, parent: object, /) -> bool: ...
 
 @pure
 @terminates
@@ -153,32 +153,32 @@ def pow(base: object, exp: object) -> object: ...
 @terminates
 @no_raise(allowed=(ZeroDivisionError, OverflowError, TypeError))
 @complexity(O("1"))
-def divmod(a: int, b: int) -> tuple: ...
+def divmod(a: int, b: int, /) -> tuple: ...
 
 @pure
 @terminates
 @no_raise(allowed=(TypeError,))
 @complexity(O("1"))
-def ord(c: str) -> int: ...
+def ord(c: str, /) -> int: ...
 
 @pure
 @terminates
 @no_raise(allowed=(ValueError, OverflowError, TypeError))
 @complexity(O("1"))
-def chr(i: int) -> str: ...
+def chr(i: int, /) -> str: ...
 
 @nondeterministic
 @no_io
 @terminates
 @no_raise(allowed=(ValueError,))
 @complexity(O("n^2"))
-def repr(x: object) -> str: ...
+def repr(x: object, /) -> str: ...
 
 @pure
 @terminates
 @no_raise
 @complexity(O("1"))
-def callable(x: object) -> bool: ...
+def callable(x: object, /) -> bool: ...
 
 @nondeterministic
 @no_io
@@ -186,7 +186,7 @@ def callable(x: object) -> bool: ...
 @terminates
 @no_raise
 @complexity(O("1"))
-def id(x: object) -> int: ...
+def id(x: object, /) -> int: ...
 
 @nondeterministic
 @no_io
@@ -194,20 +194,20 @@ def id(x: object) -> int: ...
 @terminates
 @no_raise(allowed=(TypeError,))
 @complexity(O("n"))
-def hash(x: object) -> int: ...
+def hash(x: object, /) -> int: ...
 
 @io
 @blocking
 @sink("io")
 @terminates
 @no_raise(allowed=(OSError, UnicodeEncodeError, ValueError, TypeError))
-def print(value: object) -> None: ...
+def print(value: object = "", /) -> None: ...
 
 @io
 @blocking
 @sink("io")
 @no_raise(allowed=(EOFError, OSError, UnicodeDecodeError, UnicodeEncodeError, ValueError, RuntimeError, KeyboardInterrupt))
-def input(prompt: str = "") -> str: ...
+def input(prompt: str = "", /) -> str: ...
 
 @io
 @blocking
@@ -222,75 +222,75 @@ class list:
     @non_blocking
     @terminates
     @no_raise
-    @complexity(O("1"))
-    def append(self, item: object) -> None: ...
+    @complexity(O("n"))
+    def append(self, item: object, /) -> None: ...
 
     @impure
     @no_io
     @terminates
     @no_raise(allowed=(TypeError,))
     @complexity(O("n"))
-    def extend(self, items: object) -> None: ...
+    def extend(self, items: object, /) -> None: ...
 
     @impure
     @no_io
     @terminates
     @no_raise(allowed=(IndexError, OverflowError, TypeError))
     @complexity(O("n"))
-    def pop(self) -> object: ...
+    def pop(self, index: int = -1, /) -> object: ...
 
     @impure
     @no_io
     @terminates
     @no_raise(allowed=(OverflowError, TypeError))
     @complexity(O("n"))
-    def insert(self, index: int, item: object) -> None: ...
+    def insert(self, index: int, item: object, /) -> None: ...
 
     @impure
     @no_io
     @terminates
     @no_raise(allowed=(ValueError,))
     @complexity(O("n"))
-    def remove(self, item: object) -> None: ...
+    def remove(self, item: object, /) -> None: ...
 
     @impure
     @no_io
     @terminates
     @no_raise
     @complexity(O("n"))
-    def clear(self) -> None: ...
+    def clear(self, /) -> None: ...
 
     @impure
     @no_io
     @terminates
     @no_raise(allowed=(TypeError, ValueError))
     @complexity(O("n log n"))
-    def sort(self) -> None: ...
+    def sort(self, /) -> None: ...
 
     @impure
     @no_io
     @terminates
     @no_raise
     @complexity(O("n"))
-    def reverse(self) -> None: ...
+    def reverse(self, /) -> None: ...
 
     @pure
     @terminates
     @no_raise
     @complexity(O("n"))
-    def copy(self) -> list: ...
+    def copy(self, /) -> list: ...
 
     @pure
     @terminates
     @no_raise
     @complexity(O("n"))
-    def count(self, item: object) -> int: ...
+    def count(self, item: object, /) -> int: ...
 
     @pure
     @terminates
     @no_raise(allowed=(ValueError,))
     @complexity(O("n"))
-    def index(self, item: object) -> int: ...
+    def index(self, item: object, /) -> int: ...
 
 
 class dict:
@@ -298,7 +298,7 @@ class dict:
     @terminates
     @no_raise(allowed=(TypeError,))
     @complexity(O("1"))
-    def get(self, key: object) -> object: ...
+    def get(self, key: object, default: object = None, /) -> object: ...
 
     @pure
     @terminates
@@ -329,7 +329,7 @@ class dict:
     @terminates
     @no_raise(allowed=(TypeError, ValueError))
     @complexity(O("n"))
-    def update(self, other: object) -> None: ...
+    def update(self, other: object = (), /) -> None: ...
 
     @impure
     @no_io
@@ -337,7 +337,7 @@ class dict:
     @terminates
     @no_raise(allowed=(KeyError, TypeError))
     @complexity(O("1"))
-    def pop(self, key: object) -> object: ...
+    def pop(self, key: object, /) -> object: ...
 
     @impure
     @no_io
@@ -345,22 +345,22 @@ class dict:
     @terminates
     @no_raise(allowed=(KeyError,))
     @complexity(O("1"))
-    def popitem(self) -> tuple: ...
+    def popitem(self, /) -> tuple: ...
 
     @impure
     @no_io
     @terminates
     @no_raise
     @complexity(O("n"))
-    def clear(self) -> None: ...
+    def clear(self, /) -> None: ...
 
     @impure
     @no_io
     @non_blocking
     @terminates
     @no_raise(allowed=(TypeError,))
-    @complexity(O("1"))
-    def setdefault(self, key: object, default: object) -> object: ...
+    @complexity(O("n"))
+    def setdefault(self, key: object, default: object = None, /) -> object: ...
 
 
 class set:
@@ -369,8 +369,8 @@ class set:
     @non_blocking
     @terminates
     @no_raise(allowed=(TypeError,))
-    @complexity(O("1"))
-    def add(self, item: object) -> None: ...
+    @complexity(O("n"))
+    def add(self, item: object, /) -> None: ...
 
     @impure
     @no_io
@@ -378,7 +378,7 @@ class set:
     @terminates
     @no_raise(allowed=(TypeError,))
     @complexity(O("1"))
-    def discard(self, item: object) -> None: ...
+    def discard(self, item: object, /) -> None: ...
 
     @impure
     @no_io
@@ -386,7 +386,7 @@ class set:
     @terminates
     @no_raise(allowed=(KeyError, TypeError))
     @complexity(O("1"))
-    def remove(self, item: object) -> None: ...
+    def remove(self, item: object, /) -> None: ...
 
     @impure
     @nondeterministic
@@ -408,32 +408,32 @@ class set:
     @no_io
     @terminates
     @no_raise(allowed=(TypeError,))
-    def update(self, other: object) -> None: ...
+    def update(self, other: object = (), /) -> None: ...
 
     @impure
     @no_io
     @terminates
     @no_raise(allowed=(TypeError,))
-    def intersection_update(self, other: object) -> None: ...
+    def intersection_update(self, other: object = (), /) -> None: ...
 
     @impure
     @no_io
     @terminates
     @no_raise(allowed=(TypeError,))
-    def difference_update(self, other: object) -> None: ...
+    def difference_update(self, other: object = (), /) -> None: ...
 
     @impure
     @no_io
     @terminates
     @no_raise(allowed=(TypeError,))
     @complexity(O("n"))
-    def symmetric_difference_update(self, other: object) -> None: ...
+    def symmetric_difference_update(self, other: object, /) -> None: ...
 
     @pure
     @terminates
     @no_raise
     @complexity(O("n"))
-    def copy(self) -> set: ...
+    def copy(self, /) -> set: ...
 
 
 class str:
@@ -441,44 +441,44 @@ class str:
     @terminates
     @no_raise
     @complexity(O("n"))
-    def lower(self) -> str: ...
+    def lower(self, /) -> str: ...
 
     @pure
     @terminates
     @no_raise
     @complexity(O("n"))
-    def upper(self) -> str: ...
+    def upper(self, /) -> str: ...
 
     @pure
     @terminates
     @no_raise
-    def strip(self, chars: str | None = None) -> str: ...
+    def strip(self, chars: str | None = None, /) -> str: ...
 
     @pure
     @terminates
     @no_raise
-    def lstrip(self, chars: str | None = None) -> str: ...
+    def lstrip(self, chars: str | None = None, /) -> str: ...
 
     @pure
     @terminates
     @no_raise
-    def rstrip(self, chars: str | None = None) -> str: ...
+    def rstrip(self, chars: str | None = None, /) -> str: ...
 
     @pure
     @terminates
     @no_raise(allowed=(OverflowError, TypeError))
-    def replace(self, old: str, new: str) -> str: ...
+    def replace(self, old: str, new: str, count: int = -1, /) -> str: ...
 
     @pure
     @terminates
     @no_raise(allowed=(ValueError, OverflowError, TypeError))
     @complexity(O("n"))
-    def split(self, sep: str) -> list: ...
+    def split(self, /, sep: str | None = None, maxsplit: int = -1) -> list: ...
 
     @pure
     @terminates
     @no_raise(allowed=(TypeError,))
-    def join(self, items: object) -> str: ...
+    def join(self, items: object, /) -> str: ...
 
     @pure
     @terminates
@@ -489,33 +489,33 @@ class str:
     @terminates
     @no_raise
     @complexity(O("n"))
-    def startswith(self, prefix: str) -> bool: ...
+    def startswith(self, prefix: str, /) -> bool: ...
 
     @pure
     @terminates
     @no_raise
     @complexity(O("n"))
-    def endswith(self, suffix: str) -> bool: ...
+    def endswith(self, suffix: str, /) -> bool: ...
 
     @pure
     @terminates
     @no_raise
-    def find(self, sub: str) -> int: ...
-
-    @pure
-    @terminates
-    @no_raise
-    @complexity(O("n"))
-    def isdigit(self) -> bool: ...
+    def find(self, sub: str, /) -> int: ...
 
     @pure
     @terminates
     @no_raise
     @complexity(O("n"))
-    def isalpha(self) -> bool: ...
+    def isdigit(self, /) -> bool: ...
+
+    @pure
+    @terminates
+    @no_raise
+    @complexity(O("n"))
+    def isalpha(self, /) -> bool: ...
 
     @pure
     @terminates
     @no_raise(allowed=(UnicodeEncodeError, LookupError, TypeError))
     @complexity(O("n"))
-    def encode(self) -> bytes: ...
+    def encode(self, encoding: str = "utf-8", errors: str = "strict") -> bytes: ...

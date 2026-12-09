@@ -3,7 +3,7 @@
 @blocking
 @io
 @no_raise(allowed=(ValueError, OverflowError, TypeError))
-def sleep(secs: float) -> None: ...
+def sleep(secs: float, /) -> None: ...
 
 @nondeterministic
 @no_io

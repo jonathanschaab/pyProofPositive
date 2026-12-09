@@ -1753,3 +1753,106 @@ def f(x: Annotated[Any, Shape(2, 3)]) -> Annotated[Any, Shape(2, 3)]:
         find_check(analyze_source(shadowed_check_src), "preserves_shape", function="f").outcome
         is Outcome.INCONCLUSIVE
     )
+
+
+@pytest.mark.parametrize(
+    ("call_expr", "expected_outcome", "expected_exc"),
+    [
+        ("sys.exit()", Outcome.VERIFIED, None),
+        ("sys.exit(0)", Outcome.VERIFIED, None),
+        ('sys.exit("boom")', Outcome.VERIFIED, None),
+        ("sys.exit(code=0)", Outcome.REFUTED, "TypeError"),
+        ("sys.exit(status=0)", Outcome.REFUTED, "TypeError"),
+    ],
+    ids=[
+        "zero_args",
+        "positional_int",
+        "positional_str",
+        "keyword_code_refuted",
+        "keyword_status_refuted",
+    ],
+)
+def test_sys_exit_stub_is_positional_only_with_optional_default(
+    call_expr: str, expected_outcome: Outcome, expected_exc: str | None
+) -> None:
+    src = f"""
+import sys
+from guarantees import no_raise
+
+@no_raise(allowed=(SystemExit,))
+def f() -> None:
+    {call_expr}
+"""
+    res = find_check(analyze_source(src), "no_raise", function="f")
+    assert res.outcome is expected_outcome
+    if expected_exc is not None:
+        assert res.counterexample is not None
+        assert res.counterexample.exception_type == expected_exc
+
+
+@pytest.mark.parametrize(
+    "canonical",
+    [
+        "builtins.str",
+        "builtins.tuple",
+        "builtins.set",
+        "builtins.frozenset",
+        "builtins.list",
+        "builtins.dict",
+        "builtins.int",
+        "builtins.float",
+        "builtins.bool",
+    ],
+    ids=["str", "tuple", "set", "frozenset", "list", "dict", "int", "float", "bool"],
+)
+def test_zero_arg_builtin_constructor_stubs_bind_without_missing_arg_error(
+    canonical: str,
+) -> None:
+    from guarantees.analyzer.backends._smt_calls import bind_sym_args
+    from guarantees.analyzer.backends.smt_expr import EncodeContext, require_z3
+
+    z3 = require_z3()
+    reg = StubRegistry.load()
+    entry = reg.lookup(canonical)
+    assert entry is not None
+
+    caller_mod = parse_source("def caller() -> None:\n    pass\n")
+    call_node = ast.parse(f"{canonical.split('.')[-1]}()", mode="eval").body
+    assert isinstance(call_node, ast.Call)
+    ctx = EncodeContext(
+        filename="<test>",
+        module=caller_mod,
+        stubs=reg,
+        caller=caller_mod.functions[0],
+    )
+    bound = bind_sym_args(
+        entry.function,
+        [],
+        {},
+        call_node,
+        ctx,
+        z3.BoolVal(True),
+        ("caller",),
+        record_checks=True,
+        env={},
+    )
+    assert bound is not None
+    assert ctx.obligations == []
+
+
+def test_bundled_stubs_load_without_diagnostics_and_reject_posonly_kwargs() -> None:
+    reg = StubRegistry.load()
+    assert reg.diagnostics == ()
+
+    src = """
+import math
+from guarantees import no_raise
+
+@no_raise(allowed=(ValueError, OverflowError))
+def f() -> float:
+    return math.sqrt(x=4.0)
+"""
+    res = find_check(analyze_source(src), "no_raise", function="f")
+    assert res.outcome is Outcome.REFUTED
+    assert res.counterexample is not None
+    assert res.counterexample.exception_type == "TypeError"

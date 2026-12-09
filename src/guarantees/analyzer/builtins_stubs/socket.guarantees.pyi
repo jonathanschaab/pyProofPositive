@@ -10,7 +10,7 @@ class socket:
     @io
     @blocking
     @sink("network")
-    def connect(self, address: object) -> None: ...
+    def connect(self, address: object, /) -> None: ...
 
     @io
     @blocking
