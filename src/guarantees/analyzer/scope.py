@@ -249,6 +249,19 @@ class ModuleScope:
             cur = info.parent_id
         return chain
 
+    def resolve_binding_scope(self, name: str, scope_id: int) -> int | None:
+        """Return the ``ScopeInfo.node_id`` owning the lexical binding of ``name`` from ``scope_id``."""
+        for idx, sc in enumerate(self.scope_chain(scope_id)):
+            if idx > 0 and sc.scope_type == "class":
+                continue  # Class bodies are not enclosing lexical scopes for nested defs/lambdas.
+            if name in sc.globals_declared:
+                return self.module_scope_id
+            if name in sc.nonlocals_declared:
+                continue
+            if name in sc.bindings:
+                return sc.node_id
+        return None
+
     def is_builtin_shadowed(self, name: str, scope_id: int) -> BindingRecord | None:
         """Return the shadowing BindingRecord if ``name`` is shadowed from ``scope_id``."""
         if name not in SHADOWABLE_BUILTINS:

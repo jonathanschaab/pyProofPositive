@@ -7,7 +7,7 @@ from dataclasses import dataclass
 
 from guarantees.analyzer.parser import ParsedFunction, ParsedModule
 from guarantees.analyzer.results import SourceLocation
-from guarantees.analyzer.scope import ResolvedRef
+from guarantees.analyzer.scope import ModuleScope, ResolvedRef
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,7 +87,12 @@ class CallGraph:
                 if fn_scope is not None
                 else frozenset()
             )
-            activated_ids = _find_activated_deferred_ids(fn.node.body, non_local_names)
+            activated_ids = _find_activated_deferred_ids(
+                fn.node.body,
+                fn_scope_id=id(fn.node),
+                mod_scope=mod.scope,
+                non_local_names=non_local_names,
+            )
             _collect_call_sites(
                 body=fn.node.body,
                 caller_key=key,
@@ -224,141 +229,220 @@ class CallGraph:
         return key in self.workspace_callees(key)
 
 
+_BindingKey = tuple[int, str]
+
+
 def _find_activated_deferred_ids(
-    body: list[ast.stmt], non_local_names: frozenset[str]
+    body: list[ast.stmt],
+    *,
+    fn_scope_id: int,
+    mod_scope: ModuleScope,
+    non_local_names: frozenset[str],
 ) -> set[int]:
     """Return node IDs of ``Lambda`` / ``GeneratorExp`` objects that may execute during a call.
 
     A ``Lambda`` body or ``GeneratorExp`` (beyond its eager outermost iterable) stays
     deferred only when discarded (bare expression statement), returned directly, or
-    assigned exclusively to local variable names that are themselves never invoked,
+    assigned exclusively to local variable bindings that are themselves never invoked,
     iterated, passed into a call, unpacked, stored in a container/attribute, or read
-    in any other expression context. Activation propagates transitively through local
-    variable aliases and into the bodies of already-activated deferred expressions.
+    in any other expression context. Variable activation is keyed by lexical
+    ``(owner_scope_id, name)`` identity so comprehension targets, lambda parameters,
+    and inner ``def``/``class`` bindings stay separate from enclosing locals.
     """
-    deferred_nodes: dict[int, ast.Lambda | ast.GeneratorExp] = {}
-    var_to_deferred: dict[str, set[int]] = {}
-    alias_rev: dict[str, set[str]] = {}  # dst -> {src} so activating dst activates src
+    deferred_nodes: dict[int, tuple[ast.Lambda | ast.GeneratorExp, int]] = {}
+    var_to_deferred: dict[_BindingKey, set[int]] = {}
+    alias_rev: dict[_BindingKey, set[_BindingKey]] = {}  # dst -> {src} so activating dst activates src
     activated_ids: set[int] = set()
-    activated_vars: set[str] = set()
+    activated_vars: set[_BindingKey] = set()
     scanned_deferred_bodies: set[int] = set()
 
-    def _visit_passive_value(expr: ast.expr, bound_targets: tuple[str, ...]) -> None:
+    def _child_scope(node: ast.AST, fallback_sid: int) -> int:
+        nid = id(node)
+        return nid if nid in mod_scope.scopes else fallback_sid
+
+    def _binding_key(name: str, cur_sid: int) -> _BindingKey | None:
+        if cur_sid not in mod_scope.scopes:
+            return (fn_scope_id, name)
+        owner_sid = mod_scope.resolve_binding_scope(name, cur_sid)
+        return (owner_sid, name) if owner_sid is not None else None
+
+    def _visit_passive_value(
+        expr: ast.expr, bound_targets: tuple[_BindingKey, ...], cur_sid: int
+    ) -> None:
         if isinstance(expr, (ast.Lambda, ast.GeneratorExp)):
             nid = id(expr)
-            deferred_nodes[nid] = expr
+            deferred_nodes[nid] = (expr, cur_sid)
             for t in bound_targets:
                 var_to_deferred.setdefault(t, set()).add(nid)
-            _visit_deferred_eager_parts(expr)
+            _visit_deferred_eager_parts(expr, cur_sid)
             return
         if isinstance(expr, ast.Name) and isinstance(expr.ctx, ast.Load):
-            for t in bound_targets:
-                if t != expr.id:
-                    alias_rev.setdefault(t, set()).add(expr.id)
+            src_key = _binding_key(expr.id, cur_sid)
+            if src_key is not None:
+                for t in bound_targets:
+                    if t != src_key:
+                        alias_rev.setdefault(t, set()).add(src_key)
             return
         if isinstance(expr, ast.IfExp):
-            _visit_active_expr(expr.test)
-            _visit_passive_value(expr.body, bound_targets)
-            _visit_passive_value(expr.orelse, bound_targets)
+            _visit_active_expr(expr.test, cur_sid)
+            _visit_passive_value(expr.body, bound_targets, cur_sid)
+            _visit_passive_value(expr.orelse, bound_targets, cur_sid)
             return
-        _visit_active_expr(expr)
+        _visit_active_expr(expr, cur_sid)
 
-    def _visit_deferred_eager_parts(node: ast.Lambda | ast.GeneratorExp) -> None:
+    def _visit_deferred_eager_parts(
+        node: ast.Lambda | ast.GeneratorExp, enclosing_sid: int
+    ) -> None:
         if isinstance(node, ast.Lambda):
             for d in node.args.defaults:
-                _visit_active_expr(d)
+                _visit_active_expr(d, enclosing_sid)
             for d in node.args.kw_defaults:
                 if d is not None:
-                    _visit_active_expr(d)
+                    _visit_active_expr(d, enclosing_sid)
         elif node.generators:
-            # GeneratorExp's outermost iterable evaluates eagerly on creation.
-            _visit_active_expr(node.generators[0].iter)
+            # GeneratorExp's outermost iterable evaluates eagerly in the enclosing scope.
+            _visit_active_expr(node.generators[0].iter, enclosing_sid)
 
-    def _visit_deferred_body(node: ast.Lambda | ast.GeneratorExp) -> None:
+    def _visit_deferred_body(
+        node: ast.Lambda | ast.GeneratorExp, enclosing_sid: int
+    ) -> None:
+        inner_sid = _child_scope(node, enclosing_sid)
         if isinstance(node, ast.Lambda):
-            _visit_active_expr(node.body)
+            _visit_active_expr(node.body, inner_sid)
         else:
             for gi, gen in enumerate(node.generators):
                 if gi > 0:
-                    _visit_active_expr(gen.iter)
+                    _visit_active_expr(gen.iter, inner_sid)
+                _visit_active_expr(gen.target, inner_sid)
                 for cond in gen.ifs:
-                    _visit_active_expr(cond)
-            _visit_active_expr(node.elt)
+                    _visit_active_expr(cond, inner_sid)
+            _visit_active_expr(node.elt, inner_sid)
 
-    def _visit_active_expr(node: ast.AST) -> None:
-        stack: list[ast.AST] = [node]
+    def _visit_nested_def_or_class_header(
+        stmt: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef,
+        cur_sid: int,
+        *,
+        walk_deferred_bodies: bool = False,
+    ) -> None:
+        for dec in stmt.decorator_list:
+            _visit_active_expr(dec, cur_sid, walk_deferred_bodies=walk_deferred_bodies)
+        if isinstance(stmt, ast.ClassDef):
+            for base in stmt.bases:
+                _visit_active_expr(base, cur_sid, walk_deferred_bodies=walk_deferred_bodies)
+            for kw in stmt.keywords:
+                _visit_active_expr(kw.value, cur_sid, walk_deferred_bodies=walk_deferred_bodies)
+        else:
+            for default in stmt.args.defaults:
+                _visit_active_expr(default, cur_sid, walk_deferred_bodies=walk_deferred_bodies)
+            for kw_default in stmt.args.kw_defaults:
+                if kw_default is not None:
+                    _visit_active_expr(kw_default, cur_sid, walk_deferred_bodies=walk_deferred_bodies)
+
+    def _visit_active_expr(
+        node: ast.AST, scope_id: int, *, walk_deferred_bodies: bool = False
+    ) -> None:
+        stack: list[tuple[ast.AST, int]] = [(node, scope_id)]
         while stack:
-            cur = stack.pop()
+            cur, cur_sid = stack.pop()
             if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                if walk_deferred_bodies:
+                    _visit_nested_def_or_class_header(cur, cur_sid, walk_deferred_bodies=True)
+                    inner_sid = _child_scope(cur, cur_sid)
+                    for body_stmt in cur.body:
+                        stack.append((body_stmt, inner_sid))
+                continue
+            if isinstance(cur, (ast.ListComp, ast.SetComp, ast.DictComp)):
+                comp_sid = _child_scope(cur, cur_sid)
+                for gi, gen in enumerate(cur.generators):
+                    stack.append((gen.iter, cur_sid if gi == 0 else comp_sid))
+                    stack.append((gen.target, comp_sid))
+                    for cond in gen.ifs:
+                        stack.append((cond, comp_sid))
+                if isinstance(cur, ast.DictComp):
+                    stack.append((cur.key, comp_sid))
+                    stack.append((cur.value, comp_sid))
+                else:
+                    stack.append((cur.elt, comp_sid))
                 continue
             if isinstance(cur, (ast.Lambda, ast.GeneratorExp)):
-                nid = id(cur)
-                deferred_nodes[nid] = cur
-                activated_ids.add(nid)
-                _visit_deferred_eager_parts(cur)
+                if walk_deferred_bodies:
+                    inner_sid = _child_scope(cur, cur_sid)
+                    if isinstance(cur, ast.Lambda):
+                        for d in cur.args.defaults:
+                            stack.append((d, cur_sid))
+                        for d in cur.args.kw_defaults:
+                            if d is not None:
+                                stack.append((d, cur_sid))
+                        stack.append((cur.body, inner_sid))
+                    else:
+                        for gi, gen in enumerate(cur.generators):
+                            stack.append((gen.iter, cur_sid if gi == 0 else inner_sid))
+                            stack.append((gen.target, inner_sid))
+                            for cond in gen.ifs:
+                                stack.append((cond, inner_sid))
+                        stack.append((cur.elt, inner_sid))
+                else:
+                    nid = id(cur)
+                    deferred_nodes[nid] = (cur, cur_sid)
+                    activated_ids.add(nid)
+                    _visit_deferred_eager_parts(cur, cur_sid)
                 continue
             if isinstance(cur, ast.Name) and isinstance(cur.ctx, ast.Load):
-                activated_vars.add(cur.id)
+                bkey = _binding_key(cur.id, cur_sid)
+                if bkey is not None:
+                    activated_vars.add(bkey)
                 continue
             if isinstance(cur, ast.NamedExpr):
-                if cur.target.id in non_local_names:
-                    _visit_active_expr(cur.value)
-                else:
-                    # The NamedExpr result itself sits inside an active expression context.
-                    _visit_active_expr(cur.value)
-                    activated_vars.add(cur.target.id)
+                stack.append((cur.value, cur_sid))
                 continue
-            stack.extend(ast.iter_child_nodes(cur))
+            for field_name, field_val in ast.iter_fields(cur):
+                if field_name in ("annotation", "returns"):
+                    continue
+                if isinstance(field_val, ast.AST):
+                    stack.append((field_val, cur_sid))
+                elif isinstance(field_val, list):
+                    for item in field_val:
+                        if isinstance(item, ast.AST):
+                            stack.append((item, cur_sid))
 
-    def _visit_stmts(stmts: list[ast.stmt]) -> None:
+    def _visit_stmts(stmts: list[ast.stmt], cur_sid: int) -> None:
         for stmt in stmts:
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 # Decorators, default arguments, and class headers evaluate eagerly;
                 # outer locals read inside a nested def/class body may be captured and invoked.
-                for dec in stmt.decorator_list:
-                    _visit_active_expr(dec)
-                if isinstance(stmt, ast.ClassDef):
-                    for base in stmt.bases:
-                        _visit_active_expr(base)
-                    for kw in stmt.keywords:
-                        _visit_active_expr(kw.value)
-                else:
-                    for default in stmt.args.defaults:
-                        _visit_active_expr(default)
-                    for kw_default in stmt.args.kw_defaults:
-                        if kw_default is not None:
-                            _visit_active_expr(kw_default)
+                _visit_nested_def_or_class_header(stmt, cur_sid)
+                inner_sid = _child_scope(stmt, cur_sid)
                 for body_stmt in stmt.body:
-                    for sub in ast.walk(body_stmt):
-                        if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load):
-                            activated_vars.add(sub.id)
+                    _visit_active_expr(body_stmt, inner_sid, walk_deferred_bodies=True)
                 continue
             if isinstance(stmt, ast.Expr):
-                _visit_passive_value(stmt.value, ())
+                _visit_passive_value(stmt.value, (), cur_sid)
                 continue
             if isinstance(stmt, ast.Return):
                 if stmt.value is not None:
-                    _visit_passive_value(stmt.value, ())
+                    _visit_passive_value(stmt.value, (), cur_sid)
                 continue
             if isinstance(stmt, ast.Assign):
                 if all(
                     isinstance(t, ast.Name) and t.id not in non_local_names
                     for t in stmt.targets
                 ):
-                    tnames = tuple(t.id for t in stmt.targets if isinstance(t, ast.Name))
-                    _visit_passive_value(stmt.value, tnames)
+                    tkeys = tuple(
+                        (fn_scope_id, t.id) for t in stmt.targets if isinstance(t, ast.Name)
+                    )
+                    _visit_passive_value(stmt.value, tkeys, cur_sid)
                 else:
                     for t in stmt.targets:
-                        _visit_active_expr(t)
-                    _visit_active_expr(stmt.value)
+                        _visit_active_expr(t, cur_sid)
+                    _visit_active_expr(stmt.value, cur_sid)
                 continue
             if isinstance(stmt, ast.AnnAssign):
                 if stmt.value is not None:
                     if isinstance(stmt.target, ast.Name) and stmt.target.id not in non_local_names:
-                        _visit_passive_value(stmt.value, (stmt.target.id,))
+                        _visit_passive_value(stmt.value, ((fn_scope_id, stmt.target.id),), cur_sid)
                     else:
-                        _visit_active_expr(stmt.target)
-                        _visit_active_expr(stmt.value)
+                        _visit_active_expr(stmt.target, cur_sid)
+                        _visit_active_expr(stmt.value, cur_sid)
                 continue
             for field_name, field_val in ast.iter_fields(stmt):
                 if isinstance(field_val, list):
@@ -368,21 +452,21 @@ def _find_activated_deferred_ids(
                             sub_stmts.append(item)
                         elif isinstance(item, ast.ExceptHandler):
                             if item.type is not None:
-                                _visit_active_expr(item.type)
-                            _visit_stmts(item.body)
+                                _visit_active_expr(item.type, cur_sid)
+                            _visit_stmts(item.body, cur_sid)
                         elif isinstance(item, ast.match_case):
                             if item.guard is not None:
-                                _visit_active_expr(item.guard)
-                            _visit_stmts(item.body)
+                                _visit_active_expr(item.guard, cur_sid)
+                            _visit_stmts(item.body, cur_sid)
                         elif isinstance(item, ast.AST):
-                            _visit_active_expr(item)
+                            _visit_active_expr(item, cur_sid)
                     if sub_stmts:
-                        _visit_stmts(sub_stmts)
+                        _visit_stmts(sub_stmts, cur_sid)
                 elif isinstance(field_val, ast.AST):
                     if field_name != "annotation":
-                        _visit_active_expr(field_val)
+                        _visit_active_expr(field_val, cur_sid)
 
-    _visit_stmts(body)
+    _visit_stmts(body, fn_scope_id)
 
     # Fixed-point closure over local variable aliases and activated deferred bodies.
     changed = True
@@ -402,7 +486,8 @@ def _find_activated_deferred_ids(
                     changed = True
         for nid in list(activated_ids - scanned_deferred_bodies):
             scanned_deferred_bodies.add(nid)
-            _visit_deferred_body(deferred_nodes[nid])
+            dnode, d_enclosing_sid = deferred_nodes[nid]
+            _visit_deferred_body(dnode, d_enclosing_sid)
             changed = True
 
     return activated_ids

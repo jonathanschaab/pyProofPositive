@@ -250,7 +250,6 @@ class list:
     @no_io
     @terminates
     @no_raise(allowed=(ValueError,))
-    @complexity(O("n"))
     def remove(self, item: object, /) -> None: ...
 
     @impure
@@ -283,13 +282,11 @@ class list:
     @pure
     @terminates
     @no_raise
-    @complexity(O("n"))
     def count(self, item: object, /) -> int: ...
 
     @pure
     @terminates
     @no_raise(allowed=(ValueError,))
-    @complexity(O("n"))
     def index(self, item: object, start: int = 0, stop: int = 9223372036854775807, /) -> int: ...
 
 

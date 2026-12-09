@@ -3322,3 +3322,625 @@ def test_memory_backend_binds_str_object_keyword_and_rejects_update_kw_unpack(
 ) -> None:
     res = find_check(analyze_source(src), "max_memory", function="f")
     assert res.outcome is expected_outcome
+
+
+@pytest.mark.parametrize(
+    "canonical",
+    ["list.count", "list.index", "list.remove"],
+    ids=["list_count", "list_index", "list_remove"],
+)
+def test_list_search_stubs_omit_unconditional_linear_complexity(canonical: str) -> None:
+    from guarantees.specs import GuaranteeKind
+
+    entry = StubRegistry.load().lookup(canonical)
+    assert entry is not None
+    assert entry.get(GuaranteeKind.COMPLEXITY) == ()
+
+
+@pytest.mark.parametrize(
+    ("src", "expected_outcome"),
+    [
+        (
+            """
+from guarantees import O, complexity
+
+@complexity(O("n"))
+def f(xs: list[int], x: int) -> int:
+    return xs.count(x)
+""",
+            Outcome.VERIFIED,
+        ),
+        (
+            """
+from guarantees import O, complexity
+
+@complexity(O("n"))
+def f(xs: list[int], x: int) -> int:
+    return xs.index(x, 0, 5)
+""",
+            Outcome.VERIFIED,
+        ),
+        (
+            """
+from guarantees import O, complexity
+
+@complexity(O("n"))
+def f(xs: list[int], x: int) -> None:
+    xs.remove(x)
+""",
+            Outcome.VERIFIED,
+        ),
+        (
+            """
+from guarantees import O, complexity
+
+@complexity(O("n"))
+def f(xs: list[int], x: int) -> bool:
+    return x in xs
+""",
+            Outcome.VERIFIED,
+        ),
+        (
+            """
+from guarantees import O, complexity
+
+@complexity(O("xs"))
+def f(xs: list[int], target: list[list[int]]) -> int:
+    return xs.count(target)
+""",
+            Outcome.VERIFIED,
+        ),
+        (
+            """
+from guarantees import O, complexity
+
+@complexity(O("n"))
+def f(rows: list[list[int]]) -> int:
+    return rows.count([1, 2])
+""",
+            Outcome.VERIFIED,
+        ),
+        (
+            """
+from guarantees import O, complexity
+
+@complexity(O("n"))
+def f(rows: list[list[int]]) -> None:
+    rows.remove(1)
+""",
+            Outcome.VERIFIED,
+        ),
+        (
+            """
+from guarantees import O, complexity
+
+@complexity(O("n"))
+def f(rows: list[str]) -> int:
+    return rows.count("ok")
+""",
+            Outcome.VERIFIED,
+        ),
+        (
+            """
+from guarantees import O, complexity
+
+@complexity(O("n"))
+def f(text: str) -> bool:
+    return "ab" in text
+""",
+            Outcome.VERIFIED,
+        ),
+        (
+            """
+from guarantees import O, complexity
+
+@complexity(O("1"))
+def f(c: str) -> bool:
+    return c in "aeiou"
+""",
+            Outcome.VERIFIED,
+        ),
+        (
+            """
+from guarantees import O, complexity
+
+@complexity(O("rows"))
+def f(rows: list[list[int]], target: list[int]) -> int:
+    return rows.count(target)
+""",
+            Outcome.INCONCLUSIVE,
+        ),
+        (
+            """
+from guarantees import O, complexity
+
+@complexity(O("rows * target"))
+def f(rows: list[list[int]], target: list[int]) -> int:
+    return rows.count(target)
+""",
+            Outcome.VERIFIED,
+        ),
+        (
+            """
+from guarantees import O, complexity
+
+@complexity(O("rows"))
+def f(rows: list[list[int]], target: list[int]) -> int:
+    return rows.index(target)
+""",
+            Outcome.INCONCLUSIVE,
+        ),
+        (
+            """
+from guarantees import O, complexity
+
+@complexity(O("rows * target"))
+def f(rows: list[list[int]], target: list[int]) -> int:
+    return rows.index(target)
+""",
+            Outcome.VERIFIED,
+        ),
+        (
+            """
+from guarantees import O, complexity
+
+@complexity(O("rows"))
+def f(rows: list[list[int]], target: list[int]) -> None:
+    rows.remove(target)
+""",
+            Outcome.INCONCLUSIVE,
+        ),
+        (
+            """
+from guarantees import O, complexity
+
+@complexity(O("rows * target"))
+def f(rows: list[list[int]], target: list[int]) -> None:
+    rows.remove(target)
+""",
+            Outcome.VERIFIED,
+        ),
+        (
+            """
+from guarantees import O, complexity
+
+@complexity(O("rows"))
+def f(rows: list[str], target: str) -> int:
+    return rows.count(target)
+""",
+            Outcome.INCONCLUSIVE,
+        ),
+        (
+            """
+from guarantees import O, complexity
+
+@complexity(O("rows * target"))
+def f(rows: list[str], target: str) -> int:
+    return rows.count(target)
+""",
+            Outcome.VERIFIED,
+        ),
+        (
+            """
+from guarantees import O, complexity
+
+@complexity(O("rows"))
+def f(rows: list[list[int]], target: list[int]) -> bool:
+    return target in rows
+""",
+            Outcome.INCONCLUSIVE,
+        ),
+        (
+            """
+from guarantees import O, complexity
+
+@complexity(O("rows * target"))
+def f(rows: list[list[int]], target: list[int]) -> bool:
+    return target in rows
+""",
+            Outcome.VERIFIED,
+        ),
+        (
+            """
+from guarantees import O, complexity
+
+@complexity(O("text"))
+def f(sub: str, text: str) -> bool:
+    return sub in text
+""",
+            Outcome.INCONCLUSIVE,
+        ),
+        (
+            """
+from guarantees import O, complexity
+
+@complexity(O("sub * text"))
+def f(sub: str, text: str) -> bool:
+    return sub in text
+""",
+            Outcome.VERIFIED,
+        ),
+        (
+            """
+from guarantees import O, complexity
+
+@complexity(O("rows"))
+def f(rows: list[list[int]], n: int) -> int:
+    return rows.count([0] * n)
+""",
+            Outcome.INCONCLUSIVE,
+        ),
+        (
+            """
+from guarantees import O, complexity
+
+@complexity(O("rows * n"))
+def f(rows: list[list[int]], n: int) -> int:
+    return rows.count([0] * n)
+""",
+            Outcome.VERIFIED,
+        ),
+        (
+            """
+from guarantees import O, complexity
+
+@complexity(O("n"))
+def f(rows: list[list[int]]) -> int:
+    return rows.count(rows[0])
+""",
+            Outcome.INCONCLUSIVE,
+        ),
+        (
+            """
+from guarantees import O, complexity
+
+@complexity(O("n^2"))
+def f(rows: list[list[int]]) -> int:
+    return rows.count(rows[0])
+""",
+            Outcome.INCONCLUSIVE,
+        ),
+        (
+            """
+from guarantees import O, complexity
+
+@complexity(O("n"))
+def f(rows: list[list[int]]) -> int:
+    return rows.index(rows[0])
+""",
+            Outcome.INCONCLUSIVE,
+        ),
+        (
+            """
+from guarantees import O, complexity
+
+@complexity(O("n"))
+def f(rows: list[list[int]]) -> None:
+    rows.remove(rows[0])
+""",
+            Outcome.INCONCLUSIVE,
+        ),
+        (
+            """
+from guarantees import O, complexity
+
+@complexity(O("n"))
+def f(rows: list[list[int]]) -> bool:
+    return rows[0] in rows
+""",
+            Outcome.INCONCLUSIVE,
+        ),
+        (
+            """
+from guarantees import O, complexity
+
+@complexity(O("rows * target"))
+def f(rows: list[list[list[int]]], target: list[list[int]]) -> int:
+    return rows.count(target)
+""",
+            Outcome.INCONCLUSIVE,
+        ),
+        (
+            """
+from guarantees import O, complexity
+
+@complexity(O("rows * target"))
+def f(rows: list[list[str]], target: list[str]) -> int:
+    return rows.index(target)
+""",
+            Outcome.INCONCLUSIVE,
+        ),
+        (
+            """
+from guarantees import O, complexity
+
+@complexity(O("rows"))
+def f(rows: list[object], target: object) -> None:
+    rows.remove(target)
+""",
+            Outcome.INCONCLUSIVE,
+        ),
+        (
+            """
+from guarantees import O, complexity
+
+@complexity(O("rows^2"))
+def f(x: list[int], y: int, rows: list[list[list[int]]]) -> list[int]:
+    return [x.count(y) for x in rows for y in x]
+""",
+            Outcome.INCONCLUSIVE,
+        ),
+        (
+            """
+from guarantees import O, complexity
+
+@complexity(O("n"))
+def f(xs: list[int]) -> int:
+    return xs.count(item=1)
+""",
+            Outcome.INCONCLUSIVE,
+        ),
+        (
+            """
+from guarantees import O, complexity
+
+@complexity(O("n"))
+def f(xs: list[int]) -> int:
+    return xs.index(1, 0, 1, 2)
+""",
+            Outcome.INCONCLUSIVE,
+        ),
+    ],
+    ids=[
+        "count_scalar_list_On",
+        "index_scalar_list_with_bounds_On",
+        "remove_scalar_list_On",
+        "in_scalar_list_On",
+        "count_scalar_recv_nested_target_On",
+        "count_nested_recv_const_literal_On",
+        "remove_nested_recv_scalar_literal_On",
+        "count_str_list_const_literal_On",
+        "in_str_const_needle_On",
+        "in_const_str_haystack_O1",
+        "count_nested_flat_target_not_linear",
+        "count_nested_flat_target_bilinear",
+        "index_nested_flat_target_not_linear",
+        "index_nested_flat_target_bilinear",
+        "remove_nested_flat_target_not_linear",
+        "remove_nested_flat_target_bilinear",
+        "count_str_list_dynamic_target_not_linear",
+        "count_str_list_dynamic_target_bilinear",
+        "in_nested_flat_target_not_linear",
+        "in_nested_flat_target_bilinear",
+        "in_str_dynamic_substring_not_linear",
+        "in_str_dynamic_substring_bilinear",
+        "count_repeated_flat_list_not_linear",
+        "count_repeated_flat_list_bilinear",
+        "count_unsized_inner_row_not_linear",
+        "count_unsized_inner_row_not_quadratic",
+        "index_unsized_inner_row_inconclusive",
+        "remove_unsized_inner_row_inconclusive",
+        "in_unsized_inner_row_inconclusive",
+        "count_deeply_nested_inconclusive",
+        "index_list_of_str_lists_inconclusive",
+        "remove_object_list_inconclusive",
+        "count_shadowed_comp_vars_inconclusive",
+        "count_unexpected_kwarg_inconclusive",
+        "index_too_many_args_inconclusive",
+    ],
+)
+def test_list_search_and_membership_account_for_element_comparison_cost(
+    src: str, expected_outcome: Outcome
+) -> None:
+    res = find_check(analyze_source(src), "complexity", function="f")
+    assert res.outcome is expected_outcome
+
+
+@pytest.mark.parametrize(
+    ("src", "expected_cost", "expected_unknown"),
+    [
+        ("def f(xs: list[int], x: int) -> int:\n    return xs.count(x)\n", "n", False),
+        ("def f(rows: list[list[int]]) -> int:\n    return rows.count([1, 2])\n", "n", False),
+        (
+            "def f(rows: list[list[int]], target: list[int]) -> int:\n    return rows.count(target)\n",
+            "n^2",
+            False,
+        ),
+        (
+            "def f(rows: list[list[int]], target: list[int]) -> int:\n    return rows.index(target)\n",
+            "n^2",
+            False,
+        ),
+        (
+            "def f(rows: list[list[int]], target: list[int]) -> None:\n    rows.remove(target)\n",
+            "n^2",
+            False,
+        ),
+        ("def f(rows: list[list[int]]) -> int:\n    return rows.count(rows[0])\n", "unknown", True),
+        (
+            "def f(rows: list[list[list[int]]], target: list[list[int]]) -> int:\n    return rows.count(target)\n",
+            "unknown",
+            True,
+        ),
+        (
+            "def f(rows: list[list[int]], target: list[int]) -> bool:\n    return target in rows\n",
+            "n^2",
+            False,
+        ),
+        ("def f(rows: list[list[int]]) -> bool:\n    return rows[0] in rows\n", "unknown", True),
+        ("def f(sub: str, text: str) -> bool:\n    return sub in text\n", "n^2", False),
+        ('def f(c: str) -> bool:\n    return c in "aeiou"\n', "1", False),
+    ],
+    ids=[
+        "count_scalar_linear",
+        "count_const_literal_linear",
+        "count_flat_list_quadratic_tick",
+        "index_flat_list_quadratic_tick",
+        "remove_flat_list_quadratic_tick",
+        "count_unsized_subscript_unknown",
+        "count_deeply_nested_unknown",
+        "in_flat_list_quadratic_tick",
+        "in_unsized_subscript_unknown",
+        "in_dynamic_substring_quadratic_tick",
+        "in_const_str_constant_tick",
+    ],
+)
+def test_lowering_ghost_ticks_reflect_list_search_element_comparison_cost(
+    src: str, expected_cost: str, expected_unknown: bool
+) -> None:
+    mod = parse_source(src)
+    cfg = lower_to_ssa(mod.functions[0], mod)
+    ticks = list(cfg.all_ghost_ticks())
+    assert len(ticks) == 2
+    op_tick = ticks[-1]
+    assert op_tick.cost_expr == expected_cost
+    assert op_tick.is_unknown is expected_unknown
+
+
+@pytest.mark.parametrize(
+    ("body", "check_terminates"),
+    [
+        ("closure = lambda: f(x)\n    values = [closure for closure in (1,)]\n    return x", True),
+        ("closure = lambda: f(x)\n    values = {closure for closure in (1,)}\n    return x", True),
+        ("closure = lambda: f(x)\n    values = {closure: 1 for closure in (1,)}\n    return x", True),
+        (
+            "closure = lambda: f(x)\n    g = (closure for closure in (1,))\n    _ = sum(g)\n    return x",
+            False,
+        ),
+        (
+            "a = lambda: f(x)\n    b = a\n    values = [b for b in (1,)]\n    return x",
+            True,
+        ),
+        ("closure = lambda: f(x)\n    _ = (lambda closure: closure)(1)\n    return x", False),
+        (
+            "closure = lambda: f(x)\n    def inner(closure: int) -> int:\n        return closure\n    return inner(1)",
+            False,
+        ),
+        (
+            "closure = lambda: f(x)\n    def inner() -> int:\n        closure = 1\n        return closure\n    return inner()",
+            False,
+        ),
+        (
+            "closure = lambda: f(x)\n    def inner() -> object:\n        global closure\n        def deeper() -> object:\n            return closure\n        return deeper()\n    return x",
+            False,
+        ),
+        (
+            "closure = lambda: f(x)\n    class C:\n        closure = 1\n        y = closure\n    return x",
+            False,
+        ),
+        (
+            "closure = lambda: f(x)\n    values = [(closure := 1) for _ in (1,)]\n    return x",
+            False,
+        ),
+    ],
+    ids=[
+        "listcomp_target_shadows_lambda",
+        "setcomp_target_shadows_lambda",
+        "dictcomp_target_shadows_lambda",
+        "consumed_genexpr_target_shadows_lambda",
+        "listcomp_target_shadows_alias",
+        "inner_lambda_param_shadows_lambda",
+        "nested_def_param_shadows_lambda",
+        "nested_def_local_shadows_lambda",
+        "intermediate_global_decl_blocks_outer_lambda",
+        "class_body_attr_shadows_lambda",
+        "walrus_overwrite_without_load",
+    ],
+)
+def test_callgraph_lexical_binding_isolates_shadowed_deferred_names(
+    body: str, check_terminates: bool
+) -> None:
+    src = f"""
+from guarantees import terminates
+
+@terminates
+def f(x: int) -> int:
+    {body}
+"""
+    mod = parse_source(src)
+    cg = CallGraph.build([mod])
+    fn = next(fn for fn in mod.functions if fn.qualname == "f")
+    key = cg.key_for_function(fn)
+    assert cg.is_recursive(key) is False
+    assert all(s.callee_key != key for s in cg.call_sites(key))
+    assert any(s.callee_key == key and s.is_deferred for s in cg.deferred_call_sites(key))
+    if check_terminates:
+        res = find_check(analyze_source(src), "terminates", function="f")
+        assert res.outcome is Outcome.VERIFIED
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "closure = lambda: f(x)\n    values = [closure for closure in (closure,)]\n    return x",
+        "closure = lambda: f(x)\n    values = [closure for _ in (1,)]\n    return x",
+        "closure = lambda: f(x)\n    _ = (lambda closure=closure: closure)()\n    return x",
+        "closure = lambda: f(x)\n    def inner() -> int:\n        nonlocal closure\n        return closure()\n    return inner()",
+        "closure = lambda: f(x)\n    class C:\n        closure = 1\n        def m(self) -> int:\n            return closure()\n    return x",
+        "closure = lambda: f(x)\n    class C:\n        global closure\n        def m(self) -> int:\n            return closure()\n    return x",
+        "closure = lambda: f(x)\n    class C:\n        y = closure()\n    return x",
+        "closure = lambda: f(x)\n    values = [(alias := closure) for _ in (1,)]\n    return x",
+    ],
+    ids=[
+        "listcomp_outer_iter_reads_outer_despite_same_target_name",
+        "listcomp_elt_captures_outer_lambda",
+        "lambda_default_reads_outer_despite_same_param_name",
+        "nested_def_nonlocal_captures_outer_lambda",
+        "class_method_skips_class_attr_and_captures_outer",
+        "class_method_skips_class_global_and_captures_outer",
+        "class_body_captures_outer_lambda",
+        "walrus_rhs_loads_outer_lambda",
+    ],
+)
+def test_callgraph_lexical_binding_still_activates_real_enclosing_reads(body: str) -> None:
+    src = f"""
+def f(x: int) -> int:
+    {body}
+"""
+    mod = parse_source(src)
+    cg = CallGraph.build([mod])
+    fn = next(fn for fn in mod.functions if fn.qualname == "f")
+    key = cg.key_for_function(fn)
+    assert cg.is_recursive(key) is True
+    assert any(s.callee_key == key and not s.is_deferred for s in cg.call_sites(key))
+
+
+def test_ir_interpreter_rejects_nested_list_count_under_track_bigo() -> None:
+    from guarantees.analyzer.backends.ir_interpreter import (
+        InterpreterUnsupportedError,
+        run_safe_sample,
+    )
+    from guarantees.complexity import O
+
+    nested_src = """
+def f(rows: list[list[list[int]]], target: list[list[int]]) -> int:
+    return rows.count(target)
+"""
+    nested_mod = parse_source(nested_src)
+    nested_cg = CallGraph.build([nested_mod])
+    stubs = StubRegistry.load()
+    with pytest.raises(InterpreterUnsupportedError, match="nested element comparison"):
+        run_safe_sample(
+            nested_mod.functions[0],
+            nested_mod,
+            {"rows": [[[1, 2]]], "target": [[1, 2]]},
+            {"rows": "rows", "target": "target"},
+            nested_cg,
+            stubs,
+        )
+
+    flat_src = """
+def f(rows: list[list[int]], target: list[int]) -> int:
+    return rows.count(target)
+"""
+    flat_mod = parse_source(flat_src)
+    flat_cg = CallGraph.build([flat_mod])
+    trace = run_safe_sample(
+        flat_mod.functions[0],
+        flat_mod,
+        {"rows": [[1, 2, 3], [4, 5, 6]], "target": [1, 2, 3]},
+        {"rows": "rows", "target": "target"},
+        flat_cg,
+        stubs,
+    )
+    assert trace.executed_complexity == O("rows * target")

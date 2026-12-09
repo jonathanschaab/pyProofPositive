@@ -3,12 +3,30 @@
 from __future__ import annotations
 
 import ast
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence, Set as AbstractSet
 from dataclasses import dataclass
 from enum import Enum
 from types import MappingProxyType
+from typing import TYPE_CHECKING
 
+from guarantees.analyzer.types import (
+    BoolType,
+    BytesType,
+    EmptyListType,
+    FloatType,
+    IntType,
+    ListType,
+    NoneType,
+    OptionalType,
+    SequenceType,
+    StaticType,
+    StrType,
+    TupleType,
+)
 from guarantees.complexity import BigO, O
+
+if TYPE_CHECKING:
+    from guarantees.analyzer.scope import ModuleScope
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,6 +106,7 @@ class PrimitiveCostSpec:
     - ``"self_strip_arg0"``: ``O(len(self))`` with no/``None`` ``chars``; ``O(len(self) + len(chars) + len(self) * len(chars))`` when explicit ``chars`` is supplied
     - ``"self_prefix_arg0"``: ``O(len(self))`` for a single string prefix/suffix; ``O(len(self) * len(arg0) + len(arg0))`` for a tuple of prefixes/suffixes
     - ``"self_times_arg1"``: product of receiver and second arg sizes (e.g. ``str.replace``)
+    - ``"self_elem_eq_arg0"``: linear search with element equality (``list.count``, ``list.index``, ``list.remove``): ``O(len(self))`` for constant-time comparable receiver elements or target, ``O(len(self) + len(self) * len(arg0))`` for flat scalar sequence/string/bytes targets, ``unknown`` otherwise
     - ``"pop_method"``: ``O(1)`` only for 0-arg ``pop()`` or literal ``pop(-1)``; ``O(n)`` on ``self`` otherwise
     - ``"unknown"``: data/callback-dependent bound that cannot be bounded statically without special handling
     """
@@ -158,6 +177,210 @@ def resolve_primitive_arg0(
     return Arg0Resolution(Arg0ResolutionStatus.UNRESOLVED)
 
 
+class ElemEqCostKind(Enum):
+    """Per-element equality comparison cost class for sequential container searches."""
+
+    CONST = "const"
+    LINEAR_ARG0 = "linear_arg0"
+    UNKNOWN = "unknown"
+
+
+def list_search_max_pos_args(canonical_name: str) -> int:
+    """Return the maximum positional argument count accepted by a list search method."""
+    return 3 if canonical_name.removeprefix("builtins.") == "list.index" else 1
+
+
+def is_scalar_eq_type(typ: StaticType) -> bool:
+    """Return True iff equality against values of ``typ`` is constant-time under the scalar model."""
+    if isinstance(typ, OptionalType):
+        return is_scalar_eq_type(typ.inner)
+    return isinstance(typ, (IntType, FloatType, BoolType, NoneType))
+
+
+def is_flat_scalar_seq_type(typ: StaticType) -> bool:
+    """Return True iff equality against values of ``typ`` is bounded by ``O(len(val))``."""
+    if isinstance(typ, OptionalType):
+        return is_flat_scalar_seq_type(typ.inner)
+    if isinstance(typ, (StrType, BytesType, EmptyListType)):
+        return True
+    if isinstance(typ, (ListType, SequenceType)):
+        return is_scalar_eq_type(typ.elem)
+    if isinstance(typ, TupleType):
+        return all(is_scalar_eq_type(e) for e in typ.elems)
+    return False
+
+
+def is_const_comparable_expr(
+    expr: ast.expr,
+    is_scalar_leaf: Callable[[ast.expr], bool],
+    depth: int = 0,
+) -> bool:
+    """Return True iff ``==`` against ``expr`` inspects at most a compile-time constant number of scalar atoms."""
+    if depth > 8:
+        return False
+    if isinstance(expr, ast.Constant):
+        return isinstance(expr.value, (int, float, bool, type(None), str, bytes))
+    if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+        return all(
+            not isinstance(e, ast.Starred) and is_const_comparable_expr(e, is_scalar_leaf, depth + 1)
+            for e in expr.elts
+        )
+    if isinstance(expr, ast.Dict):
+        return all(
+            k is not None
+            and is_const_comparable_expr(k, is_scalar_leaf, depth + 1)
+            and is_const_comparable_expr(v, is_scalar_leaf, depth + 1)
+            for k, v in zip(expr.keys, expr.values)
+        )
+    if isinstance(expr, ast.IfExp):
+        return is_const_comparable_expr(expr.body, is_scalar_leaf, depth + 1) and is_const_comparable_expr(
+            expr.orelse, is_scalar_leaf, depth + 1
+        )
+    return is_scalar_leaf(expr)
+
+
+def _unwrap_passthrough_seq_call(
+    expr: ast.Call, mod_scope: ModuleScope | None, sid: int
+) -> tuple[bool, ast.expr | None]:
+    """Return ``(is_range, inner_seq_expr)`` for pure sequence-preserving calls."""
+    if mod_scope is None:
+        return (False, None)
+    cref = mod_scope.resolve_call(expr.func, sid)
+    if cref.is_shadowed_builtin:
+        return (False, None)
+    if cref.canonical == "builtins.range":
+        return (True, None)
+    if cref.canonical in ("list.copy", "builtins.list.copy"):
+        is_unbound = False
+        if isinstance(expr.func, ast.Attribute) and isinstance(expr.func.value, ast.Name):
+            nref = mod_scope.resolve_name(expr.func.value.id, sid)
+            is_unbound = (not nref.is_shadowed_builtin) and nref.canonical == "builtins.list"
+        sub = (
+            expr.args[0]
+            if (is_unbound and expr.args)
+            else (expr.func.value if isinstance(expr.func, ast.Attribute) else None)
+        )
+        if sub is not None and not isinstance(sub, ast.Starred):
+            return (False, sub)
+    if (
+        cref.canonical in ("builtins.list", "builtins.tuple", "builtins.sorted", "builtins.reversed")
+        and len(expr.args) == 1
+        and not isinstance(expr.args[0], ast.Starred)
+        and not any(kw.arg is None or kw.arg == "key" for kw in expr.keywords)
+    ):
+        return (False, expr.args[0])
+    return (False, None)
+
+
+def classify_elem_eq_cost(
+    recv_expr: ast.expr,
+    item_expr: ast.expr,
+    *,
+    is_substring: bool,
+    fn_scope_id: int,
+    cur_scope_id: int,
+    mod_scope: ModuleScope | None,
+    param_types: Mapping[str, StaticType],
+    modified_vars: AbstractSet[str],
+    expr_is_scalar: Callable[[ast.expr, int], bool],
+    expr_is_int: Callable[[ast.expr, int], bool],
+    expr_is_char_seq: Callable[[ast.expr, int], bool],
+) -> ElemEqCostKind:
+    """Single source of truth classifying per-element equality cost for sequential searches.
+
+    Shared by static complexity inference and Stage 3 ghost-tick lowering so both
+    passes agree on constant-comparable searches, flat-sequence linear-element
+    searches, and fail-closed unknown comparisons.
+    """
+
+    def _in_fn_scope(name: str, sid: int) -> bool:
+        if mod_scope is None or sid not in mod_scope.scopes:
+            return True
+        return mod_scope.resolve_binding_scope(name, sid) == fn_scope_id
+
+    def _unshadowed_param_type(name: str, sid: int) -> StaticType | None:
+        if name in modified_vars or not _in_fn_scope(name, sid):
+            return None
+        return param_types.get(name)
+
+    def _is_scalar_leaf(e: ast.expr, sid: int = cur_scope_id) -> bool:
+        if isinstance(e, ast.Constant):
+            return isinstance(e.value, (int, float, bool, type(None)))
+        if isinstance(e, ast.Name):
+            pt = _unshadowed_param_type(e.id, sid)
+            if pt is not None and is_scalar_eq_type(pt):
+                return True
+            return _in_fn_scope(e.id, sid) and expr_is_scalar(e, sid)
+        return expr_is_scalar(e, sid)
+
+    def _container_has_const_elems(e: ast.expr, sid: int, depth: int = 0) -> bool:
+        if depth > 6:
+            return False
+        if not isinstance(e, ast.Name) and is_const_comparable_expr(
+            e, lambda x: _is_scalar_leaf(x, sid)
+        ):
+            return True
+        if isinstance(e, ast.Name):
+            pt = _unshadowed_param_type(e.id, sid)
+            if pt is None:
+                return False
+            inner = pt.inner if isinstance(pt, OptionalType) else pt
+            if isinstance(inner, (StrType, BytesType)):
+                return False
+            return is_flat_scalar_seq_type(pt)
+        if isinstance(e, ast.Subscript) and isinstance(e.slice, ast.Slice):
+            return _container_has_const_elems(e.value, sid, depth + 1)
+        if isinstance(e, ast.BinOp) and isinstance(e.op, ast.Mult):
+            if expr_is_int(e.right, sid):
+                return _container_has_const_elems(e.left, sid, depth + 1)
+            if expr_is_int(e.left, sid):
+                return _container_has_const_elems(e.right, sid, depth + 1)
+            return False
+        if isinstance(e, (ast.List, ast.Tuple)):
+            return all(
+                not isinstance(el, ast.Starred)
+                and is_const_comparable_expr(el, lambda x: _is_scalar_leaf(x, sid))
+                for el in e.elts
+            )
+        if isinstance(e, ast.Call):
+            is_rng, sub = _unwrap_passthrough_seq_call(e, mod_scope, sid)
+            return is_rng or (sub is not None and _container_has_const_elems(sub, sid, depth + 1))
+        return False
+
+    def _is_flat_seq(e: ast.expr, sid: int, depth: int = 0) -> bool:
+        if depth > 6:
+            return False
+        if isinstance(e, ast.Name):
+            pt = _unshadowed_param_type(e.id, sid)
+            if pt is not None:
+                return is_flat_scalar_seq_type(pt)
+            return _in_fn_scope(e.id, sid) and expr_is_char_seq(e, sid)
+        if expr_is_char_seq(e, sid):
+            return True
+        if isinstance(e, ast.Subscript) and isinstance(e.slice, ast.Slice):
+            return _is_flat_seq(e.value, sid, depth + 1)
+        if isinstance(e, ast.BinOp) and isinstance(e.op, ast.Mult):
+            if expr_is_int(e.right, sid):
+                return _is_flat_seq(e.left, sid, depth + 1)
+            if expr_is_int(e.left, sid):
+                return _is_flat_seq(e.right, sid, depth + 1)
+            return False
+        if isinstance(e, (ast.List, ast.Tuple)):
+            return all(not isinstance(el, ast.Starred) and _is_scalar_leaf(el, sid) for el in e.elts)
+        if isinstance(e, ast.Call):
+            is_rng, sub = _unwrap_passthrough_seq_call(e, mod_scope, sid)
+            return is_rng or (sub is not None and _is_flat_seq(sub, sid, depth + 1))
+        return False
+
+    if is_const_comparable_expr(item_expr, _is_scalar_leaf):
+        return ElemEqCostKind.CONST
+    if not is_substring and _container_has_const_elems(recv_expr, cur_scope_id):
+        return ElemEqCostKind.CONST
+    if _is_flat_seq(item_expr, cur_scope_id):
+        return ElemEqCostKind.LINEAR_ARG0
+    return ElemEqCostKind.UNKNOWN
+
+
 PRIMITIVE_COST_SPECS: dict[str, PrimitiveCostSpec] = {
     "builtins.len": PrimitiveCostSpec(O("1"), "const"),
     "builtins.abs": PrimitiveCostSpec(O("1"), "const"),
@@ -199,10 +422,10 @@ PRIMITIVE_COST_SPECS: dict[str, PrimitiveCostSpec] = {
     "list.copy": PrimitiveCostSpec(O("n"), "self"),
     "list.extend": PrimitiveCostSpec(O("n"), "self_plus_arg0"),
     "list.insert": PrimitiveCostSpec(O("n"), "self"),
-    "list.remove": PrimitiveCostSpec(O("n"), "self"),
+    "list.remove": PrimitiveCostSpec(O("n"), "self_elem_eq_arg0"),
     "list.reverse": PrimitiveCostSpec(O("n"), "self"),
-    "list.count": PrimitiveCostSpec(O("n"), "self"),
-    "list.index": PrimitiveCostSpec(O("n"), "self"),
+    "list.count": PrimitiveCostSpec(O("n"), "self_elem_eq_arg0"),
+    "list.index": PrimitiveCostSpec(O("n"), "self_elem_eq_arg0"),
     "list.sort": PrimitiveCostSpec(O("n log n"), "self", frozenset({"key"})),
     # dict methods (expected O(1) lookup under randomized SipHash; inserts can trigger O(n) rehash)
     "dict.get": PrimitiveCostSpec(O("1"), "const"),

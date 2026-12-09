@@ -10,7 +10,11 @@ from types import MappingProxyType
 from guarantees.analyzer.cost_model import (
     DEFAULT_MEMORY_MODEL,
     Arg0ResolutionStatus,
+    ElemEqCostKind,
     MemoryModel,
+    classify_elem_eq_cost,
+    is_scalar_eq_type,
+    list_search_max_pos_args,
     lookup_primitive_cost_spec,
     resolve_primitive_arg0,
 )
@@ -1006,8 +1010,9 @@ class _SSABuilder:
                 )
             )
         elif isinstance(node, ast.Compare):
-            for op, comp in zip(node.ops, node.comparators):
+            for idx, (op, comp) in enumerate(zip(node.ops, node.comparators)):
                 if isinstance(op, (ast.In, ast.NotIn)):
+                    left_expr = node.left if idx == 0 else node.comparators[idx - 1]
                     ct = self._infer_expr_type(comp, env)
                     if isinstance(ct, (SetType, FrozenSetType, DictType, MappingType)):
                         bb.instrs.append(
@@ -1018,14 +1023,39 @@ class _SSABuilder:
                                 is_conditional=conditional,
                             )
                         )
-                    else:
+                    elif isinstance(comp, ast.Constant) and isinstance(comp.value, (str, bytes)):
                         bb.instrs.append(
                             GhostTick(
-                                cost_expr="n",
+                                cost_expr="1",
                                 units=1,
                                 location=self._loc(node),
-                                size_expr=comp,
                                 is_conditional=conditional,
+                            )
+                        )
+                    else:
+                        is_sub = isinstance(ct, (StrType, BytesType))
+                        eq_kind = self._classify_elem_eq_cost(
+                            comp, left_expr, env, scope_id, is_substring=is_sub
+                        )
+                        is_unsized_sub = (
+                            eq_kind is ElemEqCostKind.LINEAR_ARG0
+                            and isinstance(left_expr, ast.Subscript)
+                            and not isinstance(left_expr.slice, ast.Slice)
+                        )
+                        if eq_kind is ElemEqCostKind.CONST:
+                            tick_cost, tick_sz, tick_unk = "n", comp, False
+                        elif eq_kind is ElemEqCostKind.LINEAR_ARG0 and not is_unsized_sub:
+                            tick_cost, tick_sz, tick_unk = "n^2", comp, False
+                        else:
+                            tick_cost, tick_sz, tick_unk = "unknown", None, True
+                        bb.instrs.append(
+                            GhostTick(
+                                cost_expr=tick_cost,
+                                units=1,
+                                location=self._loc(node),
+                                size_expr=tick_sz,
+                                is_conditional=conditional,
+                                is_unknown=tick_unk,
                             )
                         )
         elif isinstance(node, ast.Call) and self.mod.scope is not None:
@@ -1062,6 +1092,47 @@ class _SSABuilder:
         ):
             return False
         return self._iter_has_numeric_elems(node.args[0], env, {}, scope_id, modified_vars)
+
+    def _classify_elem_eq_cost(
+        self,
+        recv_expr: ast.expr,
+        item_expr: ast.expr,
+        env: Mapping[str, SSAVar],
+        scope_id: int,
+        *,
+        is_substring: bool = False,
+    ) -> ElemEqCostKind:
+        modified_vars = collect_modified_vars(self.fn.node.body)
+
+        def _is_scalar(e: ast.expr, sid: int) -> bool:
+            if isinstance(e, ast.Name):
+                if e.id in modified_vars:
+                    return False
+                sv = env.get(e.id)
+                return sv is not None and is_scalar_eq_type(sv.typ)
+            return self._expr_is_numeric(e, env, {}, sid, modified_vars)
+
+        def _is_char_seq(e: ast.expr, _sid: int) -> bool:
+            if isinstance(e, ast.Name):
+                if e.id in modified_vars:
+                    return False
+                sv = env.get(e.id)
+                return sv is not None and isinstance(sv.typ, (StrType, BytesType))
+            return isinstance(self._infer_expr_type(e, env), (StrType, BytesType))
+
+        return classify_elem_eq_cost(
+            recv_expr,
+            item_expr,
+            is_substring=is_substring,
+            fn_scope_id=id(self.fn.node),
+            cur_scope_id=scope_id,
+            mod_scope=self.mod.scope,
+            param_types=self.param_types,
+            modified_vars=modified_vars,
+            expr_is_scalar=_is_scalar,
+            expr_is_int=lambda e, _sid: isinstance(self._infer_expr_type(e, env), IntType),
+            expr_is_char_seq=_is_char_seq,
+        )
 
     def _expr_is_numeric(
         self,
@@ -1336,6 +1407,24 @@ class _SSABuilder:
                     _emit_tick("unknown", is_unknown=True)
                 else:
                     _emit_tick(spec.bound.format_inner(), recv)
+            elif spec.size_source == "self_elem_eq_arg0":
+                max_pos = list_search_max_pos_args(canon)
+                if has_variadic or node.keywords or recv is None or not (1 <= len(pos_args) <= max_pos):
+                    _emit_tick("unknown", is_unknown=True)
+                else:
+                    target_expr = pos_args[0]
+                    eq_kind = self._classify_elem_eq_cost(recv, target_expr, env, scope_id)
+                    is_unsized_sub = (
+                        eq_kind is ElemEqCostKind.LINEAR_ARG0
+                        and isinstance(target_expr, ast.Subscript)
+                        and not isinstance(target_expr.slice, ast.Slice)
+                    )
+                    if eq_kind is ElemEqCostKind.CONST:
+                        _emit_tick("n", recv)
+                    elif eq_kind is ElemEqCostKind.LINEAR_ARG0 and not is_unsized_sub:
+                        _emit_tick("n^2", recv)
+                    else:
+                        _emit_tick("unknown", is_unknown=True)
             elif spec.size_source == "self":
                 if has_variadic or recv is None:
                     _emit_tick("unknown", is_unknown=True)

@@ -772,6 +772,17 @@ def _count_int_bits(val: int) -> int:
     return val.bit_length()
 
 
+def _flat_eq_cost_len(val: Any) -> int | None:
+    """Return ``0`` for scalar values, ``len(val)`` for flat scalar sequences, or ``None`` for nested values."""
+    if isinstance(val, (int, float, bool, type(None))):
+        return 0
+    if isinstance(val, (str, bytes, bytearray)):
+        return len(val)
+    if isinstance(val, (list, tuple)) and all(isinstance(e, (int, float, bool, type(None))) for e in val):
+        return len(val)
+    return None
+
+
 def _check_bigint_limit(val: int, label: str) -> None:
     if isinstance(val, int) and not isinstance(val, bool) and val.bit_length() > _MAX_INT_BITS:
         raise StepLimitExceededError(f"{label} exceeds safe bit-length limit ({_MAX_INT_BITS} bits).")
@@ -2202,6 +2213,24 @@ class _SSAInterpreter:
                             if lsz is None:
                                 raise InterpreterUnsupportedError("Cannot bound substring membership test.")
                             self._record_bigo(self._safe_mul_bigo(lsz, rsz, "substring membership"))
+                        elif isinstance(right, (list, tuple)):
+                            l_eq = _flat_eq_cost_len(left)
+                            if l_eq == 0 or all(_flat_eq_cost_len(e) == 0 for e in right):
+                                self._record_bigo(rsz)
+                            elif l_eq is not None:
+                                self._step(len(right) * max(0, l_eq - 1))
+                                lsz = expr_size_bigo(
+                                    left_node, self.size_map, var_sizes=sizes, mod=self.mod, scope_id=sid
+                                )
+                                if lsz is None:
+                                    raise InterpreterUnsupportedError(
+                                        "Cannot bound sequence membership element comparison complexity."
+                                    )
+                                self._record_bigo(self._safe_mul_bigo(lsz, rsz, "sequence membership"))
+                            else:
+                                raise InterpreterUnsupportedError(
+                                    "Cannot bound nested sequence membership element comparison complexity."
+                                )
                         else:
                             self._record_bigo(rsz)
                 elif isinstance(op, (ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE)) and isinstance(
@@ -3149,7 +3178,42 @@ class _SSAInterpreter:
                 if self.track_bigo and n > 0:
                     self._record_iter_arg_bigo("list.sort", recv_node, sizes, sid, nlogn=True)
                 return (recv.sort(*args, **kwargs), False)
-            # Linear list methods: copy, count, index, reverse, clear, insert, remove.
+            if mname in ("count", "index", "remove"):
+                if len(recv) > 0 and args:
+                    a_eq = _flat_eq_cost_len(args[0])
+                    if a_eq == 0 or all(_flat_eq_cost_len(e) == 0 for e in recv):
+                        self._step(len(recv))
+                        if self.track_bigo:
+                            if recv_sz is None:
+                                raise InterpreterUnsupportedError(f"Cannot bound `list.{mname}` complexity.")
+                            self._record_bigo(recv_sz)
+                    elif a_eq is not None:
+                        self._step(len(recv) * max(1, a_eq))
+                        if self.track_bigo:
+                            if recv_sz is None:
+                                raise InterpreterUnsupportedError(f"Cannot bound `list.{mname}` complexity.")
+                            asz = (
+                                expr_size_bigo(
+                                    arg_nodes[0], self.size_map, var_sizes=sizes, mod=self.mod, scope_id=sid
+                                )
+                                if arg_nodes and arg_nodes[0] is not None
+                                else None
+                            )
+                            if asz is None:
+                                raise InterpreterUnsupportedError(
+                                    f"Cannot bound `list.{mname}` element comparison complexity."
+                                )
+                            self._record_bigo(self._safe_mul_bigo(recv_sz, asz, f"list.{mname}"))
+                    else:
+                        self._step(len(recv))
+                        if self.track_bigo:
+                            raise InterpreterUnsupportedError(
+                                f"Cannot bound `list.{mname}` nested element comparison complexity."
+                            )
+                else:
+                    self._step(len(recv))
+                return (getattr(recv, mname)(*args, **kwargs), False)
+            # Linear list methods (pointer-only, no element equality): copy, reverse, clear, insert.
             self._check_seq_alloc(len(recv), f"list.{mname}") if mname == "copy" else self._step(len(recv))
             if self.track_bigo and len(recv) > 0:
                 if recv_sz is None:

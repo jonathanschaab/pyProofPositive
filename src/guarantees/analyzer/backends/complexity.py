@@ -46,7 +46,10 @@ from guarantees.analyzer.backends.termination import (
 from guarantees.analyzer.callgraph import CallGraph
 from guarantees.analyzer.cost_model import (
     Arg0ResolutionStatus,
+    ElemEqCostKind,
     PrimitiveCostSpec,
+    classify_elem_eq_cost,
+    list_search_max_pos_args,
     lookup_primitive_cost_spec,
     resolve_primitive_arg0,
 )
@@ -1460,18 +1463,31 @@ def infer_expr_complexity(
                 if idx == 0:
                     lo = lo.add(cc.lower)
                 if isinstance(op, (ast.In, ast.NotIn)):
+                    left_expr = node.left if idx == 0 else node.comparators[idx - 1]
                     ck = _infer_expr_kind(comp, cur_types, mod, cur_sid)
                     if ck not in _HASH_KINDS:
-                        csz = expr_size_bigo(comp, size_map, var_sizes=cur_sizes, mod=mod, scope_id=cur_sid)
-                        if csz is None:
+                        if ck in ("str", "bytes", "bytearray") and isinstance(comp, ast.Constant):
+                            continue
+                        msz = _elem_eq_search_bigo(
+                            recv_expr=comp,
+                            item_expr=left_expr,
+                            is_substring=(ck in ("str", "bytes", "bytearray")),
+                            fn=fn,
+                            size_map=size_map,
+                            cur_sizes=cur_sizes,
+                            cur_types=cur_types,
+                            mod=mod,
+                            cur_sid=cur_sid,
+                        )
+                        if msz is None:
                             _note(
                                 ReasonCode.COMPLEXITY_UNPROVEN,
-                                f"Cannot bound membership scan `{ast.unparse(comp)}` on line {node.lineno}.",
+                                f"Cannot bound membership scan `{ast.unparse(left_expr)} in {ast.unparse(comp)}` on line {node.lineno}.",
                                 node,
-                                "Use a sized container parameter or a `set`/`dict`.",
+                                "Use constant-comparable elements, flat scalar sequences with statically sized targets, or a `set`/`dict`.",
                             )
                             return None
-                        up = up.add(csz)
+                        up = up.add(msz)
             return CostBound(up, lo)
 
         if isinstance(node, ast.Subscript):
@@ -1840,6 +1856,7 @@ def infer_expr_complexity(
             op_sz = _primitive_operand_size(
                 canon=canon,
                 spec=pspec,
+                fn=fn,
                 recv_expr=recv_expr,
                 pos_args=pos_args,
                 keywords=node.keywords,
@@ -2015,6 +2032,7 @@ def infer_expr_complexity(
 
 
 _NUMERIC_SUM_KINDS: frozenset[str] = frozenset({"int", "float", "bool"})
+_SCALAR_EQ_KINDS: frozenset[str] = frozenset({"int", "float", "bool", "None"})
 _NUMERIC_SUM_PASSTHROUGH_CALLS: frozenset[str] = frozenset(
     {
         "builtins.reversed",
@@ -2192,10 +2210,61 @@ def _is_numeric_sum_call(
     )
 
 
+def _fn_param_static_types(fn: ParsedFunction, mod: ParsedModule) -> dict[str, StaticType]:
+    ann_sid = annotation_scope_id(fn.node, mod.scope)
+    out: dict[str, StaticType] = {}
+    for arg in explicit_param_nodes(fn):
+        if arg.annotation is not None:
+            out[arg.arg] = parse_type_annotation(arg.annotation, scope=mod.scope, scope_id=ann_sid)
+    return out
+
+
+def _elem_eq_search_bigo(
+    *,
+    recv_expr: ast.expr,
+    item_expr: ast.expr,
+    is_substring: bool,
+    fn: ParsedFunction,
+    size_map: Mapping[str, str],
+    cur_sizes: Mapping[str, BigO | None],
+    cur_types: Mapping[str, str],
+    mod: ParsedModule,
+    cur_sid: int,
+) -> BigO | None:
+    s_self = expr_size_bigo(recv_expr, size_map, var_sizes=cur_sizes, mod=mod, scope_id=cur_sid)
+    if s_self is None:
+        return None
+    eq_kind = classify_elem_eq_cost(
+        recv_expr,
+        item_expr,
+        is_substring=is_substring,
+        fn_scope_id=id(fn.node),
+        cur_scope_id=cur_sid,
+        mod_scope=mod.scope,
+        param_types=_fn_param_static_types(fn, mod),
+        modified_vars=collect_modified_vars(fn.node.body),
+        expr_is_scalar=lambda e, sid: _infer_expr_kind(e, cur_types, mod, sid) in _SCALAR_EQ_KINDS,
+        expr_is_int=lambda e, sid: _infer_expr_kind(e, cur_types, mod, sid) == "int",
+        expr_is_char_seq=lambda e, sid: _infer_expr_kind(e, cur_types, mod, sid) in ("str", "bytes", "bytearray"),
+    )
+    if eq_kind is ElemEqCostKind.CONST:
+        return s_self
+    if eq_kind is ElemEqCostKind.LINEAR_ARG0:
+        s_item = expr_size_bigo(item_expr, size_map, var_sizes=cur_sizes, mod=mod, scope_id=cur_sid)
+        if s_item is None:
+            return None
+        try:
+            return s_self.add(s_self.mul(s_item))
+        except InvalidSpecError:
+            return None
+    return None
+
+
 def _primitive_operand_size(
     *,
     canon: str,
     spec: PrimitiveCostSpec,
+    fn: ParsedFunction,
     recv_expr: ast.expr | None,
     pos_args: Sequence[ast.expr],
     keywords: Sequence[ast.keyword],
@@ -2342,6 +2411,21 @@ def _primitive_operand_size(
             return s_self.mul(s_arg)
         except InvalidSpecError:
             return None
+    if size_source == "self_elem_eq_arg0":
+        max_pos = list_search_max_pos_args(canon)
+        if recv_expr is None or keywords or not (1 <= len(pos_args) <= max_pos):
+            return None
+        return _elem_eq_search_bigo(
+            recv_expr=recv_expr,
+            item_expr=pos_args[0],
+            is_substring=False,
+            fn=fn,
+            size_map=size_map,
+            cur_sizes=cur_sizes,
+            cur_types=cur_types,
+            mod=mod,
+            cur_sid=cur_sid,
+        )
     return None
 
 
