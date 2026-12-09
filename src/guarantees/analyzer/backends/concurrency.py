@@ -1,0 +1,2740 @@
+"""Thread safety and strict lock-acquisition ordering verifier over SSA CFGs."""
+
+from __future__ import annotations
+
+import ast
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+
+from guarantees.analyzer.callgraph import CallGraph
+from guarantees.analyzer.exceptions_hierarchy import exception_is_covered, normalize_exc_name
+from guarantees.analyzer.ir import (
+    AssertInstr,
+    AssignInstr,
+    AttrSetInstr,
+    AugAssignInstr,
+    BasicBlock,
+    BranchInstr,
+    DeleteInstr,
+    ExceptMatchInstr,
+    ExprInstr,
+    ForIterStepInstr,
+    FuncOrClassDefInstr,
+    ImportInstr,
+    IndexSetInstr,
+    IntType,
+    JumpInstr,
+    MatchCaseInstr,
+    PhiInstr,
+    RaiseInstr,
+    ReturnInstr,
+    SSACFG,
+    ScopeDeclInstr,
+    TryIR,
+    TryPopInstr,
+    TryPushInstr,
+    UnpackAssignInstr,
+    UnpackTarget,
+    UnsupportedStmtInstr,
+    WithEnterInstr,
+    WithExitInstr,
+)
+from guarantees.analyzer.lowering import MUTATING_CONTAINER_METHODS, lower_to_ssa
+from guarantees.analyzer.parser import ParsedFunction, ParsedModule
+from guarantees.analyzer.results import (
+    CheckResult,
+    Counterexample,
+    Hint,
+    Outcome,
+    ProofBasis,
+    ReasonCode,
+    SourceLocation,
+)
+from guarantees.analyzer.scope import ModuleScope, ScopeInfo, collect_target_names, extract_attr_chain
+from guarantees.specs import GuaranteeKind
+
+_MAX_LOCK_DEPTH = 8
+_MAX_WORKLIST_FACTOR = 24
+_MIN_WORKLIST_STEPS = 128
+_DYNAMIC_SENTINEL = "<dynamic>"
+_BUILTIN_CONTAINER_TYPE_NAMES: frozenset[str] = frozenset({"list", "dict", "set", "bytearray"})
+
+
+@dataclass(frozen=True)
+class LockEdge:
+    """Directed lock-ordering edge ``src -> dst`` attributed to a top-level function key."""
+
+    src: str
+    dst: str
+    location: SourceLocation
+    func_qualname: str
+    owner_key: str = ""
+
+
+@dataclass(frozen=True)
+class SharedAccess:
+    """Observed read or write to shared mutable state with its must-held lockset."""
+
+    var_name: str
+    held_locks: frozenset[str]
+    location: SourceLocation
+    func_qualname: str
+    is_write: bool
+    owner_key: str = ""
+    under_dynamic_lock: bool = False
+    raw_held_locks: frozenset[str] = frozenset()
+
+
+@dataclass
+class _FnConcurrencyData:
+    accesses: list[SharedAccess] = field(default_factory=list)
+    edges: list[LockEdge] = field(default_factory=list)
+    acquired_locks: set[str] = field(default_factory=set)
+    self_deadlocks: list[tuple[str, SourceLocation]] = field(default_factory=list)
+    multi_instance_deadlocks: list[tuple[str, str, SourceLocation]] = field(default_factory=list)
+    unmatched: list[tuple[str, SourceLocation, str]] = field(default_factory=list)
+    dynamic_locks: list[tuple[str, SourceLocation]] = field(default_factory=list)
+    spec_violations: list[tuple[str, SourceLocation]] = field(default_factory=list)
+    unsupported: list[tuple[ReasonCode, str, SourceLocation]] = field(default_factory=list)
+    exit_min_depth: dict[str, int] = field(default_factory=dict)
+    exit_max_depth: dict[str, int] = field(default_factory=dict)
+    has_normal_exit: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class _WorkspaceMutexIndex:
+    """Workspace-wide mutex registry built strictly from ``threading.Lock`` and ``threading.RLock``."""
+
+    modules_by_name: Mapping[str, ParsedModule]
+    global_locks: frozenset[str]  # "mod.LOCK"
+    reentrant_locks: frozenset[str]  # "mod.RLOCK" or "mod.Cls.<inst>.attr"
+    instance_mutex_attrs: Mapping[tuple[str, str], Mapping[str, str]]  # (mod, cls) -> {attr: "lock"|"rlock"}
+
+
+def _lock_ctor_kind(node: ast.AST, aliases: Mapping[str, str]) -> str | None:
+    if not isinstance(node, ast.Call):
+        return None
+    chain = extract_attr_chain(node.func)
+    if chain is None:
+        return None
+    resolved = aliases.get(chain[0], chain[0])
+    full = ".".join([resolved, *chain[1:]])
+    if full == "threading.Lock":
+        return "lock"
+    if full == "threading.RLock":
+        return "rlock"
+    return None
+
+
+def _lock_ann_kind(node: ast.AST | None, aliases: Mapping[str, str]) -> str | None:
+    if node is None:
+        return None
+    chain = extract_attr_chain(node)
+    if chain is None:
+        return None
+    resolved = aliases.get(chain[0], chain[0])
+    full = ".".join([resolved, *chain[1:]])
+    if full == "threading.Lock":
+        return "lock"
+    if full == "threading.RLock":
+        return "rlock"
+    return None
+
+
+def _build_mutex_index(callgraph: CallGraph) -> _WorkspaceMutexIndex:
+    modules_by_name: dict[str, ParsedModule] = {}
+    global_locks: set[str] = set()
+    reentrant_locks: set[str] = set()
+    inst_attrs: dict[tuple[str, str], dict[str, str]] = {}
+    poisoned_inst_attrs: dict[tuple[str, str], set[str]] = {}
+
+    for _, mod in callgraph.functions.values():
+        if mod.module_name in modules_by_name:
+            continue
+        modules_by_name[mod.module_name] = mod
+        if mod.scope is None:
+            continue
+        for lname in mod.scope.lock_globals:
+            fq = f"{mod.module_name}.{lname}"
+            global_locks.add(fq)
+            if lname in mod.scope.reentrant_lock_globals:
+                reentrant_locks.add(fq)
+        if mod.tree is None:
+            continue
+        aliases = mod.scope.module_scope().import_aliases
+        _scan_class_mutex_attrs(
+            mod.tree.body,
+            mod.module_name,
+            aliases,
+            "",
+            inst_attrs,
+            poisoned_inst_attrs,
+        )
+        # Reconcile with ModuleScope.reentrant_self_attrs (which clears on non-RLock rebind).
+        for cls_name, r_attrs in mod.scope.reentrant_self_attrs.items():
+            key = (mod.module_name, cls_name)
+            poison = poisoned_inst_attrs.get(key, set())
+            for attr in r_attrs:
+                if attr not in poison:
+                    inst_attrs.setdefault(key, {})[attr] = "rlock"
+
+    for (mname, cls_name), amap in inst_attrs.items():
+        for attr, kind in amap.items():
+            if kind == "rlock":
+                reentrant_locks.add(f"{mname}.{cls_name}.<inst>.{attr}")
+
+    return _WorkspaceMutexIndex(
+        modules_by_name=modules_by_name,
+        global_locks=frozenset(global_locks),
+        reentrant_locks=frozenset(reentrant_locks),
+        instance_mutex_attrs=inst_attrs,
+    )
+
+
+def _scan_class_mutex_attrs(
+    body: list[ast.stmt],
+    mod_name: str,
+    aliases: Mapping[str, str],
+    prefix: str,
+    inst_attrs: dict[tuple[str, str], dict[str, str]],
+    poisoned: dict[tuple[str, str], set[str]],
+) -> None:
+    for stmt in body:
+        if not isinstance(stmt, ast.ClassDef):
+            continue
+        cls_qual = f"{prefix}{stmt.name}"
+        key = (mod_name, cls_qual)
+        for member in stmt.body:
+            if isinstance(member, ast.ClassDef):
+                _scan_class_mutex_attrs(
+                    [member], mod_name, aliases, f"{cls_qual}.", inst_attrs, poisoned
+                )
+            elif isinstance(member, ast.AnnAssign) and isinstance(member.target, ast.Name):
+                ak = (
+                    _lock_ctor_kind(member.value, aliases)
+                    if member.value is not None
+                    else _lock_ann_kind(member.annotation, aliases)
+                )
+                if ak is not None and member.target.id not in poisoned.get(key, ()):
+                    prev = inst_attrs.setdefault(key, {}).get(member.target.id)
+                    if prev is None or prev == ak:
+                        inst_attrs[key][member.target.id] = ak
+                    else:
+                        inst_attrs[key][member.target.id] = "lock"
+                elif member.value is not None:
+                    poisoned.setdefault(key, set()).add(member.target.id)
+                    inst_attrs.get(key, {}).pop(member.target.id, None)
+            elif isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for node in ast.walk(member):
+                    if isinstance(node, ast.Assign):
+                        lk = _lock_ctor_kind(node.value, aliases)
+                        for tgt in node.targets:
+                            _record_self_attr_kind(tgt, lk, key, inst_attrs, poisoned)
+                    elif isinstance(node, ast.AnnAssign) and node.value is not None:
+                        lk = _lock_ctor_kind(node.value, aliases)
+                        _record_self_attr_kind(node.target, lk, key, inst_attrs, poisoned)
+
+
+def _record_self_attr_kind(
+    tgt: ast.AST,
+    lk: str | None,
+    key: tuple[str, str],
+    inst_attrs: dict[tuple[str, str], dict[str, str]],
+    poisoned: dict[tuple[str, str], set[str]],
+) -> None:
+    if (
+        isinstance(tgt, ast.Attribute)
+        and isinstance(tgt.value, ast.Name)
+        and tgt.value.id == "self"
+    ):
+        attr = tgt.attr
+        if lk is not None and attr not in poisoned.get(key, ()):
+            prev = inst_attrs.setdefault(key, {}).get(attr)
+            if prev is None or prev == lk:
+                inst_attrs[key][attr] = lk
+            else:
+                # Reassigned between Lock and RLock -> conservatively non-reentrant mutex.
+                inst_attrs[key][attr] = "lock"
+        else:
+            poisoned.setdefault(key, set()).add(attr)
+            inst_attrs.get(key, {}).pop(attr, None)
+
+
+def _instance_lock_parts(lock_id: str) -> tuple[str, str, str] | None:
+    """Split ``'mod.Cls@recv.attr'`` into ``('mod.Cls', 'recv', 'attr')`` if an instance lock."""
+    if "@" not in lock_id:
+        return None
+    cls_part, rest = lock_id.split("@", 1)
+    if "." not in rest:
+        return None
+    recv, attr = rest.split(".", 1)
+    return (cls_part, recv, attr)
+
+
+def _format_lock_label(lock_id: str) -> str:
+    return lock_id.replace("@", ".")
+
+
+def _is_lock_reentrant(
+    lock_id: str,
+    mutex_index: _WorkspaceMutexIndex,
+    extra_reentrant: frozenset[str],
+) -> bool:
+    if lock_id in mutex_index.reentrant_locks or lock_id in extra_reentrant:
+        return True
+    parts = _instance_lock_parts(lock_id)
+    if parts is not None:
+        cls_part, _, attr = parts
+        if f"{cls_part}.<inst>.{attr}" in mutex_index.reentrant_locks:
+            return True
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Flow-sensitive abstract lock state
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class _LockState:
+    min_depth: tuple[tuple[str, int], ...]
+    max_depth: tuple[tuple[str, int], ...]
+    lock_aliases: tuple[tuple[str, frozenset[str]], ...]
+    shared_aliases: tuple[tuple[str, frozenset[str]], ...]
+    with_locks: tuple[tuple[int, str], ...]
+    with_dyn: frozenset[int]
+    dyn_acq: bool = False
+
+    def min_map(self) -> dict[str, int]:
+        return dict(self.min_depth)
+
+    def max_map(self) -> dict[str, int]:
+        return dict(self.max_depth)
+
+    def must_held(self) -> frozenset[str]:
+        return frozenset(k for k, v in self.min_depth if v > 0)
+
+    def may_held(self) -> frozenset[str]:
+        return frozenset(k for k, v in self.max_depth if v > 0)
+
+    def has_dynamic_lock(self) -> bool:
+        return self.dyn_acq or bool(self.with_dyn)
+
+
+def _pack_depths(d: Mapping[str, int]) -> tuple[tuple[str, int], ...]:
+    return tuple(sorted((k, min(_MAX_LOCK_DEPTH, v)) for k, v in d.items() if v > 0))
+
+
+def _pack_aliases(d: Mapping[str, frozenset[str]]) -> tuple[tuple[str, frozenset[str]], ...]:
+    return tuple(sorted((k, v) for k, v in d.items() if v))
+
+
+def _join_lock_state(a: _LockState, b: _LockState) -> _LockState:
+    if a == b:
+        return a
+    a_min, b_min = a.min_map(), b.min_map()
+    a_max, b_max = a.max_map(), b.max_map()
+    all_keys = set(a_min) | set(b_min) | set(a_max) | set(b_max)
+    new_min = {k: min(a_min.get(k, 0), b_min.get(k, 0)) for k in all_keys}
+    new_max = {k: max(a_max.get(k, 0), b_max.get(k, 0)) for k in all_keys}
+
+    la: dict[str, frozenset[str]] = dict(a.lock_aliases)
+    for k, v in b.lock_aliases:
+        la[k] = la.get(k, frozenset()) | v
+
+    sa: dict[str, frozenset[str]] = dict(a.shared_aliases)
+    for k, v in b.shared_aliases:
+        sa[k] = sa.get(k, frozenset()) | v
+
+    wl: dict[int, str] = dict(a.with_locks)
+    for wid, lk in b.with_locks:
+        if wid in wl and wl[wid] != lk:
+            wl[wid] = _DYNAMIC_SENTINEL
+        else:
+            wl[wid] = lk
+
+    return _LockState(
+        min_depth=_pack_depths(new_min),
+        max_depth=_pack_depths(new_max),
+        lock_aliases=_pack_aliases(la),
+        shared_aliases=_pack_aliases(sa),
+        with_locks=tuple(sorted(wl.items())),
+        with_dyn=a.with_dyn | b.with_dyn,
+        dyn_acq=a.dyn_acq or b.dyn_acq,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Public entrypoint
+# ---------------------------------------------------------------------------
+
+
+def check_thread_safe_all(
+    callgraph: CallGraph,
+    *,
+    cfgs: Mapping[str, SSACFG] | None = None,
+) -> dict[str, CheckResult]:
+    """Verify ``@thread_safe`` across all annotated workspace functions jointly."""
+    target_keys = [
+        key
+        for key, (fn, _) in callgraph.functions.items()
+        if fn.get_guarantees(GuaranteeKind.THREAD_SAFE)
+    ]
+    if not target_keys:
+        return {}
+
+    mutex_index = _build_mutex_index(callgraph)
+    cfg_cache: dict[str, SSACFG] = dict(cfgs) if cfgs is not None else {}
+
+    def _get_cfg(key: str, fn: ParsedFunction, mod: ParsedModule) -> SSACFG:
+        existing = cfg_cache.get(key)
+        if existing is not None:
+            return existing
+        built = lower_to_ssa(fn, mod)
+        cfg_cache[key] = built
+        return built
+
+    # Step 1: Bottom-up SCC fixed-point of locks each function may acquire (for recursive deadlock checks).
+    locks_may_acquire: dict[str, set[str]] = {k: set() for k in callgraph.functions}
+    for scc in callgraph.tarjan_scc(include_deferred=True):
+        changed = True
+        iters = 0
+        cap = max(32, len(scc) * 2 + 8)
+        while changed and iters < cap:
+            changed = False
+            iters += 1
+            for key in scc:
+                fn, mod = callgraph.functions[key]
+                if mod.scope is None:
+                    continue
+                direct = _collect_direct_locks(fn, mod, mutex_index, callgraph, locks_may_acquire)
+                if not direct.issubset(locks_may_acquire[key]):
+                    locks_may_acquire[key].update(direct)
+                    changed = True
+
+    # Step 2: Analyze every @thread_safe entrypoint flow-sensitively over its SSACFG.
+    per_fn: dict[str, _FnConcurrencyData] = {}
+    results: dict[str, CheckResult] = {}
+    valid_targets: list[str] = []
+
+    for key in target_keys:
+        fn, mod = callgraph.functions[key]
+        spec = fn.get_guarantees(GuaranteeKind.THREAD_SAFE)[0]
+        if mod.scope is None:
+            results[key] = CheckResult(
+                function=fn.name,
+                qualname=fn.qualname,
+                guarantee="thread_safe",
+                outcome=Outcome.INCONCLUSIVE,
+                proof_basis=ProofBasis.UNPROVEN_SUBSET,
+                reason_code=ReasonCode.UNSUPPORTED_CONSTRUCT,
+                message=f"Cannot verify @thread_safe: missing scope information for `{fn.qualname}`.",
+                location=spec.location,
+                hints=(
+                    Hint(
+                        code=ReasonCode.UNSUPPORTED_CONSTRUCT,
+                        message="Module scope could not be built.",
+                        location=spec.location,
+                        suggestion="Fix syntax/parse errors before running concurrency analysis.",
+                    ),
+                ),
+            )
+            continue
+        valid_targets.append(key)
+        fn_cfg = _get_cfg(key, fn, mod)
+        per_fn[key] = _analyze_fn_concurrency(
+            fn_key=key,
+            owner_key=key,
+            fn=fn,
+            mod=mod,
+            cfg=fn_cfg,
+            callgraph=callgraph,
+            mutex_index=mutex_index,
+            locks_may_acquire=locks_may_acquire,
+            get_cfg=_get_cfg,
+            active=frozenset({key}),
+            initial_min={},
+            initial_max={},
+            param_lock_aliases={},
+            param_shared_aliases={},
+            extra_reentrant=frozenset(),
+            is_entrypoint=True,
+        )
+
+    # Step 3: Build global lock-order graph & per-variable access index across all @thread_safe functions.
+    global_edges: dict[str, list[LockEdge]] = {}
+    var_accesses: dict[str, list[SharedAccess]] = {}
+    declared_order_cycles: dict[str, tuple[list[str], list[LockEdge]]] = {}
+
+    for key in valid_targets:
+        fn, mod = callgraph.functions[key]
+        assert mod.scope is not None
+        data = per_fn[key]
+        for edge in data.edges:
+            global_edges.setdefault(edge.src, []).append(edge)
+        for acc in data.accesses:
+            var_accesses.setdefault(acc.var_name, []).append(acc)
+        for spec in fn.get_guarantees(GuaranteeKind.THREAD_SAFE):
+            # Validate & enforce declared spec.locks and spec.lock_order.
+            resolved_declared: set[str] = set()
+            for raw_lk in spec.locks:
+                canon_lk = _resolve_declared_lock_name(raw_lk, fn, mod, mutex_index)
+                if canon_lk is None:
+                    data.dynamic_locks.append((raw_lk, spec.location))
+                else:
+                    resolved_declared.add(canon_lk)
+            if spec.locks and resolved_declared:
+                for acq in sorted(data.acquired_locks):
+                    if acq not in resolved_declared:
+                        data.spec_violations.append(
+                            (
+                                f"acquires undeclared lock `{_format_lock_label(acq)}` "
+                                f"outside declared `locks={list(spec.locks)!r}`",
+                                spec.location,
+                            )
+                        )
+                for acc in data.accesses:
+                    if not acc.under_dynamic_lock and not (acc.raw_held_locks & resolved_declared):
+                        data.spec_violations.append(
+                            (
+                                f"accesses shared state `{acc.var_name}` without holding any "
+                                f"declared lock from `locks={list(spec.locks)!r}`",
+                                acc.location,
+                            )
+                        )
+
+            order_resolved: list[str] = []
+            for raw_lk in spec.lock_order:
+                canon_lk = _resolve_declared_lock_name(raw_lk, fn, mod, mutex_index)
+                if canon_lk is None:
+                    data.dynamic_locks.append((raw_lk, spec.location))
+                else:
+                    order_resolved.append(canon_lk)
+            if len(order_resolved) != len(set(order_resolved)):
+                e = LockEdge(
+                    src=order_resolved[0],
+                    dst=order_resolved[0],
+                    location=spec.location,
+                    func_qualname=f"{fn.qualname}[declared lock_order]",
+                    owner_key=key,
+                )
+                declared_order_cycles[key] = (order_resolved, [e])
+            for i in range(len(order_resolved) - 1):
+                edge = LockEdge(
+                    src=order_resolved[i],
+                    dst=order_resolved[i + 1],
+                    location=spec.location,
+                    func_qualname=f"{fn.qualname}[declared lock_order]",
+                    owner_key=key,
+                )
+                global_edges.setdefault(edge.src, []).append(edge)
+
+    # Step 4: Find ALL cyclic strongly connected components in the global lock-order graph.
+    cyclic_sccs = _find_all_lock_cycles(global_edges)
+    cycle_by_owner: dict[str, tuple[list[str], list[LockEdge]]] = dict(declared_order_cycles)
+    for nodes, edges, owners in cyclic_sccs:
+        for okey in owners:
+            cycle_by_owner.setdefault(okey, (nodes, edges))
+
+    # Step 5: Compute shared-state consistency (including unsynchronized peer writers & accurate witnesses).
+    inconsistent_vars: dict[str, tuple[SharedAccess, ...]] = {}
+    for var_name, acc_list in var_accesses.items():
+        concrete = [a for a in acc_list if not a.under_dynamic_lock]
+        if not concrete or not any(a.is_write for a in concrete):
+            continue
+        unsync_list = [a for a in concrete if not a.held_locks]
+        if unsync_list:
+            # An unsynchronized writer (or unsynchronized reader racing with a writer) invalidates all peers!
+            unsync_writer = next((a for a in unsync_list if a.is_write), None)
+            if unsync_writer is not None:
+                peer = next((a for a in concrete if a is not unsync_writer), None)
+                if peer is not None:
+                    inconsistent_vars[var_name] = (peer, unsync_writer)
+            else:
+                writer = next(a for a in concrete if a.is_write)
+                inconsistent_vars[var_name] = (writer, unsync_list[0])
+            continue
+        if len(concrete) >= 2:
+            common = set(concrete[0].held_locks)
+            for a in concrete[1:]:
+                common &= a.held_locks
+            if not common:
+                inconsistent_vars[var_name] = _minimal_disjoint_witness(concrete)
+
+    # Step 6: Emit tri-state CheckResult per @thread_safe target key.
+    for key in valid_targets:
+        fn, _ = callgraph.functions[key]
+        spec = fn.get_guarantees(GuaranteeKind.THREAD_SAFE)[0]
+        data = per_fn[key]
+
+        if data.self_deadlocks:
+            lname, loc = data.self_deadlocks[0]
+            disp = _format_lock_label(lname)
+            results[key] = CheckResult(
+                function=fn.name,
+                qualname=fn.qualname,
+                guarantee="thread_safe",
+                outcome=Outcome.REFUTED,
+                proof_basis=ProofBasis.COUNTEREXAMPLE_STATIC,
+                reason_code=ReasonCode.SELF_DEADLOCK,
+                message=(
+                    f"Refuted @thread_safe: non-reentrant lock `{disp}` may be acquired while "
+                    f"already held on line {loc.line}."
+                ),
+                location=loc,
+                counterexample=Counterexample(branch_path=(f"acquire {disp}", f"acquire {disp}")),
+            )
+            continue
+
+        if data.multi_instance_deadlocks:
+            lk1, lk2, loc = data.multi_instance_deadlocks[0]
+            d1, d2 = _format_lock_label(lk1), _format_lock_label(lk2)
+            results[key] = CheckResult(
+                function=fn.name,
+                qualname=fn.qualname,
+                guarantee="thread_safe",
+                outcome=Outcome.REFUTED,
+                proof_basis=ProofBasis.COUNTEREXAMPLE_STATIC,
+                reason_code=ReasonCode.LOCK_ORDER_CYCLE,
+                message=(
+                    f"Refuted @thread_safe: nested acquisition of same-class instance locks "
+                    f"`{d1}` -> `{d2}` on line {loc.line} creates a multi-instance AB-BA deadlock "
+                    "under concurrent swapped-argument calls."
+                ),
+                location=loc,
+                counterexample=Counterexample(
+                    branch_path=(f"thread1: {d1} -> {d2}", f"thread2: {d2} -> {d1}")
+                ),
+            )
+            continue
+
+        definite_unsync = [a for a in data.accesses if not a.held_locks and not a.under_dynamic_lock]
+        if definite_unsync:
+            first = definite_unsync[0]
+            op = "writes" if first.is_write else "reads"
+            results[key] = CheckResult(
+                function=fn.name,
+                qualname=fn.qualname,
+                guarantee="thread_safe",
+                outcome=Outcome.REFUTED,
+                proof_basis=ProofBasis.COUNTEREXAMPLE_STATIC,
+                reason_code=ReasonCode.UNSYNCHRONIZED_STATE,
+                message=(
+                    f"Refuted @thread_safe: unsynchronized access {op} shared state "
+                    f"`{first.var_name}` on line {first.location.line} without holding a lock."
+                ),
+                location=first.location,
+                counterexample=Counterexample(branch_path=(fn.qualname, f"unsync {first.var_name}")),
+            )
+            continue
+
+        if data.spec_violations:
+            msg, loc = data.spec_violations[0]
+            results[key] = CheckResult(
+                function=fn.name,
+                qualname=fn.qualname,
+                guarantee="thread_safe",
+                outcome=Outcome.REFUTED,
+                proof_basis=ProofBasis.COUNTEREXAMPLE_STATIC,
+                reason_code=ReasonCode.UNSYNCHRONIZED_STATE,
+                message=f"Refuted @thread_safe: {msg} (line {loc.line}).",
+                location=loc,
+                counterexample=Counterexample(branch_path=(fn.qualname, msg)),
+            )
+            continue
+
+        fn_inconsistent = next(
+            (
+                (v, witnesses)
+                for v, witnesses in inconsistent_vars.items()
+                if any(a.var_name == v and not a.under_dynamic_lock for a in data.accesses)
+            ),
+            None,
+        )
+        if fn_inconsistent is not None:
+            v, witnesses = fn_inconsistent
+            parts_desc = " vs ".join(
+                f"{sorted(_format_lock_label(lk) for lk in w.held_locks) or ['<no lock>']} "
+                f"in `{w.func_qualname}`"
+                for w in witnesses
+            )
+            own_acc = next((w.location for w in witnesses if w.owner_key == key), None)
+            if own_acc is None:
+                own_acc = next(
+                    (a.location for a in data.accesses if a.var_name == v), witnesses[0].location
+                )
+            has_unsync_peer = any(not w.held_locks for w in witnesses)
+            reason_txt = (
+                f"shared state `{v}` has an unsynchronized peer access ({parts_desc})."
+                if has_unsync_peer
+                else f"shared state `{v}` lacks a single common protecting lock ({parts_desc})."
+            )
+            results[key] = CheckResult(
+                function=fn.name,
+                qualname=fn.qualname,
+                guarantee="thread_safe",
+                outcome=Outcome.REFUTED,
+                proof_basis=ProofBasis.COUNTEREXAMPLE_STATIC,
+                reason_code=ReasonCode.UNSYNCHRONIZED_STATE,
+                message=f"Refuted @thread_safe: {reason_txt}",
+                location=own_acc,
+                counterexample=Counterexample(
+                    branch_path=tuple(
+                        f"{w.func_qualname}:{w.location.line} "
+                        f"{sorted(_format_lock_label(lk) for lk in w.held_locks)}"
+                        for w in witnesses
+                    )
+                ),
+            )
+            continue
+
+        if key in cycle_by_owner:
+            cycle_nodes, cycle_edges = cycle_by_owner[key]
+            loc = next(
+                (e.location for e in cycle_edges if e.owner_key == key),
+                cycle_edges[0].location,
+            )
+            chain_str = " -> ".join(_format_lock_label(n) for n in cycle_nodes)
+            results[key] = CheckResult(
+                function=fn.name,
+                qualname=fn.qualname,
+                guarantee="thread_safe",
+                outcome=Outcome.REFUTED,
+                proof_basis=ProofBasis.COUNTEREXAMPLE_STATIC,
+                reason_code=ReasonCode.LOCK_ORDER_CYCLE,
+                message=(
+                    f"Refuted @thread_safe: inconsistent lock-acquisition order creates "
+                    f"potential deadlock cycle `{chain_str}`."
+                ),
+                location=loc,
+                counterexample=Counterexample(
+                    branch_path=tuple(
+                        f"{e.func_qualname}:{e.location.line} "
+                        f"({_format_lock_label(e.src)} -> {_format_lock_label(e.dst)})"
+                        for e in cycle_edges
+                    )
+                ),
+            )
+            continue
+
+        if data.unmatched:
+            lname, loc, detail = data.unmatched[0]
+            results[key] = CheckResult(
+                function=fn.name,
+                qualname=fn.qualname,
+                guarantee="thread_safe",
+                outcome=Outcome.REFUTED,
+                proof_basis=ProofBasis.COUNTEREXAMPLE_STATIC,
+                reason_code=ReasonCode.UNMATCHED_LOCK,
+                message=f"Refuted @thread_safe: {detail} (line {loc.line}; use `with lock:`).",
+                location=loc,
+                counterexample=Counterexample(branch_path=(fn.qualname, _format_lock_label(lname))),
+            )
+            continue
+
+        if data.dynamic_locks:
+            expr_txt, loc = data.dynamic_locks[0]
+            results[key] = CheckResult(
+                function=fn.name,
+                qualname=fn.qualname,
+                guarantee="thread_safe",
+                outcome=Outcome.INCONCLUSIVE,
+                proof_basis=ProofBasis.UNPROVEN_SUBSET,
+                reason_code=ReasonCode.DYNAMIC_LOCK,
+                message=(
+                    f"Cannot verify @thread_safe: lock expression `{expr_txt}` "
+                    f"on line {loc.line} is not a statically resolved `threading.Lock`/`RLock`."
+                ),
+                location=loc,
+                hints=(
+                    Hint(
+                        code=ReasonCode.DYNAMIC_LOCK,
+                        message=f"Lock expression `{expr_txt}` could not be proven a static threading mutex.",
+                        location=loc,
+                        suggestion="Use a module-level or `self.<lock>` `threading.Lock` or `threading.RLock` directly in `with lock:`.",
+                    ),
+                ),
+            )
+            continue
+
+        if data.unsupported:
+            code, msg, loc = data.unsupported[0]
+            results[key] = CheckResult(
+                function=fn.name,
+                qualname=fn.qualname,
+                guarantee="thread_safe",
+                outcome=Outcome.INCONCLUSIVE,
+                proof_basis=ProofBasis.UNPROVEN_SUBSET,
+                reason_code=code,
+                message=f"Cannot verify @thread_safe: {msg}",
+                location=loc,
+                hints=(
+                    Hint(
+                        code=code,
+                        message=msg,
+                        location=loc,
+                        suggestion="Simplify unsupported statements or complex control flow.",
+                    ),
+                ),
+            )
+            continue
+
+        results[key] = CheckResult(
+            function=fn.name,
+            qualname=fn.qualname,
+            guarantee="thread_safe",
+            outcome=Outcome.VERIFIED,
+            proof_basis=ProofBasis.DEDUCTIVE_EFFECT,
+            message=f"Verified @thread_safe for `{fn.qualname}`.",
+            location=spec.location,
+        )
+
+    return results
+
+
+def _minimal_disjoint_witness(accesses: list[SharedAccess]) -> tuple[SharedAccess, ...]:
+    """Return an actually disjoint pair if one exists, else a minimal empty-intersection subset."""
+    # Prefer a disjoint pair involving at least one write.
+    for i, a1 in enumerate(accesses):
+        for a2 in accesses[i + 1 :]:
+            if (a1.is_write or a2.is_write) and not (a1.held_locks & a2.held_locks):
+                return (a1, a2)
+    for i, a1 in enumerate(accesses):
+        for a2 in accesses[i + 1 :]:
+            if not (a1.held_locks & a2.held_locks):
+                return (a1, a2)
+    # Every pair shares at least one lock, yet the full intersection is empty (e.g. {A,B},{A,C},{B,C}).
+    chosen: list[SharedAccess] = [accesses[0]]
+    common = set(accesses[0].held_locks)
+    for acc in accesses[1:]:
+        nxt = common & acc.held_locks
+        if len(nxt) < len(common):
+            chosen.append(acc)
+            common = nxt
+            if not common:
+                break
+    return tuple(chosen)
+
+
+def _resolve_declared_lock_name(
+    raw: str,
+    fn: ParsedFunction,
+    mod: ParsedModule,
+    mutex_index: _WorkspaceMutexIndex,
+) -> str | None:
+    if mod.scope is None:
+        return None
+    parts = raw.split(".")
+    if len(parts) == 1:
+        name = parts[0]
+        ref = mod.scope.resolve_name(name, id(fn.node))
+        if ref.kind == "global":
+            fq = f"{mod.module_name}.{name}"
+            return fq if fq in mutex_index.global_locks else None
+        if ref.kind == "import" and ref.canonical is not None:
+            return ref.canonical if ref.canonical in mutex_index.global_locks else None
+        return None
+    if len(parts) == 2 and parts[0] == "self" and fn.enclosing_class is not None:
+        amap = mutex_index.instance_mutex_attrs.get((mod.module_name, fn.enclosing_class), {})
+        if parts[1] in amap:
+            return f"{mod.module_name}.{fn.enclosing_class}@self.{parts[1]}"
+        return None
+    if len(parts) >= 2:
+        rref = mod.scope.resolve_name(parts[0], id(fn.node))
+        if rref.kind == "import" and rref.canonical is not None:
+            fq = ".".join([rref.canonical, *parts[1:]])
+            return fq if fq in mutex_index.global_locks else None
+    return None
+
+
+def _collect_direct_locks(
+    fn: ParsedFunction,
+    mod: ParsedModule,
+    mutex_index: _WorkspaceMutexIndex,
+    callgraph: CallGraph,
+    locks_may_acquire: Mapping[str, set[str]],
+) -> set[str]:
+    out: set[str] = set()
+    if mod.scope is None:
+        return out
+    scope = mod.scope
+    fn_sid = id(fn.node)
+    stack: list[ast.AST] = list(reversed(fn.node.body))
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        if isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                lks = _resolve_lock_expr(item.context_expr, {}, fn, mod, scope, fn_sid, mutex_index)
+                out.update(lk for lk in lks if lk != _DYNAMIC_SENTINEL)
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Attribute) and node.func.attr == "acquire":
+                lks = _resolve_lock_expr(node.func.value, {}, fn, mod, scope, fn_sid, mutex_index)
+                out.update(lk for lk in lks if lk != _DYNAMIC_SENTINEL)
+            ref = scope.resolve_call(node.func, fn_sid)
+            ckey = _resolve_callee_key(ref, mod, callgraph)
+            if ckey is not None and ckey in locks_may_acquire:
+                out.update(locks_may_acquire[ckey])
+        stack.extend(reversed(list(ast.iter_child_nodes(node))))
+    return out
+
+
+def _resolve_callee_key(
+    ref: object, mod: ParsedModule, callgraph: CallGraph
+) -> str | None:
+    node_id = getattr(ref, "local_func_node_id", None)
+    if node_id is not None:
+        local_fn = mod.functions_by_id.get(node_id)
+        if local_fn is not None:
+            return callgraph.key_for_function(local_fn)
+    canon = getattr(ref, "canonical", None)
+    if canon is not None:
+        if canon in callgraph.canonical_to_key:
+            return callgraph.canonical_to_key[canon]
+        if canon in callgraph.functions:
+            return canon
+    return None
+
+
+def _normalize_class_type(
+    raw: str | None, scope: ModuleScope, scope_id: int, mod_name: str
+) -> tuple[str, str] | None:
+    """Resolve an annotated parameter/var type to ``(module_name, class_qualname)``."""
+    if not raw:
+        return None
+    parts = raw.split(".")
+    rref = scope.resolve_name(parts[0], scope_id)
+    if rref.kind == "import" and rref.canonical is not None:
+        full = ".".join([rref.canonical, *parts[1:]])
+        if "." in full:
+            m_part, c_part = full.rsplit(".", 1)
+            return (m_part, c_part)
+        return None
+    if raw in scope.class_scope_ids:
+        return (mod_name, raw)
+    return None
+
+
+def _resolve_lock_expr(
+    expr: ast.expr,
+    lock_aliases: Mapping[str, frozenset[str]],
+    fn: ParsedFunction,
+    mod: ParsedModule,
+    scope: ModuleScope,
+    scope_id: int,
+    mutex_index: _WorkspaceMutexIndex,
+) -> frozenset[str]:
+    """Resolve ``expr`` strictly to proven ``threading.Lock``/``RLock`` identifiers."""
+    if isinstance(expr, ast.Name):
+        name = expr.id
+        if name in lock_aliases:
+            return lock_aliases[name]
+        ref = scope.resolve_name(name, scope_id)
+        if ref.kind == "global":
+            fq = f"{mod.module_name}.{name}"
+            if fq in mutex_index.global_locks:
+                return frozenset({fq})
+            return frozenset()
+        if ref.kind == "import" and ref.canonical is not None:
+            if ref.canonical in mutex_index.global_locks:
+                return frozenset({ref.canonical})
+            return frozenset()
+        return frozenset()
+
+    chain = extract_attr_chain(expr)
+    if chain is None or len(chain) < 2:
+        return frozenset()
+
+    root = chain[0]
+    if len(chain) == 2:
+        attr = chain[1]
+        if root == "self" and fn.has_implicit_receiver() and fn.enclosing_class is not None:
+            amap = mutex_index.instance_mutex_attrs.get((mod.module_name, fn.enclosing_class), {})
+            if attr in amap:
+                return frozenset({f"{mod.module_name}.{fn.enclosing_class}@self.{attr}"})
+            return frozenset()
+        ref = scope.resolve_name(root, scope_id)
+        if ref.kind in ("param", "local"):
+            raw_t = scope._lookup_receiver_type(root, ref, scope_id)
+            cls_pair = _normalize_class_type(raw_t, scope, scope_id, mod.module_name)
+            if cls_pair is not None:
+                amap = mutex_index.instance_mutex_attrs.get(cls_pair, {})
+                if attr in amap:
+                    return frozenset({f"{cls_pair[0]}.{cls_pair[1]}@{root}.{attr}"})
+            return frozenset()
+
+    rref = scope.resolve_name(root, scope_id)
+    if rref.kind == "import" and rref.canonical is not None:
+        full = ".".join([rref.canonical, *chain[1:]])
+        if full in mutex_index.global_locks:
+            return frozenset({full})
+    return frozenset()
+
+
+def _is_nonblocking_or_timed_acquire(call: ast.Call) -> bool:
+    """Return True if ``lock.acquire(...)`` may return ``False`` without acquiring."""
+    if len(call.args) >= 2:
+        return True
+    if len(call.args) == 1:
+        a0 = call.args[0]
+        if not (isinstance(a0, ast.Constant) and a0.value is True):
+            return True
+    for kw in call.keywords:
+        if kw.arg is None:
+            return True
+        if kw.arg == "blocking":
+            if not (isinstance(kw.value, ast.Constant) and kw.value.value is True):
+                return True
+        elif kw.arg == "timeout":
+            val = kw.value
+            is_neg_one = (
+                (isinstance(val, ast.Constant) and val.value == -1)
+                or (
+                    isinstance(val, ast.UnaryOp)
+                    and isinstance(val.op, ast.USub)
+                    and isinstance(val.operand, ast.Constant)
+                    and val.operand.value == 1
+                )
+            )
+            if not is_neg_one:
+                return True
+        else:
+            return True
+    return False
+
+
+def _expr_possible_exceptions(
+    expr: ast.AST | None,
+    fn: ParsedFunction,
+    cfg: SSACFG,
+    scope: ModuleScope,
+    scope_id: int,
+    mutex_index: _WorkspaceMutexIndex,
+    lock_aliases: Mapping[str, frozenset[str]],
+    min_depth: Mapping[str, int],
+) -> frozenset[str] | None:
+    """Return known raiseable exception names, empty set if provably non-raising, or None if unknown."""
+    if expr is None or isinstance(expr, ast.Constant):
+        return frozenset()
+    if isinstance(expr, ast.Name):
+        # Local parameters and bound module globals/locks are assumed defined; NameError possible if unknown.
+        ref = scope.resolve_name(expr.id, scope_id)
+        if ref.kind in ("param", "local", "global", "import", "builtin", "local_func"):
+            return frozenset()
+        return frozenset({"NameError"})
+    if isinstance(expr, ast.BinOp):
+        l_exc = _expr_possible_exceptions(
+            expr.left, fn, cfg, scope, scope_id, mutex_index, lock_aliases, min_depth
+        )
+        r_exc = _expr_possible_exceptions(
+            expr.right, fn, cfg, scope, scope_id, mutex_index, lock_aliases, min_depth
+        )
+        if l_exc is None or r_exc is None:
+            return None
+        out = set(l_exc) | set(r_exc)
+        if isinstance(expr.op, (ast.Div, ast.FloorDiv, ast.Mod)):
+            if not (isinstance(expr.right, ast.Constant) and expr.right.value not in (0, 0.0, False)):
+                out.add("ZeroDivisionError")
+        both_int = _is_known_int_expr(expr.left, cfg) and _is_known_int_expr(expr.right, cfg)
+        if isinstance(expr.op, ast.Div) and both_int:
+            out.add("OverflowError")
+        elif not both_int:
+            if not (
+                isinstance(expr.left, ast.Constant)
+                and isinstance(expr.right, ast.Constant)
+                and type(expr.left.value) is type(expr.right.value)
+            ):
+                out.add("TypeError")
+        return frozenset(out)
+    if isinstance(expr, ast.UnaryOp):
+        return _expr_possible_exceptions(
+            expr.operand, fn, cfg, scope, scope_id, mutex_index, lock_aliases, min_depth
+        )
+    if isinstance(expr, ast.Compare):
+        acc: set[str] = set()
+        for sub in (expr.left, *expr.comparators):
+            se = _expr_possible_exceptions(
+                sub, fn, cfg, scope, scope_id, mutex_index, lock_aliases, min_depth
+            )
+            if se is None:
+                return None
+            acc.update(se)
+        return frozenset(acc)
+    if isinstance(expr, ast.BoolOp):
+        acc_b: set[str] = set()
+        for v in expr.values:
+            ve = _expr_possible_exceptions(
+                v, fn, cfg, scope, scope_id, mutex_index, lock_aliases, min_depth
+            )
+            if ve is None:
+                return None
+            acc_b.update(ve)
+        return frozenset(acc_b)
+    if isinstance(expr, (ast.Tuple, ast.List, ast.Set)):
+        acc_c: set[str] = set()
+        for e in expr.elts:
+            ee = _expr_possible_exceptions(
+                e, fn, cfg, scope, scope_id, mutex_index, lock_aliases, min_depth
+            )
+            if ee is None:
+                return None
+            acc_c.update(ee)
+        return frozenset(acc_c)
+    if isinstance(expr, ast.Subscript):
+        return frozenset({"IndexError", "KeyError", "TypeError"})
+    if isinstance(expr, ast.Attribute):
+        if isinstance(expr.value, ast.Name) and expr.value.id == "self":
+            return frozenset()
+        return frozenset({"AttributeError"})
+    if isinstance(expr, ast.Call):
+        if isinstance(expr.func, ast.Attribute) and expr.func.attr == "acquire":
+            if not expr.args and not expr.keywords:
+                lks = _resolve_lock_expr(
+                    expr.func.value, lock_aliases, fn, _mod_placeholder(scope), scope, scope_id, mutex_index
+                )
+                if lks and _DYNAMIC_SENTINEL not in lks:
+                    return frozenset()
+        if isinstance(expr.func, ast.Attribute) and expr.func.attr == "release":
+            if not expr.args and not expr.keywords:
+                lks = _resolve_lock_expr(
+                    expr.func.value, lock_aliases, fn, _mod_placeholder(scope), scope, scope_id, mutex_index
+                )
+                if len(lks) == 1:
+                    only = next(iter(lks))
+                    if only != _DYNAMIC_SENTINEL and min_depth.get(only, 0) >= 1:
+                        return frozenset()
+                return frozenset({"RuntimeError"})
+        return None
+    return None
+
+
+def _mod_placeholder(scope: ModuleScope) -> ParsedModule:
+    return ParsedModule(
+        filename=scope.filename,
+        module_name=scope.module_name,
+        source="",
+        source_lines=(),
+        tree=None,
+        scope=scope,
+        functions=(),
+        functions_by_id={},
+        functions_by_qualname={},
+        diagnostics=(),
+    )
+
+
+def _is_known_int_expr(expr: ast.expr, cfg: SSACFG) -> bool:
+    if isinstance(expr, ast.Constant) and type(expr.value) is int:
+        return True
+    if isinstance(expr, ast.Name):
+        return isinstance(cfg.param_types.get(expr.id), IntType)
+    return False
+
+
+def _raised_exc_names(exc_expr: ast.expr | None, scope: ModuleScope, scope_id: int) -> frozenset[str] | None:
+    if exc_expr is None:
+        return None
+    target = exc_expr.func if isinstance(exc_expr, ast.Call) else exc_expr
+    ref = scope.resolve_call(target, scope_id)
+    if ref.canonical is not None:
+        return frozenset({normalize_exc_name(ref.canonical)})
+    if isinstance(target, ast.Name):
+        return frozenset({normalize_exc_name(target.id)})
+    return None
+
+
+def _handler_caught_names(
+    bb: BasicBlock, scope: ModuleScope, scope_id: int
+) -> tuple[str, ...] | None:
+    """Return caught exception names for an ``except`` block, ``()`` if catch-all, or ``None`` if not a handler."""
+    for ins in bb.instrs:
+        if isinstance(ins, ExceptMatchInstr):
+            if ins.exc_type is None:
+                return ()
+            nodes = ins.exc_type.elts if isinstance(ins.exc_type, ast.Tuple) else [ins.exc_type]
+            names: list[str] = []
+            for n in nodes:
+                ref = scope.resolve_call(n, scope_id)
+                if ref.canonical is not None:
+                    names.append(normalize_exc_name(ref.canonical))
+                elif isinstance(n, ast.Name):
+                    names.append(normalize_exc_name(n.id))
+                else:
+                    names.append("<unknown>")
+            return tuple(names)
+    return None
+
+
+def _is_always_unwind_block(bb: BasicBlock) -> bool:
+    """Return True if ``bb`` is a ``with`` exit unwind or ``finally`` exceptional block."""
+    if not bb.instrs:
+        return False
+    first = bb.instrs[0]
+    if isinstance(first, WithExitInstr) and first.is_exceptional:
+        return True
+    return not any(isinstance(ins, ExceptMatchInstr) for ins in bb.instrs)
+
+
+def _find_bypass_handler(
+    bid: int, cfg: SSACFG
+) -> int | None:
+    """Find the enclosing ``finally_exc`` or outer handler block when a typed ``except`` misses."""
+    containing: list[TryIR] = [tr for tr in cfg.trys if bid in tr.body_ids]
+    # Innermost try has the fewest body blocks.
+    containing.sort(key=lambda tr: len(tr.body_ids))
+    for tr in containing:
+        if tr.finally_exc_entry_id is not None:
+            return tr.finally_exc_entry_id
+    # Check if any handler block itself has an exception edge (pointing to outer with/try).
+    for tr in containing:
+        for hbid in tr.handler_entry_ids:
+            hbb = cfg.blocks.get(hbid)
+            if hbb is not None and hbb.exception_succs:
+                return hbb.exception_succs[0]
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Intra-procedural SSACFG concurrency analyzer
+# ---------------------------------------------------------------------------
+
+
+def _analyze_fn_concurrency(
+    *,
+    fn_key: str,
+    owner_key: str,
+    fn: ParsedFunction,
+    mod: ParsedModule,
+    cfg: SSACFG,
+    callgraph: CallGraph,
+    mutex_index: _WorkspaceMutexIndex,
+    locks_may_acquire: Mapping[str, set[str]],
+    get_cfg: object,
+    active: frozenset[str],
+    initial_min: Mapping[str, int],
+    initial_max: Mapping[str, int],
+    param_lock_aliases: Mapping[str, frozenset[str]],
+    param_shared_aliases: Mapping[str, frozenset[str]],
+    extra_reentrant: frozenset[str],
+    is_entrypoint: bool,
+) -> _FnConcurrencyData:
+    data = _FnConcurrencyData()
+    assert mod.scope is not None
+    scope = mod.scope
+    fn_sid = id(fn.node)
+    fn_scope: ScopeInfo = scope.get_scope(fn.node)
+    aliases = scope.module_scope().import_aliases
+    synthetic_names: frozenset[str] = frozenset(
+        ins.target.name
+        for _, ins in cfg.iter_instructions(reachable_only=False)
+        if isinstance(ins, AssignInstr) and ins.is_synthetic
+    )
+
+    # Detect parameter-level threading.RLock annotations for reentrancy.
+    local_reentrant = set(extra_reentrant)
+    init_lock_aliases: dict[str, frozenset[str]] = dict(param_lock_aliases)
+    for arg in fn.iter_arg_nodes():
+        if arg.arg in init_lock_aliases:
+            continue
+        ak = _lock_ann_kind(arg.annotation, aliases)
+        if ak is not None:
+            # An unaliased lock parameter passed from outside cannot be assumed equal across callers.
+            init_lock_aliases[arg.arg] = frozenset({_DYNAMIC_SENTINEL})
+            if ak == "rlock":
+                local_reentrant.add(f"{fn_key}.param.{arg.arg}")
+    reentrant_set = frozenset(local_reentrant)
+
+    init_state = _LockState(
+        min_depth=_pack_depths(initial_min),
+        max_depth=_pack_depths(initial_max),
+        lock_aliases=_pack_aliases(init_lock_aliases),
+        shared_aliases=_pack_aliases(param_shared_aliases),
+        with_locks=(),
+        with_dyn=frozenset(),
+        dyn_acq=False,
+    )
+
+    rpo = cfg.rpo_blocks(include_exceptions=True)
+    if not rpo:
+        return data
+    rpo_rank = {bb.id: i for i, bb in enumerate(rpo)}
+    in_states: dict[int, _LockState] = {cfg.entry_id: init_state}
+    worklist: list[int] = [cfg.entry_id]
+    queued: set[int] = {cfg.entry_id}
+    max_steps = max(_MIN_WORKLIST_STEPS, len(rpo) * _MAX_WORKLIST_FACTOR)
+    steps = 0
+    converged = True
+
+    seen_accesses: set[tuple[str, frozenset[str], int, int, bool, bool]] = set()
+    seen_edges: set[tuple[str, str, int, int, str]] = set()
+    seen_self_dl: set[tuple[str, int]] = set()
+    seen_multi_dl: set[tuple[str, str, int]] = set()
+    seen_unmatched: set[tuple[str, int, str]] = set()
+    seen_dyn: set[tuple[str, int]] = set()
+
+    def _loc(node: ast.AST) -> SourceLocation:
+        return SourceLocation.from_node(fn.filename, node)
+
+    def _record_access(
+        var_name: str,
+        must_held: frozenset[str],
+        loc: SourceLocation,
+        *,
+        is_write: bool,
+        under_dyn: bool,
+        expected_recv: tuple[str, str] | None = None,  # (mod.Cls, recv_name)
+    ) -> None:
+        # For instance fields `mod.Cls@recv.attr`, only global locks or locks on the SAME
+        # receiver (`mod.Cls@recv.<lock>`) synchronize that instance; normalize instance locks
+        # to `mod.Cls@<inst>.<lock>` so consistent per-instance locking matches across methods.
+        if expected_recv is not None:
+            cls_fq, recv_name = expected_recv
+            effective: set[str] = set()
+            for lk in must_held:
+                parts = _instance_lock_parts(lk)
+                if parts is None:
+                    effective.add(lk)  # Global lock guards all instances.
+                elif parts[0] == cls_fq and parts[1] == recv_name:
+                    effective.add(f"{cls_fq}@<inst>.{parts[2]}")
+            eff_held = frozenset(effective)
+        else:
+            eff_held = must_held
+        k = (var_name, eff_held, loc.line, loc.col, is_write, under_dyn)
+        if k in seen_accesses:
+            return
+        seen_accesses.add(k)
+        data.accesses.append(
+            SharedAccess(
+                var_name=var_name,
+                held_locks=eff_held,
+                location=loc,
+                func_qualname=fn.qualname,
+                is_write=is_write,
+                owner_key=owner_key,
+                under_dynamic_lock=under_dyn,
+                raw_held_locks=must_held,
+            )
+        )
+
+    def _record_edge(src: str, dst: str, loc: SourceLocation) -> None:
+        if src == dst:
+            return
+        sp = _instance_lock_parts(src)
+        dp = _instance_lock_parts(dst)
+        if sp is not None and dp is not None and sp[0] == dp[0] and sp[2] == dp[2] and sp[1] != dp[1]:
+            mk = (src, dst, loc.line)
+            if mk not in seen_multi_dl:
+                seen_multi_dl.add(mk)
+                data.multi_instance_deadlocks.append((src, dst, loc))
+        ek = (src, dst, loc.line, loc.col, owner_key)
+        if ek not in seen_edges:
+            seen_edges.add(ek)
+            data.edges.append(
+                LockEdge(
+                    src=src,
+                    dst=dst,
+                    location=loc,
+                    func_qualname=fn.qualname,
+                    owner_key=owner_key,
+                )
+            )
+
+    def _record_self_dl(lname: str, loc: SourceLocation) -> None:
+        sk = (lname, loc.line)
+        if sk not in seen_self_dl:
+            seen_self_dl.add(sk)
+            data.self_deadlocks.append((lname, loc))
+
+    def _record_unmatched(lname: str, loc: SourceLocation, detail: str) -> None:
+        uk = (lname, loc.line, detail)
+        if uk not in seen_unmatched:
+            seen_unmatched.add(uk)
+            data.unmatched.append((lname, loc, detail))
+
+    def _record_dyn(txt: str, loc: SourceLocation) -> None:
+        dk = (txt, loc.line)
+        if dk not in seen_dyn:
+            seen_dyn.add(dk)
+            data.dynamic_locks.append((txt, loc))
+
+    def _check_exit_leaks(max_d: Mapping[str, int], loc: SourceLocation, reason: str) -> None:
+        if not is_entrypoint:
+            return
+        for lk, depth in sorted(max_d.items()):
+            base = initial_max.get(lk, 0)
+            if depth > base:
+                _record_unmatched(
+                    lk,
+                    loc,
+                    f"lock `{_format_lock_label(lk)}` may remain held on {reason}",
+                )
+
+    def _do_acquire(
+        lks: frozenset[str],
+        loc: SourceLocation,
+        expr_txt: str,
+        min_d: dict[str, int],
+        max_d: dict[str, int],
+        *,
+        guaranteed: bool,
+    ) -> str | None:
+        if not lks or _DYNAMIC_SENTINEL in lks:
+            _record_dyn(expr_txt, loc)
+            return None
+        may = {k for k, v in max_d.items() if v > 0}
+        for lk in sorted(lks):
+            data.acquired_locks.add(lk)
+            if lk in may and not _is_lock_reentrant(lk, mutex_index, reentrant_set):
+                _record_self_dl(lk, loc)
+            for prev in sorted(may):
+                if prev != lk:
+                    _record_edge(prev, lk, loc)
+            max_d[lk] = min(_MAX_LOCK_DEPTH, max_d.get(lk, 0) + 1)
+        if guaranteed and len(lks) == 1:
+            only = next(iter(lks))
+            min_d[only] = min(_MAX_LOCK_DEPTH, min_d.get(only, 0) + 1)
+            return only
+        return None
+
+    def _do_release(
+        lks: frozenset[str],
+        loc: SourceLocation,
+        expr_txt: str,
+        min_d: dict[str, int],
+        max_d: dict[str, int],
+    ) -> None:
+        if not lks or _DYNAMIC_SENTINEL in lks:
+            _record_dyn(expr_txt, loc)
+            return
+        if len(lks) == 1:
+            lk = next(iter(lks))
+            if min_d.get(lk, 0) <= 0:
+                _record_unmatched(
+                    lk,
+                    loc,
+                    f"`{_format_lock_label(lk)}.release()` called when lock is not guaranteed held",
+                )
+            else:
+                min_d[lk] -= 1
+                if min_d[lk] <= 0:
+                    min_d.pop(lk, None)
+            if max_d.get(lk, 0) > 0:
+                max_d[lk] -= 1
+                if max_d[lk] <= 0:
+                    max_d.pop(lk, None)
+        else:
+            for lk in sorted(lks):
+                if min_d.get(lk, 0) <= 0:
+                    _record_unmatched(
+                        lk,
+                        loc,
+                        f"`release()` on ambiguous lock alias `{expr_txt}` may release unheld `{_format_lock_label(lk)}`",
+                    )
+                min_d.pop(lk, None)
+
+    def _shared_targets_of_name(
+        name: str, shared_aliases: Mapping[str, frozenset[str]], scope_id: int
+    ) -> frozenset[str]:
+        if name in shared_aliases:
+            return shared_aliases[name]
+        if name in synthetic_names:
+            return frozenset()
+        if name in scope.lock_globals:
+            return frozenset()
+        if name in scope.immutable_constants or name in scope.class_bases:
+            return frozenset()
+        if name in fn_scope.nonlocals_declared or name in fn_scope.free_vars:
+            return frozenset({f"{mod.module_name}.<nonlocal>.{name}"})
+        ref = scope.resolve_name(name, scope_id)
+        if ref.kind == "global":
+            fq = f"{mod.module_name}.{name}"
+            if fq in mutex_index.global_locks:
+                return frozenset()
+            return frozenset({fq})
+        if ref.kind == "import" and ref.canonical is not None:
+            if ref.canonical in mutex_index.global_locks:
+                return frozenset()
+            if _is_immutable_or_callable_import(ref.canonical, mutex_index, callgraph):
+                return frozenset()
+            mod_recs = scope.module_scope().bindings.get(name, ())
+            if mod_recs and all(r.kind.value == "import" for r in mod_recs):
+                return frozenset()
+            return frozenset({ref.canonical})
+        if ref.kind == "unknown":
+            return frozenset({f"{mod.module_name}.<unknown>.{name}"})
+        return frozenset()
+
+    def _instance_field_of_attr(
+        attr_node: ast.Attribute, scope_id: int
+    ) -> tuple[str, tuple[str, str]] | None:
+        if not isinstance(attr_node.value, ast.Name):
+            return None
+        root = attr_node.value.id
+        attr = attr_node.attr
+        if root == "self" and fn.has_implicit_receiver() and fn.enclosing_class is not None:
+            cls_fq = f"{mod.module_name}.{fn.enclosing_class}"
+            if (fn.enclosing_class, attr) in scope.class_methods:
+                return None
+            if attr in mutex_index.instance_mutex_attrs.get((mod.module_name, fn.enclosing_class), {}):
+                return None
+            return (f"{cls_fq}.{attr}", (cls_fq, "self"))
+        ref = scope.resolve_name(root, scope_id)
+        if ref.kind == "param":
+            raw_t = scope._lookup_receiver_type(root, ref, scope_id)
+            cls_pair = _normalize_class_type(raw_t, scope, scope_id, mod.module_name)
+            if cls_pair is not None:
+                cmod = mutex_index.modules_by_name.get(cls_pair[0])
+                if cmod is not None and cmod.scope is not None:
+                    if (cls_pair[1], attr) in cmod.scope.class_methods:
+                        return None
+                if attr in mutex_index.instance_mutex_attrs.get(cls_pair, {}):
+                    return None
+                cls_fq = f"{cls_pair[0]}.{cls_pair[1]}"
+                return (f"{cls_fq}.{attr}", (cls_fq, root))
+            # Unannotated peer instance parameter inside a class method (e.g. `transfer(self, other)`).
+            if (
+                fn.has_implicit_receiver()
+                and fn.enclosing_class is not None
+                and raw_t is None
+                and root != "self"
+            ):
+                if (fn.enclosing_class, attr) in scope.class_methods:
+                    return None
+                if attr in mutex_index.instance_mutex_attrs.get((mod.module_name, fn.enclosing_class), {}):
+                    return None
+                cls_fq = f"{mod.module_name}.{fn.enclosing_class}"
+                return (f"{cls_fq}.{attr}", (cls_fq, root))
+        return None
+
+    def _expr_shared_origins(
+        expr: ast.AST, shared_aliases: Mapping[str, frozenset[str]], scope_id: int
+    ) -> frozenset[str]:
+        if isinstance(expr, ast.Name):
+            return _shared_targets_of_name(expr.id, shared_aliases, scope_id)
+        if isinstance(expr, ast.Subscript):
+            return _expr_shared_origins(expr.value, shared_aliases, scope_id)
+        if isinstance(expr, ast.Attribute):
+            inst = _instance_field_of_attr(expr, scope_id)
+            if inst is not None:
+                return frozenset({inst[0]})
+            chain = extract_attr_chain(expr)
+            if chain is not None:
+                rref = scope.resolve_name(chain[0], scope_id)
+                if rref.kind == "global" and chain[0] in scope.class_scope_ids:
+                    if not (len(chain) == 2 and (chain[0], chain[1]) in scope.class_methods):
+                        return frozenset({f"{mod.module_name}.{'.'.join(chain)}"})
+                if rref.kind == "import" and rref.canonical is not None:
+                    full = ".".join([rref.canonical, *chain[1:]])
+                    if full not in mutex_index.global_locks and not _is_immutable_or_callable_import(
+                        full, mutex_index, callgraph
+                    ):
+                        return frozenset({full})
+            return _expr_shared_origins(expr.value, shared_aliases, scope_id)
+        if isinstance(expr, ast.IfExp):
+            return _expr_shared_origins(expr.body, shared_aliases, scope_id) | _expr_shared_origins(
+                expr.orelse, shared_aliases, scope_id
+            )
+        if isinstance(expr, ast.BoolOp):
+            out: set[str] = set()
+            for v in expr.values:
+                out.update(_expr_shared_origins(v, shared_aliases, scope_id))
+            return frozenset(out)
+        if isinstance(expr, ast.NamedExpr):
+            return _expr_shared_origins(expr.value, shared_aliases, scope_id)
+        if isinstance(expr, ast.Await):
+            return _expr_shared_origins(expr.value, shared_aliases, scope_id)
+        return frozenset()
+
+    def _record_write_ast(
+        tgt: ast.AST,
+        min_d: dict[str, int],
+        max_d: dict[str, int],
+        lock_al: dict[str, frozenset[str]],
+        shared_al: dict[str, frozenset[str]],
+        under_dyn: bool,
+        scope_id: int,
+        rhs_expr: ast.expr | None = None,
+    ) -> None:
+        loc = _loc(tgt)
+        must = frozenset(k for k, v in min_d.items() if v > 0)
+        if isinstance(tgt, ast.Name):
+            name = tgt.id
+            if name in fn_scope.globals_declared:
+                fq = f"{mod.module_name}.{name}"
+                _record_access(fq, must, loc, is_write=True, under_dyn=under_dyn)
+            elif name in fn_scope.nonlocals_declared:
+                _record_access(
+                    f"{mod.module_name}.<nonlocal>.{name}",
+                    must,
+                    loc,
+                    is_write=True,
+                    under_dyn=under_dyn,
+                )
+            else:
+                if rhs_expr is not None:
+                    new_lks = _resolve_lock_expr(rhs_expr, lock_al, fn, mod, scope, scope_id, mutex_index)
+                    if new_lks:
+                        lock_al[name] = new_lks
+                    else:
+                        lock_al.pop(name, None)
+                    new_sh = _expr_shared_origins(rhs_expr, shared_al, scope_id)
+                    if new_sh:
+                        shared_al[name] = new_sh
+                    else:
+                        shared_al.pop(name, None)
+                else:
+                    lock_al.pop(name, None)
+                    shared_al.pop(name, None)
+            return
+        if isinstance(tgt, ast.Subscript):
+            _scan_expr(tgt.slice, min_d, max_d, lock_al, shared_al, under_dyn, scope_id)
+            _scan_write_base(tgt.value, loc, must, min_d, max_d, lock_al, shared_al, under_dyn, scope_id)
+            return
+        if isinstance(tgt, ast.Attribute):
+            inst = _instance_field_of_attr(tgt, scope_id)
+            if inst is not None:
+                _record_access(inst[0], must, loc, is_write=True, under_dyn=under_dyn, expected_recv=inst[1])
+                return
+            chain = extract_attr_chain(tgt)
+            if chain is not None:
+                rref = scope.resolve_name(chain[0], scope_id)
+                if rref.kind == "global" and chain[0] in scope.class_scope_ids:
+                    _record_access(
+                        f"{mod.module_name}.{'.'.join(chain)}", must, loc, is_write=True, under_dyn=under_dyn
+                    )
+                    return
+                if rref.kind == "import" and rref.canonical is not None:
+                    _record_access(
+                        ".".join([rref.canonical, *chain[1:]]), must, loc, is_write=True, under_dyn=under_dyn
+                    )
+                    return
+            _scan_write_base(tgt.value, loc, must, min_d, max_d, lock_al, shared_al, under_dyn, scope_id)
+            return
+        if isinstance(tgt, (ast.Tuple, ast.List)):
+            if (
+                isinstance(rhs_expr, (ast.Tuple, ast.List))
+                and len(rhs_expr.elts) == len(tgt.elts)
+                and not any(isinstance(e, ast.Starred) for e in (*tgt.elts, *rhs_expr.elts))
+            ):
+                for c_tgt, c_rhs in zip(tgt.elts, rhs_expr.elts):
+                    _record_write_ast(c_tgt, min_d, max_d, lock_al, shared_al, under_dyn, scope_id, c_rhs)
+            else:
+                for c_tgt in tgt.elts:
+                    _record_write_ast(c_tgt, min_d, max_d, lock_al, shared_al, under_dyn, scope_id, None)
+            return
+        if isinstance(tgt, ast.Starred):
+            _record_write_ast(tgt.value, min_d, max_d, lock_al, shared_al, under_dyn, scope_id, None)
+
+    def _scan_write_base(
+        base: ast.expr,
+        loc: SourceLocation,
+        must: frozenset[str],
+        min_d: dict[str, int],
+        max_d: dict[str, int],
+        lock_al: dict[str, frozenset[str]],
+        shared_al: dict[str, frozenset[str]],
+        under_dyn: bool,
+        scope_id: int,
+    ) -> None:
+        # Walk down nested Subscript/Attribute to find root shared container & scan intermediate slices.
+        cur: ast.expr = base
+        while isinstance(cur, (ast.Subscript, ast.Attribute)):
+            if isinstance(cur, ast.Subscript):
+                _scan_expr(cur.slice, min_d, max_d, lock_al, shared_al, under_dyn, scope_id)
+                cur = cur.value
+            else:
+                inst = _instance_field_of_attr(cur, scope_id)
+                if inst is not None:
+                    _record_access(
+                        inst[0], must, loc, is_write=True, under_dyn=under_dyn, expected_recv=inst[1]
+                    )
+                    return
+                chain = extract_attr_chain(cur)
+                if chain is not None:
+                    rref = scope.resolve_name(chain[0], scope_id)
+                    if rref.kind == "global" and chain[0] in scope.class_scope_ids:
+                        _record_access(
+                            f"{mod.module_name}.{'.'.join(chain)}",
+                            must,
+                            loc,
+                            is_write=True,
+                            under_dyn=under_dyn,
+                        )
+                        return
+                    if rref.kind == "import" and rref.canonical is not None:
+                        _record_access(
+                            ".".join([rref.canonical, *chain[1:]]),
+                            must,
+                            loc,
+                            is_write=True,
+                            under_dyn=under_dyn,
+                        )
+                        return
+                cur = cur.value
+        if isinstance(cur, ast.Name):
+            for sh in sorted(_shared_targets_of_name(cur.id, shared_al, scope_id)):
+                _record_access(sh, must, loc, is_write=True, under_dyn=under_dyn)
+        else:
+            _scan_expr(cur, min_d, max_d, lock_al, shared_al, under_dyn, scope_id)
+
+    def _record_unpack_target(
+        utgt: UnpackTarget,
+        rhs_expr: ast.expr | None,
+        min_d: dict[str, int],
+        max_d: dict[str, int],
+        lock_al: dict[str, frozenset[str]],
+        shared_al: dict[str, frozenset[str]],
+        under_dyn: bool,
+        scope_id: int,
+        loc: SourceLocation,
+        *,
+        is_element_bind: bool = False,
+    ) -> None:
+        must = frozenset(k for k, v in min_d.items() if v > 0)
+        if utgt.kind == "name" and utgt.var is not None:
+            name = utgt.var.name
+            if name in fn_scope.globals_declared:
+                _record_access(f"{mod.module_name}.{name}", must, loc, is_write=True, under_dyn=under_dyn)
+            elif name in fn_scope.nonlocals_declared:
+                _record_access(
+                    f"{mod.module_name}.<nonlocal>.{name}", must, loc, is_write=True, under_dyn=under_dyn
+                )
+            elif rhs_expr is not None and not is_element_bind:
+                nl = _resolve_lock_expr(rhs_expr, lock_al, fn, mod, scope, scope_id, mutex_index)
+                if nl:
+                    lock_al[name] = nl
+                else:
+                    lock_al.pop(name, None)
+                ns = _expr_shared_origins(rhs_expr, shared_al, scope_id)
+                if ns:
+                    shared_al[name] = ns
+                else:
+                    shared_al.pop(name, None)
+            elif rhs_expr is not None and is_element_bind:
+                lock_al.pop(name, None)
+                ns = _expr_shared_origins(rhs_expr, shared_al, scope_id)
+                if ns:
+                    shared_al[name] = ns
+                else:
+                    shared_al.pop(name, None)
+            else:
+                lock_al.pop(name, None)
+                shared_al.pop(name, None)
+            return
+        if utgt.kind in ("subscript", "attr") and utgt.target_ast is not None:
+            _record_write_ast(utgt.target_ast, min_d, max_d, lock_al, shared_al, under_dyn, scope_id)
+            return
+        if utgt.kind == "starred" and utgt.children:
+            _record_unpack_target(
+                utgt.children[0],
+                rhs_expr,
+                min_d,
+                max_d,
+                lock_al,
+                shared_al,
+                under_dyn,
+                scope_id,
+                loc,
+                is_element_bind=True,
+            )
+            return
+        if utgt.kind == "sequence":
+            if (
+                not is_element_bind
+                and isinstance(rhs_expr, (ast.Tuple, ast.List))
+                and len(rhs_expr.elts) == len(utgt.children)
+                and not any(isinstance(e, ast.Starred) for e in rhs_expr.elts)
+                and not any(c.kind == "starred" for c in utgt.children)
+            ):
+                for c_tgt, c_expr in zip(utgt.children, rhs_expr.elts):
+                    _record_unpack_target(
+                        c_tgt, c_expr, min_d, max_d, lock_al, shared_al, under_dyn, scope_id, loc
+                    )
+            else:
+                for c_tgt in utgt.children:
+                    _record_unpack_target(
+                        c_tgt,
+                        rhs_expr,
+                        min_d,
+                        max_d,
+                        lock_al,
+                        shared_al,
+                        under_dyn,
+                        scope_id,
+                        loc,
+                        is_element_bind=True,
+                    )
+
+    def _scan_expr(
+        expr: ast.AST,
+        min_d: dict[str, int],
+        max_d: dict[str, int],
+        lock_al: dict[str, frozenset[str]],
+        shared_al: dict[str, frozenset[str]],
+        under_dyn: bool,
+        scope_id: int,
+        *,
+        is_call_target: bool = False,
+        skip_acquire_call_id: int | None = None,
+    ) -> bool:
+        """Scan ``expr`` in evaluation order; returns True if an unresolvable lock was acquired."""
+        dyn_acquired = False
+        must = frozenset(k for k, v in min_d.items() if v > 0)
+
+        if isinstance(expr, ast.Constant):
+            return False
+        if isinstance(expr, ast.Name):
+            if isinstance(expr.ctx, ast.Load) and not is_call_target:
+                # Only record a direct read when `expr.id` is itself a shared global/nonlocal/import,
+                # not a local snapshot binding (e.g. `val = counter` or synthetic `__ret_0`).
+                if expr.id not in shared_al:
+                    for sh in sorted(_shared_targets_of_name(expr.id, {}, scope_id)):
+                        _record_access(sh, must, _loc(expr), is_write=False, under_dyn=under_dyn)
+            return False
+        if isinstance(expr, ast.Subscript):
+            # Dereferencing a local alias to a shared container reads the underlying shared state.
+            if isinstance(expr.ctx, ast.Load):
+                for sh in sorted(_expr_shared_origins(expr.value, shared_al, scope_id)):
+                    if isinstance(expr.value, ast.Name) and expr.value.id in shared_al:
+                        _record_access(sh, must, _loc(expr), is_write=False, under_dyn=under_dyn)
+            dyn_acquired |= _scan_expr(
+                expr.value, min_d, max_d, lock_al, shared_al, under_dyn, scope_id
+            )
+            dyn_acquired |= _scan_expr(
+                expr.slice, min_d, max_d, lock_al, shared_al, under_dyn or dyn_acquired, scope_id
+            )
+            return dyn_acquired
+        if isinstance(expr, ast.Attribute):
+            if isinstance(expr.ctx, ast.Load) and not is_call_target:
+                if isinstance(expr.value, ast.Name) and expr.value.id in shared_al:
+                    for sh in sorted(shared_al[expr.value.id]):
+                        _record_access(sh, must, _loc(expr), is_write=False, under_dyn=under_dyn)
+                    return False
+                inst = _instance_field_of_attr(expr, scope_id)
+                if inst is not None:
+                    _record_access(
+                        inst[0],
+                        must,
+                        _loc(expr),
+                        is_write=False,
+                        under_dyn=under_dyn,
+                        expected_recv=inst[1],
+                    )
+                    return False
+                chain = extract_attr_chain(expr)
+                if chain is not None:
+                    rref = scope.resolve_name(chain[0], scope_id)
+                    if rref.kind == "global" and chain[0] in scope.class_scope_ids:
+                        if not (len(chain) == 2 and (chain[0], chain[1]) in scope.class_methods):
+                            _record_access(
+                                f"{mod.module_name}.{'.'.join(chain)}",
+                                must,
+                                _loc(expr),
+                                is_write=False,
+                                under_dyn=under_dyn,
+                            )
+                        return False
+                    if rref.kind == "import" and rref.canonical is not None:
+                        full = ".".join([rref.canonical, *chain[1:]])
+                        if full not in mutex_index.global_locks and not _is_immutable_or_callable_import(
+                            full, mutex_index, callgraph
+                        ):
+                            _record_access(full, must, _loc(expr), is_write=False, under_dyn=under_dyn)
+                        return False
+            return _scan_expr(
+                expr.value,
+                min_d,
+                max_d,
+                lock_al,
+                shared_al,
+                under_dyn,
+                scope_id,
+                is_call_target=is_call_target,
+                skip_acquire_call_id=skip_acquire_call_id,
+            )
+        if isinstance(expr, ast.NamedExpr):
+            dyn_acquired |= _scan_expr(
+                expr.value, min_d, max_d, lock_al, shared_al, under_dyn, scope_id
+            )
+            _record_write_ast(
+                expr.target,
+                min_d,
+                max_d,
+                lock_al,
+                shared_al,
+                under_dyn or dyn_acquired,
+                scope_id,
+                expr.value,
+            )
+            return dyn_acquired
+        if isinstance(expr, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            child_sid = id(expr) if id(expr) in scope.scopes else scope_id
+            comp_la = dict(lock_al)
+            comp_sa = dict(shared_al)
+            for gi, gen in enumerate(expr.generators):
+                iter_sid = scope_id if gi == 0 else child_sid
+                dyn_acquired |= _scan_expr(
+                    gen.iter, min_d, max_d, lock_al if gi == 0 else comp_la,
+                    shared_al if gi == 0 else comp_sa, under_dyn or dyn_acquired, iter_sid,
+                )
+                sh_elem = _expr_shared_origins(gen.iter, comp_sa, iter_sid)
+                for tname, _ in collect_target_names(gen.target):
+                    comp_la.pop(tname, None)
+                    if sh_elem:
+                        comp_sa[tname] = sh_elem
+                    else:
+                        comp_sa.pop(tname, None)
+                for cond in gen.ifs:
+                    dyn_acquired |= _scan_expr(
+                        cond, min_d, max_d, comp_la, comp_sa, under_dyn or dyn_acquired, child_sid
+                    )
+            if isinstance(expr, ast.DictComp):
+                dyn_acquired |= _scan_expr(
+                    expr.key, min_d, max_d, comp_la, comp_sa, under_dyn or dyn_acquired, child_sid
+                )
+                dyn_acquired |= _scan_expr(
+                    expr.value, min_d, max_d, comp_la, comp_sa, under_dyn or dyn_acquired, child_sid
+                )
+            else:
+                dyn_acquired |= _scan_expr(
+                    expr.elt, min_d, max_d, comp_la, comp_sa, under_dyn or dyn_acquired, child_sid
+                )
+            return dyn_acquired
+        if isinstance(expr, ast.Lambda):
+            for d in expr.args.defaults:
+                dyn_acquired |= _scan_expr(d, min_d, max_d, lock_al, shared_al, under_dyn, scope_id)
+            for d in expr.args.kw_defaults:
+                if d is not None:
+                    dyn_acquired |= _scan_expr(d, min_d, max_d, lock_al, shared_al, under_dyn, scope_id)
+            return dyn_acquired
+        if isinstance(expr, ast.Call):
+            loc = _loc(expr)
+            # Check explicit lock.acquire() / lock.release() calls inside ANY expression.
+            if isinstance(expr.func, ast.Attribute) and expr.func.attr in ("acquire", "release"):
+                for a in expr.args:
+                    dyn_acquired |= _scan_expr(a, min_d, max_d, lock_al, shared_al, under_dyn, scope_id)
+                for kw in expr.keywords:
+                    dyn_acquired |= _scan_expr(kw.value, min_d, max_d, lock_al, shared_al, under_dyn, scope_id)
+                if id(expr) == skip_acquire_call_id:
+                    return dyn_acquired
+                lks = _resolve_lock_expr(expr.func.value, lock_al, fn, mod, scope, scope_id, mutex_index)
+                recv_txt = ast.unparse(expr.func.value)
+                if expr.func.attr == "acquire":
+                    if not lks or _DYNAMIC_SENTINEL in lks:
+                        _record_dyn(recv_txt, loc)
+                        return True
+                    non_blk = _is_nonblocking_or_timed_acquire(expr)
+                    _do_acquire(lks, loc, recv_txt, min_d, max_d, guaranteed=not non_blk)
+                    return dyn_acquired
+                else:
+                    if not lks or _DYNAMIC_SENTINEL in lks:
+                        _record_dyn(recv_txt, loc)
+                        return dyn_acquired
+                    _do_release(lks, loc, recv_txt, min_d, max_d)
+                    return dyn_acquired
+
+            # Check bound and unbound container-mutating method calls -> record is_write=True!
+            if isinstance(expr.func, ast.Attribute) and expr.func.attr in MUTATING_CONTAINER_METHODS:
+                is_unbound_builtin = False
+                if isinstance(expr.func.value, ast.Name):
+                    bref = scope.resolve_name(expr.func.value.id, scope_id)
+                    if bref.kind == "builtin" and expr.func.value.id in _BUILTIN_CONTAINER_TYPE_NAMES:
+                        is_unbound_builtin = True
+                elif (ch := extract_attr_chain(expr.func.value)) is not None and len(ch) == 2:
+                    if scope.resolve_name(ch[0], scope_id).canonical == "builtins" and ch[1] in _BUILTIN_CONTAINER_TYPE_NAMES:
+                        is_unbound_builtin = True
+
+                for i, a in enumerate(expr.args):
+                    if is_unbound_builtin and i == 0:
+                        _scan_write_base(
+                            a, loc, must, min_d, max_d, lock_al, shared_al, under_dyn, scope_id
+                        )
+                    else:
+                        dyn_acquired |= _scan_expr(
+                            a, min_d, max_d, lock_al, shared_al, under_dyn, scope_id
+                        )
+                for kw in expr.keywords:
+                    dyn_acquired |= _scan_expr(
+                        kw.value, min_d, max_d, lock_al, shared_al, under_dyn, scope_id
+                    )
+                if not is_unbound_builtin:
+                    _scan_write_base(
+                        expr.func.value, loc, must, min_d, max_d, lock_al, shared_al, under_dyn, scope_id
+                    )
+                return dyn_acquired
+
+            # Evaluate call receiver & arguments first.
+            if isinstance(expr.func, ast.Attribute):
+                dyn_acquired |= _scan_expr(
+                    expr.func.value,
+                    min_d,
+                    max_d,
+                    lock_al,
+                    shared_al,
+                    under_dyn,
+                    scope_id,
+                    is_call_target=True,
+                )
+            elif not isinstance(expr.func, ast.Name):
+                dyn_acquired |= _scan_expr(
+                    expr.func, min_d, max_d, lock_al, shared_al, under_dyn, scope_id
+                )
+            for a in expr.args:
+                dyn_acquired |= _scan_expr(
+                    a, min_d, max_d, lock_al, shared_al, under_dyn or dyn_acquired, scope_id
+                )
+            for kw in expr.keywords:
+                dyn_acquired |= _scan_expr(
+                    kw.value, min_d, max_d, lock_al, shared_al, under_dyn or dyn_acquired, scope_id
+                )
+
+            # Resolve workspace callee (intra-module AND cross-module!).
+            ref = scope.resolve_call(expr.func, scope_id)
+            ckey = _resolve_callee_key(ref, mod, callgraph)
+            if ckey is not None and ckey in callgraph.functions:
+                callee_fn, callee_mod = callgraph.functions[ckey]
+                if callee_mod.scope is None:
+                    data.unsupported.append(
+                        (
+                            ReasonCode.UNSUPPORTED_CONSTRUCT,
+                            f"callee `{callee_fn.qualname}` lacks scope information",
+                            loc,
+                        )
+                    )
+                    return dyn_acquired
+
+                # Build call-site parameter lock & shared-state alias bindings.
+                c_params = callee_fn.param_names()
+                is_bound = (
+                    isinstance(expr.func, ast.Attribute)
+                    and callee_fn.has_implicit_receiver()
+                    and not (
+                        isinstance(expr.func.value, ast.Name)
+                        and expr.func.value.id in scope.class_scope_ids
+                        and not callee_fn.is_classmethod
+                    )
+                )
+                offset = 1 if is_bound else 0
+                c_lock_al: dict[str, frozenset[str]] = {}
+                c_shared_al: dict[str, frozenset[str]] = {}
+                for pi, pname in enumerate(c_params):
+                    a_expr: ast.expr | None = None
+                    if offset == 1 and pi == 0 and isinstance(expr.func, ast.Attribute):
+                        a_expr = expr.func.value
+                    else:
+                        pos = pi - offset
+                        if 0 <= pos < len(expr.args) and not isinstance(expr.args[pos], ast.Starred):
+                            a_expr = expr.args[pos]
+                        else:
+                            for kw in expr.keywords:
+                                if kw.arg == pname:
+                                    a_expr = kw.value
+                                    break
+                    if a_expr is not None:
+                        lks = _resolve_lock_expr(a_expr, lock_al, fn, mod, scope, scope_id, mutex_index)
+                        if lks:
+                            c_lock_al[pname] = lks
+                        shs = _expr_shared_origins(a_expr, shared_al, scope_id)
+                        if shs:
+                            c_shared_al[pname] = shs
+
+                if ckey in active:
+                    # Recursive edge: check SCC locks_may_acquire + passed lock aliases for self-deadlock & order edges!
+                    may_acq = set(locks_may_acquire.get(ckey, ()))
+                    for passed_lks in c_lock_al.values():
+                        may_acq.update(lk for lk in passed_lks if lk != _DYNAMIC_SENTINEL)
+                    cur_may = {k for k, v in max_d.items() if v > 0}
+                    for lk in sorted(may_acq):
+                        if lk in cur_may and not _is_lock_reentrant(lk, mutex_index, reentrant_set):
+                            _record_self_dl(lk, loc)
+                        for prev in sorted(cur_may):
+                            if prev != lk:
+                                _record_edge(prev, lk, loc)
+                    return dyn_acquired
+
+                sub_cfg = get_cfg(ckey, callee_fn, callee_mod)  # type: ignore[operator]
+                sub = _analyze_fn_concurrency(
+                    fn_key=ckey,
+                    owner_key=owner_key,
+                    fn=callee_fn,
+                    mod=callee_mod,
+                    cfg=sub_cfg,
+                    callgraph=callgraph,
+                    mutex_index=mutex_index,
+                    locks_may_acquire=locks_may_acquire,
+                    get_cfg=get_cfg,
+                    active=active | {ckey},
+                    initial_min=dict(min_d),
+                    initial_max=dict(max_d),
+                    param_lock_aliases=c_lock_al,
+                    param_shared_aliases=c_shared_al,
+                    extra_reentrant=reentrant_set,
+                    is_entrypoint=False,
+                )
+                data.acquired_locks.update(sub.acquired_locks)
+                for a in sub.accesses:
+                    ak = (a.var_name, a.held_locks, a.location.line, a.location.col, a.is_write, a.under_dynamic_lock)
+                    if ak not in seen_accesses:
+                        seen_accesses.add(ak)
+                        data.accesses.append(a)
+                for e in sub.edges:
+                    ek = (e.src, e.dst, e.location.line, e.location.col, e.owner_key)
+                    if ek not in seen_edges:
+                        seen_edges.add(ek)
+                        data.edges.append(e)
+                for lname, sloc in sub.self_deadlocks:
+                    _record_self_dl(lname, sloc)
+                for l1, l2, mloc in sub.multi_instance_deadlocks:
+                    mk = (l1, l2, mloc.line)
+                    if mk not in seen_multi_dl:
+                        seen_multi_dl.add(mk)
+                        data.multi_instance_deadlocks.append((l1, l2, mloc))
+                for lname, uloc, det in sub.unmatched:
+                    _record_unmatched(lname, uloc, det)
+                for txt, dloc in sub.dynamic_locks:
+                    _record_dyn(txt, dloc)
+                data.unsupported.extend(sub.unsupported)
+                if sub.has_normal_exit:
+                    min_d.clear()
+                    min_d.update(sub.exit_min_depth)
+                    max_d.clear()
+                    max_d.update(sub.exit_max_depth)
+            return dyn_acquired
+
+        for child in ast.iter_child_nodes(expr):
+            if isinstance(child, ast.expr):
+                dyn_acquired |= _scan_expr(
+                    child, min_d, max_d, lock_al, shared_al, under_dyn or dyn_acquired, scope_id
+                )
+        return dyn_acquired
+
+    while worklist:
+        if steps >= max_steps:
+            converged = False
+            break
+        steps += 1
+        worklist.sort(key=lambda bid: rpo_rank.get(bid, len(rpo)))
+        bid = worklist.pop(0)
+        queued.discard(bid)
+        bb = cfg.blocks[bid]
+
+        st_in = in_states[bid]
+        min_d = st_in.min_map()
+        max_d = st_in.max_map()
+        lock_al: dict[str, frozenset[str]] = dict(st_in.lock_aliases)
+        shared_al: dict[str, frozenset[str]] = dict(st_in.shared_aliases)
+        with_locks: dict[int, str] = dict(st_in.with_locks)
+        with_dyn: set[int] = set(st_in.with_dyn)
+        dyn_acq = st_in.dyn_acq
+
+        def _snapshot() -> _LockState:
+            return _LockState(
+                min_depth=_pack_depths(min_d),
+                max_depth=_pack_depths(max_d),
+                lock_aliases=_pack_aliases(lock_al),
+                shared_aliases=_pack_aliases(shared_al),
+                with_locks=tuple(sorted(with_locks.items())),
+                with_dyn=frozenset(with_dyn),
+                dyn_acq=dyn_acq,
+            )
+
+        exc_out: dict[int, _LockState] = {}
+        edge_out: dict[int, _LockState] = {}
+
+        def _route_exception(
+            exc_names: frozenset[str] | None, loc: SourceLocation, snap: _LockState
+        ) -> None:
+            if not bb.exception_succs:
+                _check_exit_leaks(snap.max_map(), loc, f"potential exception at line {loc.line}")
+                return
+            any_catch_all = False
+            all_covered_names: list[str] = []
+            for hbid in bb.exception_succs:
+                hbb = cfg.blocks.get(hbid)
+                if hbb is None:
+                    continue
+                if _is_always_unwind_block(hbb):
+                    any_catch_all = True
+                    exc_out[hbid] = (
+                        _join_lock_state(exc_out[hbid], snap) if hbid in exc_out else snap
+                    )
+                    continue
+                caught = _handler_caught_names(hbb, scope, fn_sid)
+                if caught is None or caught == ():
+                    any_catch_all = True
+                    exc_out[hbid] = (
+                        _join_lock_state(exc_out[hbid], snap) if hbid in exc_out else snap
+                    )
+                    continue
+                all_covered_names.extend(caught)
+                if exc_names is None or any(
+                    exception_is_covered(en, caught, class_bases=scope.class_bases)
+                    or "<unknown>" in caught
+                    for en in exc_names
+                ):
+                    exc_out[hbid] = (
+                        _join_lock_state(exc_out[hbid], snap) if hbid in exc_out else snap
+                    )
+            if not any_catch_all:
+                fully_covered = exc_names is not None and all(
+                    exception_is_covered(en, tuple(all_covered_names), class_bases=scope.class_bases)
+                    for en in exc_names
+                )
+                if not fully_covered:
+                    bypass = _find_bypass_handler(bid, cfg)
+                    if bypass is not None:
+                        exc_out[bypass] = (
+                            _join_lock_state(exc_out[bypass], snap) if bypass in exc_out else snap
+                        )
+                    else:
+                        _check_exit_leaks(
+                            snap.max_map(), loc, f"uncaught exception at line {loc.line}"
+                        )
+
+        def _check_may_raise(ins: object) -> None:
+            sid = getattr(ins, "scope_id", 0) or fn_sid
+            if isinstance(ins, (PhiInstr, JumpInstr, ScopeDeclInstr, TryPushInstr, TryPopInstr, ExceptMatchInstr, WithExitInstr)):
+                return
+            if isinstance(ins, RaiseInstr):
+                return  # Handled explicitly when executing RaiseInstr.
+            if isinstance(ins, ReturnInstr):
+                if ins.value is None:
+                    return
+                excs = _expr_possible_exceptions(
+                    ins.value, fn, cfg, scope, sid, mutex_index, lock_al, min_d
+                )
+            elif isinstance(ins, AssignInstr):
+                if ins.is_ann_only or ins.expr is None:
+                    return
+                excs = _expr_possible_exceptions(
+                    ins.expr, fn, cfg, scope, sid, mutex_index, lock_al, min_d
+                )
+            elif isinstance(ins, ExprInstr):
+                excs = _expr_possible_exceptions(
+                    ins.expr, fn, cfg, scope, sid, mutex_index, lock_al, min_d
+                )
+            elif isinstance(ins, BranchInstr):
+                excs = _expr_possible_exceptions(
+                    ins.cond, fn, cfg, scope, sid, mutex_index, lock_al, min_d
+                )
+            elif isinstance(ins, AssertInstr):
+                excs = frozenset({"AssertionError"})
+            elif isinstance(ins, WithEnterInstr):
+                lks = _resolve_lock_expr(ins.context_expr, lock_al, fn, mod, scope, sid, mutex_index)
+                if lks and _DYNAMIC_SENTINEL not in lks and ins.optional_var is None:
+                    return
+                excs = None
+            elif isinstance(ins, AugAssignInstr):
+                excs = _expr_possible_exceptions(
+                    ins.value, fn, cfg, scope, sid, mutex_index, lock_al, min_d
+                )
+                if isinstance(ins.op, (ast.Div, ast.FloorDiv, ast.Mod)):
+                    excs = None if excs is None else (excs | frozenset({"ZeroDivisionError"}))
+                elif isinstance(ins.target_ast, ast.Subscript):
+                    excs = None if excs is None else (excs | frozenset({"IndexError", "KeyError"}))
+            elif isinstance(ins, (IndexSetInstr, AttrSetInstr, UnpackAssignInstr, DeleteInstr, ForIterStepInstr, MatchCaseInstr, ImportInstr, FuncOrClassDefInstr)):
+                excs = None
+            else:
+                return
+            if excs is None or excs:
+                _route_exception(excs, getattr(ins, "location", fn.location), _snapshot())
+
+        for ins in bb.instrs:
+            _check_may_raise(ins)
+            sid = getattr(ins, "scope_id", 0) or fn_sid
+            under_dyn = dyn_acq or bool(with_dyn)
+
+            if isinstance(ins, (PhiInstr, JumpInstr, ScopeDeclInstr, TryPushInstr, TryPopInstr)):
+                continue
+            if isinstance(ins, UnsupportedStmtInstr):
+                data.unsupported.append((ReasonCode.UNSUPPORTED_CONSTRUCT, ins.reason, ins.location))
+                continue
+            if isinstance(ins, WithEnterInstr):
+                # Scan subexpressions inside context_expr only when it is not a direct lock reference.
+                lks = _resolve_lock_expr(ins.context_expr, lock_al, fn, mod, scope, sid, mutex_index)
+                is_known_non_mutex = _is_known_non_mutex_expr(ins.context_expr, mod, scope, sid)
+                if ins.is_async:
+                    _record_dyn(ast.unparse(ins.context_expr), ins.location)
+                    if not is_known_non_mutex:
+                        with_dyn.add(ins.with_id)
+                elif not lks or _DYNAMIC_SENTINEL in lks:
+                    _scan_expr(ins.context_expr, min_d, max_d, lock_al, shared_al, under_dyn, sid)
+                    _record_dyn(ast.unparse(ins.context_expr), ins.location)
+                    if not is_known_non_mutex:
+                        with_dyn.add(ins.with_id)
+                else:
+                    entered = _do_acquire(
+                        lks, ins.location, ast.unparse(ins.context_expr), min_d, max_d, guaranteed=True
+                    )
+                    if entered is not None:
+                        with_locks[ins.with_id] = entered
+                    else:
+                        with_dyn.add(ins.with_id)
+                if ins.optional_var is not None:
+                    _record_unpack_target(
+                        ins.optional_var,
+                        ins.context_expr,
+                        min_d,
+                        max_d,
+                        lock_al,
+                        shared_al,
+                        dyn_acq or bool(with_dyn),
+                        sid,
+                        ins.location,
+                    )
+                continue
+            if isinstance(ins, WithExitInstr):
+                if ins.with_id in with_locks:
+                    lk = with_locks.pop(ins.with_id)
+                    if lk != _DYNAMIC_SENTINEL:
+                        _do_release(frozenset({lk}), ins.location, lk, min_d, max_d)
+                with_dyn.discard(ins.with_id)
+                continue
+            if isinstance(ins, AssignInstr):
+                if ins.is_ann_only or ins.expr is None:
+                    continue
+                if _scan_expr(ins.expr, min_d, max_d, lock_al, shared_al, under_dyn, sid):
+                    dyn_acq = True
+                if not ins.is_synthetic:
+                    tgt_node = ast.Name(id=ins.target.name, ctx=ast.Store())
+                    tgt_node.lineno = ins.location.line
+                    tgt_node.col_offset = ins.location.col
+                    _record_write_ast(
+                        tgt_node, min_d, max_d, lock_al, shared_al, dyn_acq or bool(with_dyn), sid, ins.expr
+                    )
+                else:
+                    nl = _resolve_lock_expr(ins.expr, lock_al, fn, mod, scope, sid, mutex_index)
+                    if nl:
+                        lock_al[ins.target.name] = nl
+                    ns = _expr_shared_origins(ins.expr, shared_al, sid)
+                    if ns:
+                        shared_al[ins.target.name] = ns
+                continue
+            if isinstance(ins, UnpackAssignInstr):
+                if _scan_expr(ins.expr, min_d, max_d, lock_al, shared_al, under_dyn, sid):
+                    dyn_acq = True
+                _record_unpack_target(
+                    ins.target, ins.expr, min_d, max_d, lock_al, shared_al, dyn_acq or bool(with_dyn), sid, ins.location
+                )
+                continue
+            if isinstance(ins, AugAssignInstr):
+                if _scan_expr(ins.value, min_d, max_d, lock_al, shared_al, under_dyn, sid):
+                    dyn_acq = True
+                cur_dyn = dyn_acq or bool(with_dyn)
+                if isinstance(ins.target_ast, ast.Name):
+                    # Also handle `alias += [1]` where `alias` aliases a shared mutable container.
+                    must_now = frozenset(k for k, v in min_d.items() if v > 0)
+                    for sh in sorted(shared_al.get(ins.target_ast.id, ())):
+                        _record_access(sh, must_now, ins.location, is_write=True, under_dyn=cur_dyn)
+                _record_write_ast(ins.target_ast, min_d, max_d, lock_al, shared_al, cur_dyn, sid)
+                continue
+            if isinstance(ins, IndexSetInstr):
+                if _scan_expr(ins.value, min_d, max_d, lock_al, shared_al, under_dyn, sid):
+                    dyn_acq = True
+                _record_write_ast(
+                    ins.target_ast, min_d, max_d, lock_al, shared_al, dyn_acq or bool(with_dyn), sid
+                )
+                continue
+            if isinstance(ins, AttrSetInstr):
+                if _scan_expr(ins.value, min_d, max_d, lock_al, shared_al, under_dyn, sid):
+                    dyn_acq = True
+                _record_write_ast(
+                    ins.target_ast, min_d, max_d, lock_al, shared_al, dyn_acq or bool(with_dyn), sid
+                )
+                continue
+            if isinstance(ins, DeleteInstr):
+                for tgt in ins.targets:
+                    _record_write_ast(tgt, min_d, max_d, lock_al, shared_al, under_dyn, sid)
+                continue
+            if isinstance(ins, ForIterStepInstr):
+                if _scan_expr(ins.iter_expr, min_d, max_d, lock_al, shared_al, under_dyn, sid):
+                    dyn_acq = True
+                _record_unpack_target(
+                    ins.target,
+                    ins.iter_expr,
+                    min_d,
+                    max_d,
+                    lock_al,
+                    shared_al,
+                    dyn_acq or bool(with_dyn),
+                    sid,
+                    ins.location,
+                    is_element_bind=True,
+                )
+                continue
+            if isinstance(ins, ExprInstr):
+                if _scan_expr(ins.expr, min_d, max_d, lock_al, shared_al, under_dyn, sid):
+                    dyn_acq = True
+                continue
+            if isinstance(ins, AssertInstr):
+                if _scan_expr(ins.test, min_d, max_d, lock_al, shared_al, under_dyn, sid):
+                    dyn_acq = True
+                if ins.msg is not None:
+                    if _scan_expr(ins.msg, min_d, max_d, lock_al, shared_al, dyn_acq or bool(with_dyn), sid):
+                        dyn_acq = True
+                continue
+            if isinstance(ins, ExceptMatchInstr):
+                if ins.exc_type is not None:
+                    _scan_expr(ins.exc_type, min_d, max_d, lock_al, shared_al, under_dyn, sid, is_call_target=True)
+                if ins.alias_var is not None:
+                    lock_al.pop(ins.alias_var.name, None)
+                    shared_al.pop(ins.alias_var.name, None)
+                continue
+            if isinstance(ins, BranchInstr):
+                # Recognize `if lock.acquire(blocking=False):` so true branch holds lock and false does not!
+                if (
+                    isinstance(ins.cond, ast.Call)
+                    and isinstance(ins.cond.func, ast.Attribute)
+                    and ins.cond.func.attr == "acquire"
+                    and _is_nonblocking_or_timed_acquire(ins.cond)
+                ):
+                    if _scan_expr(
+                        ins.cond,
+                        min_d,
+                        max_d,
+                        lock_al,
+                        shared_al,
+                        under_dyn,
+                        sid,
+                        skip_acquire_call_id=id(ins.cond),
+                    ):
+                        dyn_acq = True
+                    lks = _resolve_lock_expr(
+                        ins.cond.func.value, lock_al, fn, mod, scope, sid, mutex_index
+                    )
+                    false_snap = _snapshot()
+                    t_min = dict(min_d)
+                    t_max = dict(max_d)
+                    t_dyn = dyn_acq
+                    if not lks or _DYNAMIC_SENTINEL in lks:
+                        _record_dyn(ast.unparse(ins.cond.func.value), ins.location)
+                        t_dyn = True
+                    else:
+                        _do_acquire(
+                            lks, ins.location, ast.unparse(ins.cond.func.value), t_min, t_max, guaranteed=True
+                        )
+                    edge_out[ins.true_bb] = _LockState(
+                        min_depth=_pack_depths(t_min),
+                        max_depth=_pack_depths(t_max),
+                        lock_aliases=_pack_aliases(lock_al),
+                        shared_aliases=_pack_aliases(shared_al),
+                        with_locks=tuple(sorted(with_locks.items())),
+                        with_dyn=frozenset(with_dyn),
+                        dyn_acq=t_dyn,
+                    )
+                    edge_out[ins.false_bb] = false_snap
+                else:
+                    if _scan_expr(ins.cond, min_d, max_d, lock_al, shared_al, under_dyn, sid):
+                        dyn_acq = True
+                continue
+            if isinstance(ins, MatchCaseInstr):
+                if _scan_expr(ins.subject, min_d, max_d, lock_al, shared_al, under_dyn, sid):
+                    dyn_acq = True
+                cur_dyn = dyn_acq or bool(with_dyn)
+                c_min, c_max = dict(min_d), dict(max_d)
+                c_la, c_sa = dict(lock_al), dict(shared_al)
+                subj_lks = _resolve_lock_expr(ins.subject, lock_al, fn, mod, scope, sid, mutex_index)
+                subj_sh = _expr_shared_origins(ins.subject, shared_al, sid)
+                is_direct = isinstance(ins.pattern, ast.MatchAs) and ins.pattern.pattern is None
+                must_now = frozenset(k for k, v in c_min.items() if v > 0)
+                for bv in ins.bound_vars:
+                    if bv.name in fn_scope.globals_declared:
+                        _record_access(
+                            f"{mod.module_name}.{bv.name}", must_now, ins.location, is_write=True, under_dyn=cur_dyn
+                        )
+                    elif bv.name in fn_scope.nonlocals_declared:
+                        _record_access(
+                            f"{mod.module_name}.<nonlocal>.{bv.name}",
+                            must_now,
+                            ins.location,
+                            is_write=True,
+                            under_dyn=cur_dyn,
+                        )
+                    elif is_direct and subj_lks:
+                        c_la[bv.name] = subj_lks
+                    else:
+                        c_la.pop(bv.name, None)
+                    if subj_sh:
+                        c_sa[bv.name] = subj_sh
+                    else:
+                        c_sa.pop(bv.name, None)
+                c_dyn = dyn_acq
+                if ins.guard is not None:
+                    if _scan_expr(ins.guard, c_min, c_max, c_la, c_sa, cur_dyn, sid):
+                        c_dyn = True
+                edge_out[ins.true_bb] = _LockState(
+                    min_depth=_pack_depths(c_min),
+                    max_depth=_pack_depths(c_max),
+                    lock_aliases=_pack_aliases(c_la),
+                    shared_aliases=_pack_aliases(c_sa),
+                    with_locks=tuple(sorted(with_locks.items())),
+                    with_dyn=frozenset(with_dyn),
+                    dyn_acq=c_dyn,
+                )
+                if ins.false_bb != ins.true_bb:
+                    edge_out[ins.false_bb] = _snapshot()
+                continue
+            if isinstance(ins, ReturnInstr):
+                if ins.value is not None:
+                    if _scan_expr(ins.value, min_d, max_d, lock_al, shared_al, under_dyn, sid):
+                        dyn_acq = True
+                _check_exit_leaks(max_d, ins.location, "return")
+                if not data.has_normal_exit:
+                    data.has_normal_exit = True
+                    data.exit_min_depth = dict(min_d)
+                    data.exit_max_depth = dict(max_d)
+                else:
+                    all_k = set(data.exit_min_depth) | set(min_d) | set(data.exit_max_depth) | set(max_d)
+                    data.exit_min_depth = {
+                        k: min(data.exit_min_depth.get(k, 0), min_d.get(k, 0))
+                        for k in all_k
+                        if min(data.exit_min_depth.get(k, 0), min_d.get(k, 0)) > 0
+                    }
+                    data.exit_max_depth = {
+                        k: max(data.exit_max_depth.get(k, 0), max_d.get(k, 0))
+                        for k in all_k
+                        if max(data.exit_max_depth.get(k, 0), max_d.get(k, 0)) > 0
+                    }
+                continue
+            if isinstance(ins, RaiseInstr):
+                if ins.exc is not None:
+                    if _scan_expr(ins.exc, min_d, max_d, lock_al, shared_al, under_dyn, sid):
+                        dyn_acq = True
+                if ins.cause is not None:
+                    if _scan_expr(ins.cause, min_d, max_d, lock_al, shared_al, dyn_acq or bool(with_dyn), sid):
+                        dyn_acq = True
+                excs = _raised_exc_names(ins.exc, scope, sid)
+                _route_exception(excs, ins.location, _snapshot())
+                continue
+            if isinstance(ins, ImportInstr):
+                for bv in ins.bound_vars:
+                    lock_al.pop(bv.name, None)
+                    shared_al.pop(bv.name, None)
+                continue
+            if isinstance(ins, FuncOrClassDefInstr):
+                stmt = ins.stmt
+                for dec in stmt.decorator_list:
+                    _scan_expr(dec, min_d, max_d, lock_al, shared_al, under_dyn, sid)
+                if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    for d in stmt.args.defaults:
+                        _scan_expr(d, min_d, max_d, lock_al, shared_al, under_dyn, sid)
+                    for d in stmt.args.kw_defaults:
+                        if d is not None:
+                            _scan_expr(d, min_d, max_d, lock_al, shared_al, under_dyn, sid)
+                lock_al.pop(ins.target.name, None)
+                shared_al.pop(ins.target.name, None)
+
+        end_snap = _snapshot()
+
+        def _propagate(dst: int, st: _LockState) -> None:
+            if dst not in cfg.blocks:
+                return
+            if dst not in in_states:
+                in_states[dst] = st
+                if dst not in queued:
+                    queued.add(dst)
+                    worklist.append(dst)
+                return
+            joined = _join_lock_state(in_states[dst], st)
+            if joined != in_states[dst]:
+                in_states[dst] = joined
+                if dst not in queued:
+                    queued.add(dst)
+                    worklist.append(dst)
+
+        for dst in bb.normal_succs:
+            _propagate(dst, edge_out.get(dst, end_snap))
+        for dst, est in exc_out.items():
+            _propagate(dst, est)
+
+    if not converged:
+        data.unsupported.append(
+            (
+                ReasonCode.SOLVER_UNKNOWN,
+                f"lockset dataflow for `{fn.qualname}` did not converge within {max_steps} iterations",
+                fn.location,
+            )
+        )
+    return data
+
+
+_NON_MUTEX_CTORS: frozenset[str] = frozenset(
+    {
+        "asyncio.Lock",
+        "asyncio.Semaphore",
+        "asyncio.BoundedSemaphore",
+        "threading.Semaphore",
+        "threading.BoundedSemaphore",
+        "threading.Event",
+        "threading.Barrier",
+        "contextlib.nullcontext",
+        "builtins.open",
+    }
+)
+
+
+def _is_known_non_mutex_expr(
+    expr: ast.expr, mod: ParsedModule, scope: ModuleScope, scope_id: int
+) -> bool:
+    """Return True when ``expr`` clearly constructs or names a non-exclusive context manager."""
+    if isinstance(expr, ast.Call):
+        ref = scope.resolve_call(expr.func, scope_id)
+        return ref.canonical in _NON_MUTEX_CTORS
+    if isinstance(expr, ast.Name) and mod.tree is not None:
+        aliases = scope.module_scope().import_aliases
+        for stmt in mod.tree.body:
+            val: ast.expr | None = None
+            if isinstance(stmt, ast.Assign) and any(
+                isinstance(t, ast.Name) and t.id == expr.id for t in stmt.targets
+            ):
+                val = stmt.value
+            elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.target.id == expr.id:
+                val = stmt.value
+            if isinstance(val, ast.Call):
+                chain = extract_attr_chain(val.func)
+                if chain is not None:
+                    full = ".".join([aliases.get(chain[0], chain[0]), *chain[1:]])
+                    if full in _NON_MUTEX_CTORS:
+                        return True
+    return False
+
+
+def _is_immutable_or_callable_import(
+    canonical: str,
+    mutex_index: _WorkspaceMutexIndex,
+    callgraph: CallGraph,
+) -> bool:
+    if canonical in callgraph.functions or canonical in callgraph.canonical_to_key:
+        return True
+    if "." in canonical:
+        mname, sym = canonical.rsplit(".", 1)
+        other = mutex_index.modules_by_name.get(mname)
+        if other is not None and other.scope is not None:
+            if sym in other.scope.immutable_constants:
+                return True
+            if sym in other.scope.class_scope_ids:
+                return True
+            if sym in other.scope.module_scope().local_funcs:
+                return True
+    if canonical in ("math.pi", "math.e", "math.tau", "math.inf", "math.nan"):
+        return True
+    return False
+
+
+# ---------------------------------------------------------------------------
+# All cyclic SCCs in the global lock-order graph (iterative Tarjan)
+# ---------------------------------------------------------------------------
+
+
+def _find_all_lock_cycles(
+    graph: Mapping[str, list[LockEdge]],
+) -> list[tuple[list[str], list[LockEdge], set[str]]]:
+    """Return ``(cycle_nodes, cycle_edges, all_owner_keys_in_scc)`` for every cyclic SCC."""
+    all_nodes: set[str] = set(graph.keys())
+    for edges in graph.values():
+        for e in edges:
+            all_nodes.add(e.dst)
+
+    index_counter = 0
+    index: dict[str, int] = {}
+    lowlink: dict[str, int] = {}
+    t_stack: list[str] = []
+    on_stack: set[str] = set()
+    sccs: list[set[str]] = []
+
+    for root in sorted(all_nodes):
+        if root in index:
+            continue
+        call_stack: list[tuple[str, list[str], int]] = []
+        index[root] = lowlink[root] = index_counter
+        index_counter += 1
+        t_stack.append(root)
+        on_stack.add(root)
+        nbrs_root = sorted({e.dst for e in graph.get(root, ())})
+        call_stack.append((root, nbrs_root, 0))
+
+        while call_stack:
+            u, nbrs, pos = call_stack[-1]
+            if pos < len(nbrs):
+                call_stack[-1] = (u, nbrs, pos + 1)
+                v = nbrs[pos]
+                if v not in index:
+                    index[v] = lowlink[v] = index_counter
+                    index_counter += 1
+                    t_stack.append(v)
+                    on_stack.add(v)
+                    call_stack.append((v, sorted({e.dst for e in graph.get(v, ())}), 0))
+                elif v in on_stack and index[v] < lowlink[u]:
+                    lowlink[u] = index[v]
+            else:
+                call_stack.pop()
+                if call_stack:
+                    parent = call_stack[-1][0]
+                    if lowlink[u] < lowlink[parent]:
+                        lowlink[parent] = lowlink[u]
+                if lowlink[u] == index[u]:
+                    comp: set[str] = set()
+                    while True:
+                        w = t_stack.pop()
+                        on_stack.remove(w)
+                        comp.add(w)
+                        if w == u:
+                            break
+                    sccs.append(comp)
+
+    cycles: list[tuple[list[str], list[LockEdge], set[str]]] = []
+    for comp in sccs:
+        internal_edges: list[LockEdge] = [
+            e for u in sorted(comp) for e in graph.get(u, ()) if e.dst in comp
+        ]
+        if len(comp) == 1 and not internal_edges:
+            continue
+        owners = {e.owner_key for e in internal_edges if e.owner_key}
+        cyc_nodes, cyc_edges = _extract_cycle_in_scc(comp, graph)
+        cycles.append((cyc_nodes, cyc_edges, owners))
+    return cycles
+
+
+def _extract_cycle_in_scc(
+    comp: set[str], graph: Mapping[str, list[LockEdge]]
+) -> tuple[list[str], list[LockEdge]]:
+    color: dict[str, int] = {}
+    node_stack: list[str] = []
+    edge_stack: list[LockEdge] = []
+
+    def _dfs(u: str) -> tuple[list[str], list[LockEdge]] | None:
+        color[u] = 1
+        node_stack.append(u)
+        for edge in graph.get(u, ()):
+            v = edge.dst
+            if v not in comp:
+                continue
+            if color.get(v, 0) == 1:
+                start = node_stack.index(v)
+                return ([*node_stack[start:], v], [*edge_stack[start:], edge])
+            if color.get(v, 0) == 0:
+                edge_stack.append(edge)
+                found = _dfs(v)
+                edge_stack.pop()
+                if found is not None:
+                    return found
+        node_stack.pop()
+        color[u] = 2
+        return None
+
+    for start in sorted(comp):
+        if color.get(start, 0) == 0:
+            found = _dfs(start)
+            if found is not None:
+                return found
+    ordered = sorted(comp)
+    edges = [e for u in ordered for e in graph.get(u, ()) if e.dst in comp]
+    return (ordered, edges)
+
+
+__all__ = [
+    "LockEdge",
+    "SharedAccess",
+    "check_thread_safe_all",
+]

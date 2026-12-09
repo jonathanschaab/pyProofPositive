@@ -1,0 +1,930 @@
+"""Top-level pipeline orchestrator wiring Stages 1-4 into AnalysisReport."""
+
+from __future__ import annotations
+
+import ast
+import logging
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+
+from guarantees.analyzer.backends.concurrency import check_thread_safe_all
+from guarantees.analyzer.backends.effects import (
+    EffectSummary,
+    check_effect_guarantee,
+    compute_effect_summaries,
+)
+from guarantees.analyzer.backends.probabilistic import check_percentile_complexity
+from guarantees.analyzer.backends.resources import (
+    check_complexity,
+    check_max_memory,
+    check_terminates,
+)
+from guarantees.analyzer.backends.security import (
+    check_constant_time,
+    check_no_leak,
+    check_sanitized,
+)
+from guarantees.analyzer.backends.shapes import (
+    _ARRAY_MODULES,
+    _ARRAY_MODULE_PREFIXES,
+    _REDUCTION_OPS,
+    _UNARY_PRESERVING_OPS,
+    check_broadcast_safe,
+    check_preserves_shape,
+)
+from guarantees.analyzer.backends.smt_relational import (
+    check_idempotent,
+    check_monotonic,
+    check_roundtrip,
+)
+from guarantees.analyzer.backends.smt_single import (
+    RequiresConsistencyResult,
+    RequiresStatus,
+    check_ensures,
+    check_no_nan_or_inf,
+    check_no_raise,
+    check_requires_consistency,
+    check_returns,
+)
+from guarantees.analyzer.callgraph import CallGraph
+from guarantees.analyzer.config import AnalyzerConfig
+from guarantees.analyzer.gatekeeper import GatekeeperResult, check_verifiable_subset
+from guarantees.analyzer.ir import SSACFG, TensorType, parse_type_annotation
+from guarantees.analyzer.lowering import lower_to_ssa
+from guarantees.analyzer.parser import (
+    METADATA_ONLY_KINDS,
+    ParsedFunction,
+    ParsedGuarantee,
+    ParsedModule,
+    parse_file,
+    parse_source,
+)
+from guarantees.analyzer.results import (
+    AnalysisReport,
+    CheckResult,
+    Hint,
+    MissingBackendError,
+    Outcome,
+    ProofBasis,
+    ReasonCode,
+)
+from guarantees.analyzer.stubs import StubRegistry
+from guarantees.specs import GuaranteeKind
+
+_LOG = logging.getLogger(__name__)
+
+_SKIP_DIRS = frozenset(
+    {
+        ".git",
+        ".venv",
+        "venv",
+        "__pycache__",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+        "build",
+        "dist",
+    }
+)
+
+_EFFECT_KINDS = frozenset(
+    {
+        GuaranteeKind.PURE,
+        GuaranteeKind.READ_ONLY,
+        GuaranteeKind.NO_IO,
+        GuaranteeKind.NON_BLOCKING,
+        GuaranteeKind.DETERMINISTIC,
+    }
+)
+
+_SHAPE_KINDS = frozenset({GuaranteeKind.PRESERVES_SHAPE, GuaranteeKind.BROADCAST_SAFE})
+
+_ALLOWED_SHAPE_OPS = frozenset(
+    _UNARY_PRESERVING_OPS
+    | _REDUCTION_OPS
+    | {"clip", "clamp", "transpose", "swapaxes", "matmul", "dot", "reshape", "softmax"}
+)
+
+VALID_ONLY_GUARANTEES: frozenset[str] = frozenset(
+    {g.value for g in GuaranteeKind if g not in METADATA_ONLY_KINDS} | {GuaranteeKind.REQUIRES.value}
+)
+
+
+def analyze_source(
+    source: str,
+    *,
+    filename: str = "<string>",
+    module_name: str = "__main__",
+    config: AnalyzerConfig | None = None,
+) -> AnalysisReport:
+    """Analyze a single Python source string and return a structured :class:`AnalysisReport`."""
+    cfg = config or AnalyzerConfig()
+    mod = parse_source(source, filename=filename, module_name=module_name)
+    sibling_dirs = (
+        (Path(filename).parent,)
+        if filename != "<string>" and Path(filename).parent.exists()
+        else ()
+    )
+    return _analyze_modules([mod], cfg, sibling_dirs=sibling_dirs)
+
+
+def analyze_file(path: str | Path, *, config: AnalyzerConfig | None = None) -> AnalysisReport:
+    """Analyze a single Python source file."""
+    return analyze_paths([Path(path)], config=config)
+
+
+def analyze_paths(
+    paths: Sequence[str | Path],
+    *,
+    config: AnalyzerConfig | None = None,
+) -> AnalysisReport:
+    """Discover and analyze Python files across files and directories jointly."""
+    cfg = config or AnalyzerConfig()
+    discovered = _discover_python_files([Path(p) for p in paths])
+    modules = [parse_file(f, search_root=root) for f, root in discovered]
+    sibling_dirs = tuple(dict.fromkeys(f.resolve().parent for f, _ in discovered))
+    return _analyze_modules(modules, cfg, sibling_dirs=sibling_dirs)
+
+
+def _discover_python_files(paths: list[Path]) -> list[tuple[Path, Path | None]]:
+    """Return deduplicated ``(file_path, search_root)`` pairs for ``.py`` files.
+
+    Directory exclusions apply strictly to components relative to each target
+    directory (never ancestor path components outside the user-requested root),
+    and directories or broken symlinks named ``*.py`` are skipped.
+    """
+    found: list[tuple[Path, Path | None]] = []
+    seen: set[Path] = set()
+    for p in paths:
+        rp = p.resolve()
+        if rp.is_file() and rp.suffix == ".py":
+            if rp not in seen:
+                seen.add(rp)
+                found.append((rp, rp.parent))
+        elif rp.is_dir():
+            for child in sorted(rp.rglob("*.py")):
+                try:
+                    rel_parts = child.relative_to(rp).parts
+                except ValueError:
+                    rel_parts = child.parts
+                if any(part in _SKIP_DIRS for part in rel_parts[:-1]):
+                    continue
+                if not child.is_file():
+                    continue
+                rc = child.resolve()
+                if not rc.is_file():
+                    continue
+                if rc not in seen:
+                    seen.add(rc)
+                    found.append((rc, rp))
+    return found
+
+
+def _collect_tensor_var_names(fn: ParsedFunction, mod: ParsedModule) -> set[str]:
+    """Identify local names initialized from ``Shape``-annotated parameters or ops."""
+    from guarantees.analyzer.types import annotation_scope_id
+
+    ann_sid = annotation_scope_id(fn.node, mod.scope)
+    body_sid = id(fn.node) if mod.scope is not None else None
+    tensor_vars: set[str] = set()
+    for arg in fn.iter_arg_nodes():
+        if isinstance(
+            parse_type_annotation(arg.annotation, scope=mod.scope, scope_id=ann_sid), TensorType
+        ):
+            tensor_vars.add(arg.arg)
+    changed = True
+    while changed:
+        changed = False
+        for node in ast.walk(fn.node):
+            if isinstance(node, ast.Assign):
+                if _expr_is_tensor_like(node.value, tensor_vars):
+                    for tgt in node.targets:
+                        if isinstance(tgt, ast.Name) and tgt.id not in tensor_vars:
+                            tensor_vars.add(tgt.id)
+                            changed = True
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                if isinstance(
+                    parse_type_annotation(node.annotation, scope=mod.scope, scope_id=body_sid),
+                    TensorType,
+                ) or (node.value is not None and _expr_is_tensor_like(node.value, tensor_vars)):
+                    if node.target.id not in tensor_vars:
+                        tensor_vars.add(node.target.id)
+                        changed = True
+    return tensor_vars
+
+
+def _expr_is_tensor_like(expr: ast.expr, tensor_vars: set[str]) -> bool:
+    if isinstance(expr, ast.Name):
+        return expr.id in tensor_vars
+    if isinstance(expr, ast.Attribute) and expr.attr == "T":
+        return _expr_is_tensor_like(expr.value, tensor_vars)
+    if isinstance(expr, ast.BinOp):
+        return _expr_is_tensor_like(expr.left, tensor_vars) or _expr_is_tensor_like(
+            expr.right, tensor_vars
+        )
+    if isinstance(expr, ast.UnaryOp):
+        return _expr_is_tensor_like(expr.operand, tensor_vars)
+    if isinstance(expr, ast.IfExp):
+        return _expr_is_tensor_like(expr.body, tensor_vars) and _expr_is_tensor_like(
+            expr.orelse, tensor_vars
+        )
+    if isinstance(expr, ast.Call):
+        if isinstance(expr.func, ast.Attribute) and expr.func.attr in _ALLOWED_SHAPE_OPS:
+            if _expr_is_tensor_like(expr.func.value, tensor_vars):
+                return True
+            if any(_expr_is_tensor_like(a, tensor_vars) for a in expr.args):
+                return True
+        elif isinstance(expr.func, ast.Name) and expr.func.id in _ALLOWED_SHAPE_OPS:
+            if any(_expr_is_tensor_like(a, tensor_vars) for a in expr.args):
+                return True
+    return False
+
+
+def _is_allowlisted_shape_call(
+    call: ast.Call,
+    fn: ParsedFunction,
+    mod: ParsedModule,
+    tensor_vars: set[str],
+) -> bool:
+    """Return True iff ``call`` targets an explicitly modeled array/tensor shape op."""
+    scope = mod.scope
+    if scope is None:
+        return False
+    sid = id(fn.node)
+    func = call.func
+    if isinstance(func, ast.Name):
+        if func.id in tensor_vars:
+            return False
+        ref = scope.resolve_name(func.id, sid)
+        if ref.is_shadowed_builtin or ref.canonical is None:
+            return False
+        if ref.canonical == "builtins.abs":
+            return True
+        if any(ref.canonical.startswith(pref) for pref in _ARRAY_MODULE_PREFIXES):
+            op = ref.canonical.rsplit(".", 1)[-1]
+            return op in _ALLOWED_SHAPE_OPS
+        return False
+
+    if isinstance(func, ast.Attribute):
+        op = func.attr
+        if op not in _ALLOWED_SHAPE_OPS:
+            return False
+        ref = scope.resolve_call(func, sid)
+        if ref.kind == "import" and ref.canonical is not None:
+            if any(ref.canonical.startswith(pref) for pref in _ARRAY_MODULE_PREFIXES):
+                return True
+            if ref.canonical == "builtins.abs":
+                return True
+            return False
+        root: ast.AST = func.value
+        while isinstance(root, ast.Attribute):
+            root = root.value
+        if isinstance(root, ast.Name) and root.id not in tensor_vars:
+            rref = scope.resolve_name(root.id, sid)
+            if rref.kind == "import":
+                return rref.canonical in _ARRAY_MODULES
+        return _expr_is_tensor_like(func.value, tensor_vars)
+
+    return False
+
+
+def _find_allowlisted_shape_gate_callees(
+    fn: ParsedFunction,
+    mod: ParsedModule,
+    gate: GatekeeperResult,
+) -> tuple[bool, set[str]]:
+    """Verify every gatekeeper rejection is strictly an allowlisted shape operation.
+
+    Returns ``(all_allowlisted, allowlisted_callee_labels)``.
+    """
+    if not gate.hints or mod.scope is None:
+        return (False, set())
+
+    calls_by_loc: dict[tuple[int, int], list[ast.Call]] = {}
+    for node in ast.walk(fn.node):
+        if isinstance(node, ast.Call):
+            calls_by_loc.setdefault((node.lineno, node.col_offset), []).append(node)
+
+    tensor_vars = _collect_tensor_var_names(fn, mod)
+    sid = id(fn.node)
+    allowlisted_labels: set[str] = set()
+
+    for hint in gate.hints:
+        if hint.code not in (ReasonCode.MISSING_CALLEE_SPEC, ReasonCode.DYNAMIC_CALL):
+            return (False, set())
+        if hint.location.file != fn.filename:
+            return (False, set())
+        candidates = calls_by_loc.get((hint.location.line, hint.location.col), [])
+        if not candidates:
+            return (False, set())
+        if not all(_is_allowlisted_shape_call(c, fn, mod, tensor_vars) for c in candidates):
+            return (False, set())
+        for c in candidates:
+            ref = mod.scope.resolve_call(c.func, sid)
+            if ref.canonical:
+                allowlisted_labels.add(ref.canonical)
+    return (True, allowlisted_labels)
+
+
+def _format_requires_result(
+    fn: ParsedFunction,
+    spec: ParsedGuarantee,
+    req_res: RequiresConsistencyResult,
+) -> CheckResult:
+    if req_res.status is RequiresStatus.SAT:
+        return CheckResult(
+            function=fn.name,
+            qualname=fn.qualname,
+            guarantee="requires",
+            outcome=Outcome.VERIFIED,
+            proof_basis=ProofBasis.DEDUCTIVE_SMT,
+            message=f"Verified @requires precondition on `{fn.qualname}` is satisfiable.",
+            location=spec.location,
+        )
+    if req_res.status is RequiresStatus.UNSAT:
+        return CheckResult(
+            function=fn.name,
+            qualname=fn.qualname,
+            guarantee="requires",
+            outcome=Outcome.REFUTED,
+            proof_basis=ProofBasis.COUNTEREXAMPLE_SMT,
+            reason_code=req_res.reason_code or ReasonCode.INVALID_SPEC,
+            message=req_res.detail or f"Refuted @requires: precondition on `{fn.qualname}` is unsatisfiable.",
+            location=spec.location,
+            hints=req_res.hints,
+        )
+    if req_res.status is RequiresStatus.TIMEOUT:
+        return CheckResult(
+            function=fn.name,
+            qualname=fn.qualname,
+            guarantee="requires",
+            outcome=Outcome.INCONCLUSIVE,
+            proof_basis=ProofBasis.SOLVER_TIMEOUT,
+            reason_code=ReasonCode.SOLVER_TIMEOUT,
+            message=req_res.detail or f"Cannot verify @requires on `{fn.qualname}`: solver timed out.",
+            location=spec.location,
+            hints=req_res.hints,
+        )
+    if req_res.status is RequiresStatus.UNKNOWN:
+        return CheckResult(
+            function=fn.name,
+            qualname=fn.qualname,
+            guarantee="requires",
+            outcome=Outcome.INCONCLUSIVE,
+            proof_basis=ProofBasis.SOLVER_UNKNOWN,
+            reason_code=ReasonCode.SOLVER_UNKNOWN,
+            message=req_res.detail or f"Cannot verify @requires on `{fn.qualname}`: solver returned unknown.",
+            location=spec.location,
+            hints=req_res.hints,
+        )
+    return CheckResult(
+        function=fn.name,
+        qualname=fn.qualname,
+        guarantee="requires",
+        outcome=Outcome.INCONCLUSIVE,
+        proof_basis=ProofBasis.UNPROVEN_SUBSET,
+        reason_code=req_res.reason_code or ReasonCode.UNSUPPORTED_CONSTRUCT,
+        message=req_res.detail or f"Cannot verify @requires on `{fn.qualname}`: unsupported predicate.",
+        location=spec.location,
+        hints=req_res.hints,
+    )
+
+
+def _missing_backend_result(
+    fn: ParsedFunction, kind: GuaranteeKind, spec: ParsedGuarantee, exc: MissingBackendError
+) -> CheckResult:
+    return CheckResult(
+        function=fn.name,
+        qualname=fn.qualname,
+        guarantee=kind.value,
+        outcome=Outcome.INCONCLUSIVE,
+        proof_basis=ProofBasis.MISSING_BACKEND,
+        reason_code=ReasonCode.MISSING_BACKEND,
+        message=f"Cannot verify @{kind.value}: {exc}",
+        location=spec.location,
+        hints=(
+            Hint(
+                code=ReasonCode.MISSING_BACKEND,
+                message=str(exc),
+                location=spec.location,
+                suggestion="Install Z3 via `pip install pyProofPositive[analyzer]`.",
+            ),
+        ),
+    )
+
+
+def _analyze_modules(
+    modules: list[ParsedModule],
+    cfg: AnalyzerConfig,
+    *,
+    sibling_dirs: tuple[Path, ...] = (),
+) -> AnalysisReport:
+    stubs = StubRegistry.load(
+        cli_dirs=cfg.stub_paths,
+        project_dirs=cfg.project_stub_paths,
+        sibling_dirs=sibling_dirs,
+    )
+    results: list[CheckResult] = []
+    warnings: list[str] = []
+    missing_stub_names: set[str] = set()
+
+    if stubs.diagnostics:
+        for sdiag in stubs.diagnostics:
+            _LOG.info("Stub diagnostic: %s", sdiag)
+        warnings.append(
+            f"Loaded stubs with {len(stubs.diagnostics)} diagnostic(s); "
+            "re-run with --verbose for details."
+        )
+
+    valid_modules: list[ParsedModule] = []
+    for mod in modules:
+        for diag in mod.diagnostics:
+            results.append(
+                CheckResult(
+                    function=diag.function,
+                    qualname=diag.function,
+                    guarantee="parse",
+                    outcome=Outcome.INCONCLUSIVE,
+                    proof_basis=ProofBasis.GATEKEEPER_REJECTED,
+                    reason_code=diag.code,
+                    message=diag.message,
+                    location=diag.location,
+                    hints=(
+                        Hint(
+                            code=diag.code,
+                            message=diag.message,
+                            location=diag.location,
+                            suggestion=diag.suggestion,
+                        ),
+                    ),
+                )
+            )
+        if mod.tree is not None and mod.scope is not None:
+            valid_modules.append(mod)
+
+    callgraph = CallGraph.build(valid_modules)
+
+    # Collision-safe workspace map: include unique callgraph keys and unambiguous canonical names.
+    workspace_funcs: dict[str, ParsedFunction] = {}
+    smt_workspace_funcs: dict[str, tuple[ParsedFunction, ParsedModule]] = {}
+    for mod in valid_modules:
+        for fn in mod.functions:
+            key = callgraph.key_for_function(fn)
+            workspace_funcs[key] = fn
+            smt_workspace_funcs[key] = (fn, mod)
+            if fn.canonical_name not in callgraph.canonical_collisions and not fn.is_duplicate_def:
+                workspace_funcs[fn.canonical_name] = fn
+                smt_workspace_funcs[fn.canonical_name] = (fn, mod)
+
+    # Stage 3: Build immutable SSA CFG cache once per function for all Stage 4 backends.
+    cfgs: dict[str, SSACFG] = {}
+    for mod in valid_modules:
+        for fn in mod.functions:
+            key = callgraph.key_for_function(fn)
+            cfgs[key] = lower_to_ssa(fn, mod)
+
+    effect_summaries = compute_effect_summaries(
+        callgraph, stubs, infer_private_helpers=cfg.infer_private_helpers, cfgs=cfgs
+    )
+    thread_safe_results = check_thread_safe_all(callgraph, cfgs=cfgs)
+
+    for mod in valid_modules:
+        for fn in mod.functions:
+            if not fn.has_guarantees and not fn.diagnostics:
+                continue
+            if (
+                cfg.only_functions
+                and fn.name not in cfg.only_functions
+                and fn.qualname not in cfg.only_functions
+                and fn.canonical_name not in cfg.only_functions
+            ):
+                continue
+
+            # Always surface shadowed decorator / invalid spec diagnostics even when
+            # metadata-only decorators (e.g. @sanitizer, @input_dist) also survive.
+            if fn.diagnostics:
+                for diag in fn.diagnostics:
+                    results.append(
+                        CheckResult(
+                            function=fn.name,
+                            qualname=fn.qualname,
+                            guarantee="decorator",
+                            outcome=Outcome.INCONCLUSIVE,
+                            proof_basis=ProofBasis.GATEKEEPER_REJECTED,
+                            reason_code=diag.code,
+                            message=diag.message,
+                            location=diag.location,
+                            hints=(
+                                Hint(
+                                    code=diag.code,
+                                    message=diag.message,
+                                    location=diag.location,
+                                    suggestion=diag.suggestion,
+                                ),
+                            ),
+                        )
+                    )
+                if not fn.has_guarantees:
+                    continue
+
+            verifiable_specs = [g for g in fn.guarantees if g.kind not in METADATA_ONLY_KINDS]
+            req_specs = fn.get_guarantees(GuaranteeKind.REQUIRES)
+            if req_specs:
+                if not verifiable_specs or GuaranteeKind.REQUIRES.value in cfg.only_guarantees:
+                    verifiable_specs.append(req_specs[0])
+
+            if cfg.only_guarantees:
+                verifiable_specs = [
+                    g for g in verifiable_specs if g.kind.value in cfg.only_guarantees
+                ]
+            if not verifiable_specs:
+                continue
+
+            # Deduplicate stacked @thread_safe and @requires entries to prevent double-counting.
+            deduped_specs: list[ParsedGuarantee] = []
+            seen_singleton_kinds: set[GuaranteeKind] = set()
+            for g in verifiable_specs:
+                if g.kind in (GuaranteeKind.THREAD_SAFE, GuaranteeKind.REQUIRES):
+                    if g.kind in seen_singleton_kinds:
+                        continue
+                    seen_singleton_kinds.add(g.kind)
+                deduped_specs.append(g)
+            verifiable_specs = deduped_specs
+
+            # Flag same-scope duplicate or colliding cross-module canonical definitions cleanly.
+            if fn.is_duplicate_def or fn.canonical_name in callgraph.canonical_collisions:
+                reason_msg = (
+                    f"Duplicate definition of `{fn.qualname}` in module `{mod.module_name}`."
+                    if fn.is_duplicate_def
+                    else f"Canonical module/function name collision for `{fn.canonical_name}` across analyzed files."
+                )
+                hint = Hint(
+                    code=ReasonCode.INVALID_SPEC,
+                    message=reason_msg,
+                    location=fn.location,
+                    suggestion="Ensure each decorated function has a unique qualified/module name (add __init__.py files for distinct packages).",
+                )
+                for g in verifiable_specs:
+                    results.append(
+                        CheckResult(
+                            function=fn.name,
+                            qualname=fn.qualname,
+                            guarantee=g.kind.value,
+                            outcome=Outcome.INCONCLUSIVE,
+                            proof_basis=ProofBasis.GATEKEEPER_REJECTED,
+                            reason_code=ReasonCode.INVALID_SPEC,
+                            message=f"Cannot verify @{g.kind.value}: {reason_msg}",
+                            location=g.location,
+                            hints=(hint,),
+                        )
+                    )
+                continue
+
+            key = callgraph.key_for_function(fn)
+            fn_cfg = cfgs[key]
+
+            # Stage 2: Verifiable Subset Gatekeeper
+            gate = check_verifiable_subset(
+                fn,
+                mod,
+                stubs,
+                workspace_funcs,
+                infer_private_helpers=cfg.infer_private_helpers,
+            )
+
+            all_shape_ok, allowlisted_shape_labels = (False, set())
+            if not gate.accepted and any(g.kind in _SHAPE_KINDS for g in verifiable_specs):
+                all_shape_ok, allowlisted_shape_labels = _find_allowlisted_shape_gate_callees(
+                    fn, mod, gate
+                )
+
+            all_specs_are_shape = all(g.kind in _SHAPE_KINDS for g in verifiable_specs)
+            if gate.missing_callees and not (all_shape_ok and all_specs_are_shape):
+                for mc in gate.missing_callees:
+                    if all_shape_ok and mc in allowlisted_shape_labels:
+                        continue
+                    _LOG.info("Missing guarantee/stub for callee %s (in %s)", mc, fn.qualname)
+                    missing_stub_names.add(mc)
+
+            # Evaluate @requires consistency once per function when reachable by any backend.
+            req_res: RequiresConsistencyResult | None = None
+            req_missing_err: MissingBackendError | None = None
+            will_run_any = gate.accepted or (
+                all_shape_ok and any(g.kind in _SHAPE_KINDS for g in verifiable_specs)
+            )
+            if will_run_any and req_specs:
+                try:
+                    req_res = check_requires_consistency(
+                        fn, mod, stubs, timeout_ms=cfg.timeout_ms, cfg=fn_cfg
+                    )
+                    if req_res.status is RequiresStatus.UNSAT and req_res.detail:
+                        warnings.append(req_res.detail)
+                except MissingBackendError as exc:
+                    req_missing_err = exc
+
+            if not gate.accepted:
+                all_missing_stub = bool(gate.hints) and all(
+                    h.code is ReasonCode.MISSING_CALLEE_SPEC for h in gate.hints
+                )
+                first = gate.hints[0]
+                basis = (
+                    ProofBasis.MISSING_STUB
+                    if all_missing_stub
+                    else ProofBasis.GATEKEEPER_REJECTED
+                )
+                for g in verifiable_specs:
+                    if g.kind in _SHAPE_KINDS and all_shape_ok:
+                        results.append(
+                            _dispatch_single(
+                                fn,
+                                mod,
+                                g,
+                                key,
+                                fn_cfg,
+                                cfgs,
+                                smt_workspace_funcs,
+                                callgraph,
+                                stubs,
+                                effect_summaries,
+                                thread_safe_results,
+                                cfg,
+                                req_res=req_res,
+                                req_missing_err=req_missing_err,
+                            )
+                        )
+                        continue
+                    results.append(
+                        CheckResult(
+                            function=fn.name,
+                            qualname=fn.qualname,
+                            guarantee=g.kind.value,
+                            outcome=Outcome.INCONCLUSIVE,
+                            proof_basis=basis,
+                            reason_code=first.code,
+                            message=f"Cannot verify @{g.kind.value}: {first.message}",
+                            location=first.location,
+                            hints=gate.hints,
+                        )
+                    )
+                continue
+
+            # Stage 4: Dispatch each guarantee to its verification backend
+            for g in verifiable_specs:
+                results.append(
+                    _dispatch_single(
+                        fn,
+                        mod,
+                        g,
+                        key,
+                        fn_cfg,
+                        cfgs,
+                        smt_workspace_funcs,
+                        callgraph,
+                        stubs,
+                        effect_summaries,
+                        thread_safe_results,
+                        cfg,
+                        req_res=req_res,
+                        req_missing_err=req_missing_err,
+                    )
+                )
+
+    if missing_stub_names:
+        sorted_missing = sorted(missing_stub_names)
+        preview = ", ".join(sorted_missing[:6])
+        extra = f" (+{len(sorted_missing) - 6} more)" if len(sorted_missing) > 6 else ""
+        warnings.append(
+            f"{len(sorted_missing)} external/unannotated callee(s) lacked guarantees or "
+            f".guarantees.pyi stubs: {preview}{extra}."
+        )
+
+    return AnalysisReport.create(results=results, warnings=warnings)
+
+
+def _dispatch_single(
+    fn: ParsedFunction,
+    mod: ParsedModule,
+    spec: ParsedGuarantee,
+    key: str,
+    fn_cfg: SSACFG,
+    cfgs: Mapping[str, SSACFG],
+    workspace_funcs: Mapping[str, tuple[ParsedFunction, ParsedModule]],
+    callgraph: CallGraph,
+    stubs: StubRegistry,
+    effect_summaries: Mapping[str, EffectSummary],
+    thread_safe_results: Mapping[str, CheckResult],
+    cfg: AnalyzerConfig,
+    *,
+    req_res: RequiresConsistencyResult | None = None,
+    req_missing_err: MissingBackendError | None = None,
+) -> CheckResult:
+    kind = spec.kind
+    eff = effect_summaries.get(key, EffectSummary())
+
+    try:
+        if kind in _EFFECT_KINDS:
+            return check_effect_guarantee(fn, kind, spec.location, eff, cfg=fn_cfg)
+        if kind is GuaranteeKind.THREAD_SAFE:
+            ts_res = thread_safe_results.get(key)
+            if ts_res is not None:
+                return ts_res
+            return CheckResult(
+                function=fn.name,
+                qualname=fn.qualname,
+                guarantee="thread_safe",
+                outcome=Outcome.INCONCLUSIVE,
+                proof_basis=ProofBasis.UNPROVEN_SUBSET,
+                reason_code=ReasonCode.INVALID_SPEC,
+                message=f"Cannot verify @thread_safe: no concurrency summary recorded for `{fn.qualname}`.",
+                location=spec.location,
+            )
+        if kind is GuaranteeKind.SANITIZED:
+            return check_sanitized(fn, mod, spec, callgraph, stubs, cfg=fn_cfg, cfgs=cfgs)
+        if kind is GuaranteeKind.NO_LEAK:
+            return check_no_leak(
+                fn, mod, spec, callgraph, stubs, timeout_ms=cfg.timeout_ms, cfg=fn_cfg, cfgs=cfgs
+            )
+        if kind is GuaranteeKind.CONSTANT_TIME:
+            return check_constant_time(
+                fn, mod, spec, callgraph, stubs, timeout_ms=cfg.timeout_ms, cfg=fn_cfg, cfgs=cfgs
+            )
+        if kind is GuaranteeKind.REQUIRES:
+            if req_missing_err is not None:
+                raise req_missing_err
+            resolved_req = (
+                req_res
+                if req_res is not None
+                else check_requires_consistency(fn, mod, stubs, timeout_ms=cfg.timeout_ms, cfg=fn_cfg)
+            )
+            return _format_requires_result(fn, spec, resolved_req)
+        if kind is GuaranteeKind.ENSURES:
+            return check_ensures(
+                fn,
+                mod,
+                spec,
+                stubs,
+                timeout_ms=cfg.timeout_ms,
+                bmc_depth=cfg.bmc_depth,
+                cfg=fn_cfg,
+                cfgs=cfgs,
+                workspace_funcs=workspace_funcs,
+            )
+        if kind is GuaranteeKind.RETURNS:
+            return check_returns(
+                fn,
+                mod,
+                spec,
+                stubs,
+                timeout_ms=cfg.timeout_ms,
+                bmc_depth=cfg.bmc_depth,
+                cfg=fn_cfg,
+                cfgs=cfgs,
+                workspace_funcs=workspace_funcs,
+            )
+        if kind is GuaranteeKind.NO_RAISE:
+            return check_no_raise(
+                fn,
+                mod,
+                spec,
+                stubs,
+                timeout_ms=cfg.timeout_ms,
+                bmc_depth=cfg.bmc_depth,
+                cfg=fn_cfg,
+                cfgs=cfgs,
+                workspace_funcs=workspace_funcs,
+            )
+        if kind is GuaranteeKind.NO_NAN_OR_INF:
+            return check_no_nan_or_inf(
+                fn,
+                mod,
+                spec,
+                stubs,
+                timeout_ms=cfg.timeout_ms,
+                bmc_depth=cfg.bmc_depth,
+                cfg=fn_cfg,
+                cfgs=cfgs,
+                workspace_funcs=workspace_funcs,
+            )
+        if kind is GuaranteeKind.TERMINATES:
+            return check_terminates(
+                fn,
+                mod,
+                spec,
+                callgraph,
+                stubs,
+                timeout_ms=cfg.timeout_ms,
+                bmc_depth=cfg.bmc_depth,
+                cfg=fn_cfg,
+                cfgs=cfgs,
+            )
+        if kind is GuaranteeKind.COMPLEXITY:
+            return check_complexity(
+                fn,
+                mod,
+                spec,
+                callgraph,
+                stubs,
+                timeout_ms=cfg.timeout_ms,
+                bmc_depth=cfg.bmc_depth,
+                cfg=fn_cfg,
+                cfgs=cfgs,
+            )
+        if kind is GuaranteeKind.MAX_MEMORY:
+            return check_max_memory(
+                fn,
+                mod,
+                spec,
+                callgraph,
+                stubs,
+                timeout_ms=cfg.timeout_ms,
+                bmc_depth=cfg.bmc_depth,
+                cfg=fn_cfg,
+                cfgs=cfgs,
+            )
+        if kind is GuaranteeKind.PERCENTILE_COMPLEXITY:
+            return check_percentile_complexity(
+                fn,
+                mod,
+                spec,
+                callgraph,
+                stubs,
+                allow_exec=cfg.allow_exec,
+                max_steps=cfg.sprt_max_steps,
+                timeout_ms=cfg.timeout_ms,
+                bmc_depth=cfg.bmc_depth,
+                cfg=fn_cfg,
+                cfgs=cfgs,
+            )
+        if kind is GuaranteeKind.IDEMPOTENT:
+            return check_idempotent(
+                fn,
+                mod,
+                spec,
+                stubs,
+                eff,
+                timeout_ms=cfg.timeout_ms,
+                bmc_depth=cfg.bmc_depth,
+                cfg=fn_cfg,
+                cfgs=cfgs,
+                workspace_funcs=workspace_funcs,
+            )
+        if kind is GuaranteeKind.MONOTONIC:
+            return check_monotonic(
+                fn,
+                mod,
+                spec,
+                stubs,
+                eff,
+                anti=False,
+                timeout_ms=cfg.timeout_ms,
+                bmc_depth=cfg.bmc_depth,
+                cfg=fn_cfg,
+                cfgs=cfgs,
+                workspace_funcs=workspace_funcs,
+            )
+        if kind is GuaranteeKind.ANTI_MONOTONIC:
+            return check_monotonic(
+                fn,
+                mod,
+                spec,
+                stubs,
+                eff,
+                anti=True,
+                timeout_ms=cfg.timeout_ms,
+                bmc_depth=cfg.bmc_depth,
+                cfg=fn_cfg,
+                cfgs=cfgs,
+                workspace_funcs=workspace_funcs,
+            )
+        if kind is GuaranteeKind.ROUNDTRIP:
+            return check_roundtrip(
+                fn,
+                mod,
+                spec,
+                callgraph,
+                stubs,
+                eff,
+                effect_summaries=effect_summaries,
+                timeout_ms=cfg.timeout_ms,
+                bmc_depth=cfg.bmc_depth,
+                cfg=fn_cfg,
+                cfgs=cfgs,
+                workspace_funcs=workspace_funcs,
+            )
+        if kind is GuaranteeKind.PRESERVES_SHAPE:
+            return check_preserves_shape(fn, mod, spec, timeout_ms=cfg.timeout_ms, cfg=fn_cfg)
+        if kind is GuaranteeKind.BROADCAST_SAFE:
+            return check_broadcast_safe(fn, mod, spec, timeout_ms=cfg.timeout_ms, cfg=fn_cfg)
+    except MissingBackendError as exc:
+        return _missing_backend_result(fn, kind, spec, exc)
+
+    return CheckResult(
+        function=fn.name,
+        qualname=fn.qualname,
+        guarantee=kind.value,
+        outcome=Outcome.INCONCLUSIVE,
+        proof_basis=ProofBasis.UNPROVEN_SUBSET,
+        reason_code=ReasonCode.UNSUPPORTED_CONSTRUCT,
+        message=f"Cannot verify @{kind.value}: no backend registered.",
+        location=spec.location,
+    )
