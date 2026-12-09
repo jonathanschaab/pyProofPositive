@@ -2944,3 +2944,381 @@ def test_list_append_stub_declares_linear_worst_case_complexity() -> None:
     assert entry is not None
     specs = entry.get(GuaranteeKind.COMPLEXITY)
     assert any(s.complexity_bound == O("n") for s in specs)
+
+
+@pytest.mark.parametrize(
+    ("src", "expected_outcome"),
+    [
+        (
+            """
+import json
+from guarantees import O, complexity
+
+@complexity(O("1"))
+def f(payload: str) -> object:
+    return json.loads(s=payload)
+""",
+            Outcome.INCONCLUSIVE,
+        ),
+        (
+            """
+import json
+from guarantees import O, complexity
+
+@complexity(O("n"))
+def f(payload: str) -> object:
+    return json.loads(s=payload)
+""",
+            Outcome.VERIFIED,
+        ),
+        (
+            """
+import json
+from guarantees import O, complexity
+
+@complexity(O("n"))
+def f(payload: str) -> object:
+    return json.loads(s=payload, cls=None)
+""",
+            Outcome.VERIFIED,
+        ),
+        (
+            """
+import html
+from guarantees import O, complexity
+
+@complexity(O("1"))
+def f(payload: str) -> str:
+    return html.escape(s=payload)
+""",
+            Outcome.INCONCLUSIVE,
+        ),
+        (
+            """
+import html
+from guarantees import O, complexity
+
+@complexity(O("n"))
+def f(payload: str) -> str:
+    return html.escape(s=payload, quote=False)
+""",
+            Outcome.VERIFIED,
+        ),
+        (
+            """
+import html
+from guarantees import O, complexity
+
+@complexity(O("1"))
+def f(payload: str) -> str:
+    return html.unescape(s=payload)
+""",
+            Outcome.INCONCLUSIVE,
+        ),
+        (
+            """
+import html
+from guarantees import O, complexity
+
+@complexity(O("n"))
+def f(payload: str) -> str:
+    return html.unescape(s=payload)
+""",
+            Outcome.VERIFIED,
+        ),
+        (
+            """
+import shlex
+from guarantees import O, complexity
+
+@complexity(O("1"))
+def f(payload: str) -> str:
+    return shlex.quote(s=payload)
+""",
+            Outcome.INCONCLUSIVE,
+        ),
+        (
+            """
+import shlex
+from guarantees import O, complexity
+
+@complexity(O("n"))
+def f(payload: str) -> str:
+    return shlex.quote(s=payload)
+""",
+            Outcome.VERIFIED,
+        ),
+        (
+            """
+import re
+from guarantees import O, complexity
+
+@complexity(O("1"))
+def f(payload: str) -> str:
+    return re.escape(pattern=payload)
+""",
+            Outcome.INCONCLUSIVE,
+        ),
+        (
+            """
+import re
+from guarantees import O, complexity
+
+@complexity(O("n"))
+def f(payload: str) -> str:
+    return re.escape(pattern=payload)
+""",
+            Outcome.VERIFIED,
+        ),
+        (
+            """
+import random
+from guarantees import O, complexity
+
+@complexity(O("1"))
+def f(xs: list[int]) -> None:
+    random.shuffle(x=xs)
+""",
+            Outcome.INCONCLUSIVE,
+        ),
+        (
+            """
+import random
+from guarantees import O, complexity
+
+@complexity(O("n"))
+def f(xs: list[int]) -> None:
+    random.shuffle(x=xs)
+""",
+            Outcome.VERIFIED,
+        ),
+        (
+            """
+from guarantees import O, complexity
+
+@complexity(O("1"))
+def f(payload: str) -> str:
+    return str(object=payload)
+""",
+            Outcome.INCONCLUSIVE,
+        ),
+        (
+            """
+from guarantees import O, complexity
+
+@complexity(O("n^2"))
+def f(payload: str) -> str:
+    return str(object=payload)
+""",
+            Outcome.VERIFIED,
+        ),
+        (
+            """
+import json
+from guarantees import O, complexity
+
+@complexity(O("n"))
+def f(payload: str) -> object:
+    return json.loads(cls=None)
+""",
+            Outcome.INCONCLUSIVE,
+        ),
+        (
+            """
+import json
+from guarantees import O, complexity
+
+@complexity(O("n"))
+def f(payload: str) -> object:
+    return json.loads(payload, s=payload)
+""",
+            Outcome.INCONCLUSIVE,
+        ),
+        (
+            """
+from guarantees import O, complexity
+
+@complexity(O("1"))
+def f() -> str:
+    return str(encoding="utf-8")
+""",
+            Outcome.INCONCLUSIVE,
+        ),
+        (
+            """
+from guarantees import O, complexity
+
+@complexity(O("1"))
+def f(xs: list[int]) -> int:
+    return xs.pop(index=0)
+""",
+            Outcome.INCONCLUSIVE,
+        ),
+        (
+            """
+from guarantees import O, complexity
+
+@complexity(O("1"))
+def f() -> tuple[str, list[int], dict[str, int]]:
+    return (str(), list(), dict(a=1, b=2))
+""",
+            Outcome.VERIFIED,
+        ),
+        (
+            """
+from guarantees import O, complexity
+
+@complexity(O("1"))
+def f(d: dict[str, int]) -> dict[str, int]:
+    return dict(**d)
+""",
+            Outcome.INCONCLUSIVE,
+        ),
+    ],
+    ids=[
+        "json_loads_kw_not_O1",
+        "json_loads_kw_On",
+        "json_loads_kw_cls_none_On",
+        "html_escape_kw_not_O1",
+        "html_escape_kw_quote_false_On",
+        "html_unescape_kw_not_O1",
+        "html_unescape_kw_On",
+        "shlex_quote_kw_not_O1",
+        "shlex_quote_kw_On",
+        "re_escape_kw_not_O1",
+        "re_escape_kw_On",
+        "random_shuffle_kw_not_O1",
+        "random_shuffle_kw_On",
+        "str_object_kw_not_O1",
+        "str_object_kw_On2",
+        "json_loads_missing_s_inconclusive",
+        "json_loads_duplicate_s_inconclusive",
+        "str_encoding_without_object_inconclusive",
+        "list_pop_kw_inconclusive",
+        "zero_arg_ctors_and_dict_literal_kwargs_O1",
+        "dict_kw_unpack_inconclusive",
+    ],
+)
+def test_keyword_argument_primitives_infer_operand_complexity(
+    src: str, expected_outcome: Outcome
+) -> None:
+    res = find_check(analyze_source(src), "complexity", function="f")
+    assert res.outcome is expected_outcome
+
+
+@pytest.mark.parametrize(
+    ("src", "expected_cost", "expected_size_id", "expected_unknown"),
+    [
+        (
+            "import json\ndef f(payload: str) -> object:\n    return json.loads(s=payload)\n",
+            "n",
+            "payload",
+            False,
+        ),
+        (
+            "import html\ndef f(payload: str) -> str:\n    return html.escape(s=payload, quote=False)\n",
+            "n",
+            "payload",
+            False,
+        ),
+        (
+            "def f(payload: str) -> str:\n    return str(object=payload)\n",
+            "n^2",
+            "payload",
+            False,
+        ),
+        (
+            "def f() -> str:\n    return str()\n",
+            "1",
+            None,
+            False,
+        ),
+        (
+            "import json\ndef f() -> object:\n    return json.loads(cls=None)\n",
+            "unknown",
+            None,
+            True,
+        ),
+        (
+            "import json\ndef f(kw: dict[str, str]) -> object:\n    return json.loads(**kw)\n",
+            "unknown",
+            None,
+            True,
+        ),
+    ],
+    ids=[
+        "json_loads_kw_size_expr",
+        "html_escape_kw_size_expr",
+        "str_object_kw_size_expr",
+        "str_zero_arg_const",
+        "json_loads_missing_s_unknown",
+        "json_loads_kw_unpack_unknown",
+    ],
+)
+def test_lowering_ghost_ticks_bind_keyword_operands_and_flag_unresolved(
+    src: str,
+    expected_cost: str,
+    expected_size_id: str | None,
+    expected_unknown: bool,
+) -> None:
+    import ast
+
+    mod = parse_source(src)
+    cfg = lower_to_ssa(mod.functions[0], mod)
+    ticks = [t for t in cfg.all_ghost_ticks() if t.canonical_callee is not None]
+    assert len(ticks) == 1
+    tick = ticks[0]
+    assert tick.cost_expr == expected_cost
+    assert tick.is_unknown is expected_unknown
+    if expected_size_id is None:
+        assert tick.size_expr is None
+    else:
+        assert isinstance(tick.size_expr, ast.Name)
+        assert tick.size_expr.id == expected_size_id
+
+
+@pytest.mark.parametrize(
+    ("src", "expected_outcome"),
+    [
+        (
+            """
+from guarantees import max_memory
+
+@max_memory(bytes=512)
+def f(xs: list[int]) -> str:
+    return str(object=xs)
+""",
+            Outcome.INCONCLUSIVE,
+        ),
+        (
+            """
+from guarantees import max_memory
+
+@max_memory(bytes=512)
+def f(s: str) -> str:
+    return str(object=s)
+""",
+            Outcome.VERIFIED,
+        ),
+        (
+            """
+from guarantees import max_memory
+
+@max_memory(bytes=512)
+def f(d: dict[str, int], other: dict[str, int]) -> None:
+    d.update(**other)
+""",
+            Outcome.INCONCLUSIVE,
+        ),
+    ],
+    ids=[
+        "str_object_kw_dynamic_list_inconclusive",
+        "str_object_kw_existing_str_verified",
+        "dict_update_kw_unpack_inconclusive",
+    ],
+)
+def test_memory_backend_binds_str_object_keyword_and_rejects_update_kw_unpack(
+    src: str, expected_outcome: Outcome
+) -> None:
+    res = find_check(analyze_source(src), "max_memory", function="f")
+    assert res.outcome is expected_outcome

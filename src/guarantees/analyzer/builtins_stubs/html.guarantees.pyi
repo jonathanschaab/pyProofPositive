@@ -14,6 +14,6 @@ def escape(s: str, quote: bool = True) -> str: ...
 
 @pure
 @terminates
-@no_raise(allowed=(TypeError,))
+@no_raise(allowed=(TypeError, ValueError))
 @complexity(O("n"))
 def unescape(s: str) -> str: ...

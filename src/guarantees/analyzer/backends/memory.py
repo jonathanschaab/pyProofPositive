@@ -48,7 +48,13 @@ from guarantees.analyzer.backends.termination import (
     verify_while_termination,
 )
 from guarantees.analyzer.callgraph import CallGraph
-from guarantees.analyzer.cost_model import DEFAULT_MEMORY_MODEL, MemoryModel
+from guarantees.analyzer.cost_model import (
+    DEFAULT_MEMORY_MODEL,
+    Arg0ResolutionStatus,
+    MemoryModel,
+    lookup_primitive_cost_spec,
+    resolve_primitive_arg0,
+)
 from guarantees.analyzer.exceptions_hierarchy import BUILTIN_EXCEPTION_NAMES, normalize_exc_name
 from guarantees.analyzer.ir import (
     INT_T,
@@ -3205,8 +3211,10 @@ def _expr_alloc_bytes(
 
         # Scalar-returning builtins with size caveats.
         if canon == "builtins.int":
+            if any(isinstance(a, ast.Starred) for a in node.args) or any(kw.arg is None for kw in node.keywords):
+                return None
             if not node.args:
-                return _AllocBound(tu + mem.int_bytes, tl)
+                return _AllocBound(tu + mem.int_bytes, tl) if not node.keywords else None
             ak = _infer_kind(node.args[0], st, mod, sid)
             if ak in ("int", "bool", "float"):
                 return _AllocBound(tu + mem.int_bytes, tl)
@@ -3224,12 +3232,25 @@ def _expr_alloc_bytes(
         if canon == "builtins.divmod":
             return _AllocBound(tu + mem.tuple_header_bytes + 2 * (mem.tuple_slot_bytes + mem.int_bytes), tl)
         if canon in ("builtins.str", "builtins.repr"):
-            if not node.args:
+            pspec = lookup_primitive_cost_spec(canon)
+            if pspec is None or len(node.args) > 1:
+                return None
+            arg0_res = resolve_primitive_arg0(pspec, node.args, node.keywords, allow_extra_kwargs=False)
+            if arg0_res.status is Arg0ResolutionStatus.OMITTED_DEFAULT:
                 return _AllocBound(tu + mem.str_header_bytes, tl)
-            if canon == "builtins.str" and _infer_kind(node.args[0], st, mod, sid) == "str":
+            if arg0_res.status is Arg0ResolutionStatus.UNRESOLVED or arg0_res.expr is None:
+                _note(
+                    ReasonCode.MEMORY_UNPROVEN,
+                    f"`{canon}` allocation on line {node.lineno} has unmodeled or variadic arguments.",
+                    node,
+                    "Pass an explicit single argument to `str()`/`repr()` under `@max_memory`.",
+                )
+                return None
+            arg0 = arg0_res.expr
+            if canon == "builtins.str" and _infer_kind(arg0, st, mod, sid) == "str":
                 return _AllocBound(tu, tl)
-            if isinstance(node.args[0], ast.Constant):
-                nch = len(str(node.args[0].value) if canon == "builtins.str" else repr(node.args[0].value))
+            if isinstance(arg0, ast.Constant):
+                nch = len(str(arg0.value) if canon == "builtins.str" else repr(arg0.value))
                 add_b = mem.str_header_bytes + nch * mem.str_char_bytes
                 return _AllocBound(tu + add_b, tl + add_b)
             _note(
@@ -3362,8 +3383,10 @@ def _expr_alloc_bytes(
             if attr == "setdefault" and (rkind == "dict" or canon == "dict.setdefault"):
                 return _AllocBound(tu + mem.dict_entry_bytes + mem.int_bytes, tl)
             if attr == "update" and (rkind in ("dict", "set") or canon in ("dict.update", "set.update")):
+                if any(isinstance(a, ast.Starred) for a in margs) or any(kw.arg is None for kw in node.keywords):
+                    return None
                 is_dict_u = rkind == "dict" or canon == "dict.update"
-                if is_dict_u and len(margs) > 1:
+                if (is_dict_u and len(margs) > 1) or (not is_dict_u and node.keywords):
                     return None
                 entry_b = mem.dict_entry_bytes if is_dict_u else mem.set_entry_bytes
                 cnt = z3.IntVal(len(node.keywords))

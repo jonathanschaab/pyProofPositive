@@ -211,7 +211,7 @@ async def spin_forever() -> None:
             ReasonCode.NONDETERMINISTIC_OP,
         ),
         (
-            "from guarantees import deterministic\n@deterministic\ndef f(s: set[int]) -> int:\n    total = 0\n    for v in s:\n        total += v\n    return total\n",
+            "from guarantees import deterministic\n@deterministic\ndef f(s: set[int]) -> list[int]:\n    out: list[int] = []\n    for v in s:\n        out.append(v)\n    return out\n",
             Outcome.REFUTED,
             ProofBasis.COUNTEREXAMPLE_STATIC,
             ReasonCode.NONDETERMINISTIC_OP,

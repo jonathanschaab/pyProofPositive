@@ -1057,12 +1057,12 @@ def test_malformed_stub_override_shadows_lower_precedence_stub(tmp_path: Path) -
     ("allowed", "outcome", "reason"),
     [
         (
-            "re.PatternError, TypeError, OverflowError, RecursionError",
+            "re.PatternError, TypeError, ValueError, OverflowError, RecursionError",
             Outcome.REFUTED,
             ReasonCode.UNHANDLED_RAISE,
         ),
         (
-            "re.PatternError, TypeError, IndexError, OverflowError, RecursionError",
+            "re.PatternError, TypeError, ValueError, IndexError, OverflowError, RecursionError",
             Outcome.VERIFIED,
             None,
         ),
@@ -1090,7 +1090,7 @@ def test_re_sub_stub_declares_unknown_group_index_error(
         (
             "re.match",
             "return re.match(pat, s) is not None",
-            "re.PatternError, TypeError, RecursionError",
+            "re.PatternError, TypeError, ValueError, RecursionError",
             "bool",
             Outcome.INCONCLUSIVE,
             ReasonCode.UNSUPPORTED_CONSTRUCT,
@@ -1098,7 +1098,7 @@ def test_re_sub_stub_declares_unknown_group_index_error(
         (
             "re.search",
             "return re.search(pat, s) is not None",
-            "re.PatternError, TypeError, RecursionError",
+            "re.PatternError, TypeError, ValueError, RecursionError",
             "bool",
             Outcome.INCONCLUSIVE,
             ReasonCode.UNSUPPORTED_CONSTRUCT,
@@ -1106,7 +1106,7 @@ def test_re_sub_stub_declares_unknown_group_index_error(
         (
             "re.sub",
             'return re.sub(pat, "x", s)',
-            "re.PatternError, TypeError, IndexError, RecursionError",
+            "re.PatternError, TypeError, ValueError, IndexError, RecursionError",
             "str",
             Outcome.VERIFIED,
             None,
@@ -1158,7 +1158,7 @@ def test_re_stubs_declare_overflow_error_for_large_quantifiers(
         (
             "re.match",
             "return re.match(pat, s) is not None",
-            "re.PatternError, TypeError, OverflowError",
+            "re.PatternError, TypeError, ValueError, OverflowError",
             "bool",
             Outcome.INCONCLUSIVE,
             ReasonCode.UNSUPPORTED_CONSTRUCT,
@@ -1166,7 +1166,7 @@ def test_re_stubs_declare_overflow_error_for_large_quantifiers(
         (
             "re.search",
             "return re.search(pat, s) is not None",
-            "re.PatternError, TypeError, OverflowError",
+            "re.PatternError, TypeError, ValueError, OverflowError",
             "bool",
             Outcome.INCONCLUSIVE,
             ReasonCode.UNSUPPORTED_CONSTRUCT,
@@ -1174,7 +1174,7 @@ def test_re_stubs_declare_overflow_error_for_large_quantifiers(
         (
             "re.sub",
             'return re.sub(pat, "x", s)',
-            "re.PatternError, TypeError, IndexError, OverflowError",
+            "re.PatternError, TypeError, ValueError, IndexError, OverflowError",
             "str",
             Outcome.VERIFIED,
             None,
@@ -1856,3 +1856,220 @@ def f() -> float:
     assert res.outcome is Outcome.REFUTED
     assert res.counterexample is not None
     assert res.counterexample.exception_type == "TypeError"
+
+
+@pytest.mark.parametrize(
+    ("canonical", "call_src", "expect_bound"),
+    [
+        ("builtins.pow", "pow(2, 3)", True),
+        ("builtins.pow", "pow(2, 3, 5)", True),
+        ("builtins.pow", "pow(2, 3, None)", True),
+        ("builtins.pow", "pow(base=2, exp=3, mod=5)", True),
+        ("builtins.pow", "pow(2)", False),
+        ("builtins.pow", "pow(2, 3, 5, 7)", False),
+        ("builtins.pow", "pow(2, 3, bad=1)", False),
+        ("random.shuffle", "shuffle([1, 2])", True),
+        ("random.shuffle", "shuffle(x=[1, 2])", True),
+        ("random.shuffle", "shuffle(seq=[1, 2])", False),
+        ("re.match", 'match("a", "A", flags=0)', True),
+        ("re.search", 'search("a", "A", flags=0)', True),
+        ("re.sub", 'sub("a", "b", "aa", count=1, flags=0)', True),
+        ("os.getenv", 'getenv("K", "default")', True),
+        ("builtins.round", "round(number=3.5, ndigits=1)", True),
+    ],
+    ids=[
+        "pow_two_pos",
+        "pow_three_pos_mod",
+        "pow_mod_none",
+        "pow_all_keywords",
+        "pow_missing_exp",
+        "pow_too_many_args",
+        "pow_unexpected_kw",
+        "shuffle_pos",
+        "shuffle_kw_x",
+        "shuffle_kw_seq_rejected",
+        "re_match_flags_kw",
+        "re_search_flags_kw",
+        "re_sub_count_flags_kw",
+        "os_getenv_default",
+        "round_keywords",
+    ],
+)
+def test_stdlib_stub_argument_binding_matches_cpython_signatures(
+    canonical: str, call_src: str, expect_bound: bool
+) -> None:
+    from guarantees.analyzer.backends._smt_calls import bind_sym_args
+    from guarantees.analyzer.backends.smt_expr import EncodeContext, encode_expr, require_z3
+
+    z3 = require_z3()
+    reg = StubRegistry.load()
+    entry = reg.lookup(canonical)
+    assert entry is not None
+
+    caller_mod = parse_source("def caller() -> None:\n    pass\n")
+    call_node = ast.parse(call_src, mode="eval").body
+    assert isinstance(call_node, ast.Call)
+    ctx = EncodeContext(
+        filename="<test>",
+        module=caller_mod,
+        stubs=reg,
+        caller=caller_mod.functions[0],
+    )
+    pc = z3.BoolVal(True)
+    pos_svs = [encode_expr(a, {}, ctx, pc, record_checks=False) for a in call_node.args]
+    kw_svs = {
+        kw.arg: encode_expr(kw.value, {}, ctx, pc, record_checks=False)
+        for kw in call_node.keywords
+        if kw.arg is not None
+    }
+    assert all(sv is not None for sv in pos_svs)
+    assert all(sv is not None for sv in kw_svs.values())
+
+    bound = bind_sym_args(
+        entry.function,
+        [sv for sv in pos_svs if sv is not None],
+        {k: sv for k, sv in kw_svs.items() if sv is not None},
+        call_node,
+        ctx,
+        pc,
+        ("caller",),
+        record_checks=True,
+        env={},
+    )
+    if expect_bound:
+        assert bound is not None
+        assert ctx.obligations == []
+    else:
+        assert bound is None
+        assert any(ob.exc_type == "TypeError" for ob in ctx.obligations)
+
+
+def test_pow_three_arg_call_reaches_contract_instead_of_unconditional_type_error() -> None:
+    # With only TypeError allowed, an arity mismatch short-circuits as an unconditional
+    # TypeError (VERIFIED), whereas a valid 3-arg call reaches pow's exception contract.
+    three_arg_src = """
+from guarantees import no_raise
+
+@no_raise(allowed=(TypeError,))
+def f() -> None:
+    pow(2, 3, 5)
+"""
+    three_arg = find_check(analyze_source(three_arg_src), "no_raise", function="f")
+    assert three_arg.outcome is Outcome.REFUTED
+    assert three_arg.counterexample is not None
+    assert three_arg.counterexample.exception_type in {"ZeroDivisionError", "OverflowError", "ValueError"}
+
+    four_arg_src = """
+from guarantees import no_raise
+
+@no_raise(allowed=(TypeError,))
+def f() -> None:
+    pow(2, 3, 5, 7)
+"""
+    four_arg = find_check(analyze_source(four_arg_src), "no_raise", function="f")
+    assert four_arg.outcome is Outcome.VERIFIED
+
+    all_allowed_src = """
+from guarantees import no_raise
+
+@no_raise(allowed=(ZeroDivisionError, OverflowError, ValueError, TypeError))
+def f() -> None:
+    pow(2, 3, 5)
+"""
+    all_allowed = find_check(analyze_source(all_allowed_src), "no_raise", function="f")
+    assert all_allowed.outcome is Outcome.INCONCLUSIVE
+    assert all_allowed.reason_code is ReasonCode.UNSUPPORTED_CONSTRUCT
+
+
+@pytest.mark.parametrize(
+    ("allowed", "expected_outcome", "expected_exc"),
+    [
+        ("TypeError,", Outcome.REFUTED, "ValueError"),
+        ("TypeError, ValueError", Outcome.VERIFIED, None),
+    ],
+    ids=["missing_value_error_refuted", "value_error_allowed_verified"],
+)
+def test_html_unescape_stub_declares_value_error_for_int_digit_limit(
+    allowed: str, expected_outcome: Outcome, expected_exc: str | None
+) -> None:
+    src = f"""
+import html
+from guarantees import no_raise
+
+@no_raise(allowed=({allowed}))
+def f(s: str) -> str:
+    return html.unescape(s)
+"""
+    res = find_check(analyze_source(src), "no_raise", function="f")
+    assert res.outcome is expected_outcome
+    if expected_exc is not None:
+        assert res.reason_code is ReasonCode.UNHANDLED_RAISE
+        assert res.counterexample is not None
+        assert res.counterexample.exception_type == expected_exc
+
+
+@pytest.mark.parametrize(
+    ("canonical", "call_stmt", "base_allowed", "ret_type", "allowed_outcome", "allowed_reason"),
+    [
+        (
+            "re.match",
+            "return re.match(pat, s) is not None",
+            "re.PatternError, TypeError, OverflowError, RecursionError",
+            "bool",
+            Outcome.INCONCLUSIVE,
+            ReasonCode.UNSUPPORTED_CONSTRUCT,
+        ),
+        (
+            "re.search",
+            "return re.search(pat, s) is not None",
+            "re.PatternError, TypeError, OverflowError, RecursionError",
+            "bool",
+            Outcome.INCONCLUSIVE,
+            ReasonCode.UNSUPPORTED_CONSTRUCT,
+        ),
+        (
+            "re.sub",
+            'return re.sub(pat, "x", s)',
+            "re.PatternError, TypeError, IndexError, OverflowError, RecursionError",
+            "str",
+            Outcome.VERIFIED,
+            None,
+        ),
+    ],
+    ids=["re_match", "re_search", "re_sub"],
+)
+def test_re_stubs_declare_value_error_for_int_digit_limit(
+    canonical: str,
+    call_stmt: str,
+    base_allowed: str,
+    ret_type: str,
+    allowed_outcome: Outcome,
+    allowed_reason: ReasonCode | None,
+) -> None:
+    entry = StubRegistry.load().lookup(canonical)
+    assert entry is not None
+    assert any("ValueError" in spec.allowed_exceptions for spec in entry.get(GuaranteeKind.NO_RAISE))
+
+    src_missing = (
+        "import re\n"
+        "from guarantees import no_raise\n\n"
+        f"@no_raise(allowed=({base_allowed}))\n"
+        f"def f(pat: str, s: str) -> {ret_type}:\n"
+        f"    {call_stmt}\n"
+    )
+    refuted = find_check(analyze_source(src_missing), "no_raise", function="f")
+    assert refuted.outcome is Outcome.REFUTED
+    assert refuted.reason_code is ReasonCode.UNHANDLED_RAISE
+    assert refuted.counterexample is not None
+    assert refuted.counterexample.exception_type == "ValueError"
+
+    src_allowed = (
+        "import re\n"
+        "from guarantees import no_raise\n\n"
+        f"@no_raise(allowed=({base_allowed}, ValueError))\n"
+        f"def f(pat: str, s: str) -> {ret_type}:\n"
+        f"    {call_stmt}\n"
+    )
+    with_allowed = find_check(analyze_source(src_allowed), "no_raise", function="f")
+    assert with_allowed.outcome is allowed_outcome
+    assert with_allowed.reason_code is allowed_reason

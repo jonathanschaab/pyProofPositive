@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import ast
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from enum import Enum
 from types import MappingProxyType
 
 from guarantees.complexity import BigO, O
@@ -93,6 +95,67 @@ class PrimitiveCostSpec:
     bound: BigO | None
     size_source: str = "arg0"
     callback_kwargs: frozenset[str] = frozenset()
+    arg0_kwarg: str | None = None
+    arg0_optional: bool = False
+    accepts_entry_kwargs: bool = False
+
+
+class Arg0ResolutionStatus(Enum):
+    """Outcome of binding a primitive's primary size-bearing operand."""
+
+    BOUND = "bound"
+    OMITTED_DEFAULT = "omitted_default"
+    UNRESOLVED = "unresolved"
+
+
+@dataclass(frozen=True, slots=True)
+class Arg0Resolution:
+    """Typed result of resolving ``arg0`` across positional and keyword arguments."""
+
+    status: Arg0ResolutionStatus
+    expr: ast.expr | None = None
+
+
+def resolve_primitive_arg0(
+    spec: PrimitiveCostSpec,
+    pos_args: Sequence[ast.expr],
+    keywords: Sequence[ast.keyword],
+    *,
+    allow_extra_kwargs: bool = True,
+) -> Arg0Resolution:
+    """Resolve a primitive's primary operand from positional and keyword arguments.
+
+    Fails closed (``Arg0ResolutionStatus.UNRESOLVED``) on variadic unpacking
+    (``*args`` / ``**kwargs``), duplicate positional+keyword bindings, missing
+    required operands, or unexpected keyword arguments when ``arg0`` is omitted.
+    """
+    if any(isinstance(a, ast.Starred) for a in pos_args) or any(kw.arg is None for kw in keywords):
+        return Arg0Resolution(Arg0ResolutionStatus.UNRESOLVED)
+
+    kw_matches = (
+        [kw.value for kw in keywords if kw.arg == spec.arg0_kwarg]
+        if spec.arg0_kwarg is not None
+        else []
+    )
+    if len(kw_matches) > 1:
+        return Arg0Resolution(Arg0ResolutionStatus.UNRESOLVED)
+
+    if pos_args:
+        if kw_matches:
+            return Arg0Resolution(Arg0ResolutionStatus.UNRESOLVED)
+        if not allow_extra_kwargs and any(kw.arg != spec.arg0_kwarg for kw in keywords):
+            return Arg0Resolution(Arg0ResolutionStatus.UNRESOLVED)
+        return Arg0Resolution(Arg0ResolutionStatus.BOUND, pos_args[0])
+
+    if kw_matches:
+        if not allow_extra_kwargs and any(kw.arg != spec.arg0_kwarg for kw in keywords):
+            return Arg0Resolution(Arg0ResolutionStatus.UNRESOLVED)
+        return Arg0Resolution(Arg0ResolutionStatus.BOUND, kw_matches[0])
+
+    if spec.arg0_optional and (not keywords or (allow_extra_kwargs and spec.accepts_entry_kwargs)):
+        return Arg0Resolution(Arg0ResolutionStatus.OMITTED_DEFAULT)
+
+    return Arg0Resolution(Arg0ResolutionStatus.UNRESOLVED)
 
 
 PRIMITIVE_COST_SPECS: dict[str, PrimitiveCostSpec] = {
@@ -112,8 +175,8 @@ PRIMITIVE_COST_SPECS: dict[str, PrimitiveCostSpec] = {
     "builtins.callable": PrimitiveCostSpec(O("1"), "const"),
     "builtins.id": PrimitiveCostSpec(O("1"), "const"),
     # String/bigint conversions & hashing depend on input size.
-    "builtins.int": PrimitiveCostSpec(O("n^2"), "arg0"),
-    "builtins.float": PrimitiveCostSpec(O("n"), "arg0"),
+    "builtins.int": PrimitiveCostSpec(O("n^2"), "arg0", arg0_optional=True),
+    "builtins.float": PrimitiveCostSpec(O("n"), "arg0", arg0_optional=True),
     "builtins.hash": PrimitiveCostSpec(O("n"), "arg0"),
     "builtins.pow": PrimitiveCostSpec(None, "unknown"),
     "builtins.min": PrimitiveCostSpec(O("n"), "arg0_or_const", frozenset({"key"})),
@@ -121,12 +184,12 @@ PRIMITIVE_COST_SPECS: dict[str, PrimitiveCostSpec] = {
     "builtins.sum": PrimitiveCostSpec(O("n"), "numeric_sum"),
     "builtins.all": PrimitiveCostSpec(O("n"), "arg0"),
     "builtins.any": PrimitiveCostSpec(O("n"), "arg0"),
-    "builtins.list": PrimitiveCostSpec(O("n"), "arg0"),
-    "builtins.tuple": PrimitiveCostSpec(O("n"), "arg0"),
-    "builtins.dict": PrimitiveCostSpec(O("n"), "arg0"),
-    "builtins.set": PrimitiveCostSpec(O("n"), "arg0"),
-    "builtins.frozenset": PrimitiveCostSpec(O("n"), "arg0"),
-    "builtins.str": PrimitiveCostSpec(O("n^2"), "arg0"),
+    "builtins.list": PrimitiveCostSpec(O("n"), "arg0", arg0_optional=True),
+    "builtins.tuple": PrimitiveCostSpec(O("n"), "arg0", arg0_optional=True),
+    "builtins.dict": PrimitiveCostSpec(O("n"), "arg0", arg0_optional=True, accepts_entry_kwargs=True),
+    "builtins.set": PrimitiveCostSpec(O("n"), "arg0", arg0_optional=True),
+    "builtins.frozenset": PrimitiveCostSpec(O("n"), "arg0", arg0_optional=True),
+    "builtins.str": PrimitiveCostSpec(O("n^2"), "arg0", arg0_kwarg="object", arg0_optional=True),
     "builtins.repr": PrimitiveCostSpec(O("n^2"), "arg0"),
     "builtins.sorted": PrimitiveCostSpec(O("n log n"), "arg0", frozenset({"key"})),
     # list methods (worst-case per-call costs; append/extend can reallocate and copy `self`)
@@ -151,7 +214,7 @@ PRIMITIVE_COST_SPECS: dict[str, PrimitiveCostSpec] = {
     "dict.clear": PrimitiveCostSpec(O("n"), "self"),
     "dict.setdefault": PrimitiveCostSpec(O("n"), "self"),
     "dict.copy": PrimitiveCostSpec(O("n"), "self"),
-    "dict.update": PrimitiveCostSpec(O("n"), "self_plus_all_args"),
+    "dict.update": PrimitiveCostSpec(O("n"), "self_plus_all_args", accepts_entry_kwargs=True),
     # set methods (inserts can trigger O(n) hash-table rehash)
     "set.add": PrimitiveCostSpec(O("n"), "self"),
     "set.discard": PrimitiveCostSpec(O("1"), "const"),
@@ -193,26 +256,27 @@ PRIMITIVE_COST_SPECS: dict[str, PrimitiveCostSpec] = {
     "math.sin": PrimitiveCostSpec(O("1"), "const"),
     "math.cos": PrimitiveCostSpec(O("1"), "const"),
     "math.exp": PrimitiveCostSpec(O("1"), "const"),
-    "math.gcd": PrimitiveCostSpec(O("log n"), "arg0"),
+    "math.gcd": PrimitiveCostSpec(O("log n"), "arg0", arg0_optional=True),
     # random / re / time
     "random.random": PrimitiveCostSpec(O("1"), "const"),
     "random.randint": PrimitiveCostSpec(O("1"), "const"),
     "random.choice": PrimitiveCostSpec(O("1"), "const"),
-    "random.shuffle": PrimitiveCostSpec(O("n"), "arg0"),
-    "re.escape": PrimitiveCostSpec(O("n"), "arg0"),
+    "random.shuffle": PrimitiveCostSpec(O("n"), "arg0", arg0_kwarg="x"),
+    "re.escape": PrimitiveCostSpec(O("n"), "arg0", arg0_kwarg="pattern"),
     "time.time": PrimitiveCostSpec(O("1"), "const"),
     "time.monotonic": PrimitiveCostSpec(O("1"), "const"),
     "time.perf_counter": PrimitiveCostSpec(O("1"), "const"),
     # html / shlex / json
-    "html.escape": PrimitiveCostSpec(O("n"), "arg0"),
-    "html.unescape": PrimitiveCostSpec(O("n"), "arg0"),
-    "shlex.quote": PrimitiveCostSpec(O("n"), "arg0"),
+    "html.escape": PrimitiveCostSpec(O("n"), "arg0", arg0_kwarg="s"),
+    "html.unescape": PrimitiveCostSpec(O("n"), "arg0", arg0_kwarg="s"),
+    "shlex.quote": PrimitiveCostSpec(O("n"), "arg0", arg0_kwarg="s"),
     "json.dumps": PrimitiveCostSpec(None, "unknown", frozenset({"cls", "default"})),
     "json.dump": PrimitiveCostSpec(None, "unknown", frozenset({"cls", "default"})),
     "json.loads": PrimitiveCostSpec(
         O("n"),
         "arg0",
         frozenset({"cls", "object_hook", "parse_float", "parse_int", "parse_constant", "object_pairs_hook"}),
+        arg0_kwarg="s",
     ),
     "json.load": PrimitiveCostSpec(
         None,

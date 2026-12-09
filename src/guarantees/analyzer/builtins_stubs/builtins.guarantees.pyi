@@ -142,12 +142,12 @@ def issubclass(cls: object, parent: object, /) -> bool: ...
 @terminates
 @no_raise(allowed=(ValueError, OverflowError, TypeError))
 @complexity(O("1"))
-def round(x: float) -> object: ...
+def round(number: float, ndigits: int | None = None) -> object: ...
 
 @pure
 @terminates
 @no_raise(allowed=(ZeroDivisionError, OverflowError, ValueError, TypeError))
-def pow(base: object, exp: object) -> object: ...
+def pow(base: object, exp: object, mod: object = None) -> object: ...
 
 @pure
 @terminates
@@ -290,7 +290,7 @@ class list:
     @terminates
     @no_raise(allowed=(ValueError,))
     @complexity(O("n"))
-    def index(self, item: object, /) -> int: ...
+    def index(self, item: object, start: int = 0, stop: int = 9223372036854775807, /) -> int: ...
 
 
 class dict:
@@ -304,25 +304,25 @@ class dict:
     @terminates
     @no_raise
     @complexity(O("1"))
-    def keys(self) -> object: ...
+    def keys(self, /) -> object: ...
 
     @pure
     @terminates
     @no_raise
     @complexity(O("1"))
-    def values(self) -> object: ...
+    def values(self, /) -> object: ...
 
     @pure
     @terminates
     @no_raise
     @complexity(O("1"))
-    def items(self) -> object: ...
+    def items(self, /) -> object: ...
 
     @pure
     @terminates
     @no_raise
     @complexity(O("n"))
-    def copy(self) -> dict: ...
+    def copy(self, /) -> dict: ...
 
     @impure
     @no_io
@@ -337,7 +337,7 @@ class dict:
     @terminates
     @no_raise(allowed=(KeyError, TypeError))
     @complexity(O("1"))
-    def pop(self, key: object, /) -> object: ...
+    def pop(self, key: object, default: object = None, /) -> object: ...
 
     @impure
     @no_io
@@ -395,14 +395,14 @@ class set:
     @terminates
     @no_raise(allowed=(KeyError,))
     @complexity(O("1"))
-    def pop(self) -> object: ...
+    def pop(self, /) -> object: ...
 
     @impure
     @no_io
     @terminates
     @no_raise
     @complexity(O("n"))
-    def clear(self) -> None: ...
+    def clear(self, /) -> None: ...
 
     @impure
     @no_io
@@ -489,18 +489,18 @@ class str:
     @terminates
     @no_raise
     @complexity(O("n"))
-    def startswith(self, prefix: str, /) -> bool: ...
+    def startswith(self, prefix: str, start: int | None = None, end: int | None = None, /) -> bool: ...
 
     @pure
     @terminates
     @no_raise
     @complexity(O("n"))
-    def endswith(self, suffix: str, /) -> bool: ...
+    def endswith(self, suffix: str, start: int | None = None, end: int | None = None, /) -> bool: ...
 
     @pure
     @terminates
     @no_raise
-    def find(self, sub: str, /) -> int: ...
+    def find(self, sub: str, start: int | None = None, end: int | None = None, /) -> int: ...
 
     @pure
     @terminates
@@ -518,4 +518,4 @@ class str:
     @terminates
     @no_raise(allowed=(UnicodeEncodeError, LookupError, TypeError))
     @complexity(O("n"))
-    def encode(self, encoding: str = "utf-8", errors: str = "strict") -> bytes: ...
+    def encode(self, /, encoding: str = "utf-8", errors: str = "strict") -> bytes: ...

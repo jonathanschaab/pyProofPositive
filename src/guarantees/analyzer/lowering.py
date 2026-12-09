@@ -9,8 +9,10 @@ from types import MappingProxyType
 
 from guarantees.analyzer.cost_model import (
     DEFAULT_MEMORY_MODEL,
+    Arg0ResolutionStatus,
     MemoryModel,
     lookup_primitive_cost_spec,
+    resolve_primitive_arg0,
 )
 from guarantees.analyzer.ir import (
     BYTES_T,
@@ -1218,163 +1220,129 @@ class _SSABuilder:
         spec = lookup_primitive_cost_spec(canon)
         loc = self._loc(node)
         if spec is not None:
+            def _emit_tick(
+                cost_expr: str,
+                size_expr: ast.expr | None = None,
+                *,
+                is_unknown: bool = False,
+            ) -> None:
+                bb.instrs.append(
+                    GhostTick(
+                        cost_expr=cost_expr,
+                        units=1,
+                        location=loc,
+                        size_expr=size_expr,
+                        canonical_callee=canon,
+                        is_conditional=conditional,
+                        is_unknown=is_unknown,
+                    )
+                )
+
             has_callback = any(
                 kw.arg in spec.callback_kwargs
                 and not (isinstance(kw.value, ast.Constant) and kw.value.value is None)
                 for kw in node.keywords
                 if kw.arg
             )
-            if has_callback or spec.bound is None:
-                bb.instrs.append(
-                    GhostTick(
-                        cost_expr="unknown",
-                        units=1,
-                        location=loc,
-                        canonical_callee=canon,
-                        is_conditional=conditional,
-                        is_unknown=True,
-                    )
-                )
+            has_kw_unpack = any(kw.arg is None for kw in node.keywords)
+            has_variadic = has_kw_unpack or any(isinstance(a, ast.Starred) for a in node.args)
+            is_unbound = (
+                isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id in _BUILTIN_CONTAINER_TYPE_NAMES
+            )
+            recv = (
+                (node.args[0] if node.args else None)
+                if is_unbound
+                else (node.func.value if isinstance(node.func, ast.Attribute) else None)
+            )
+            pos_args = node.args[1:] if is_unbound else node.args
+            if has_callback or spec.bound is None or spec.size_source == "unknown":
+                _emit_tick("unknown", is_unknown=True)
             elif spec.size_source == "pop_method":
-                is_tail = (not node.args and not node.keywords) or (
-                    len(node.args) == 1 and not node.keywords and _is_const_neg_one(node.args[0])
-                )
-                recv = node.func.value if isinstance(node.func, ast.Attribute) else None
-                bb.instrs.append(
-                    GhostTick(
-                        cost_expr="1" if is_tail else "n",
-                        units=1,
-                        location=loc,
-                        size_expr=None if is_tail else recv,
-                        canonical_callee=canon,
-                        is_conditional=conditional,
+                if has_variadic or node.keywords or len(pos_args) > 1 or recv is None:
+                    _emit_tick("unknown", is_unknown=True)
+                else:
+                    is_tail = (not pos_args) or (
+                        len(pos_args) == 1 and _is_const_neg_one(pos_args[0])
                     )
-                )
-            elif spec.size_source == "arg0_or_const" and len(node.args) >= 2:
-                bb.instrs.append(
-                    GhostTick(
-                        cost_expr="1",
-                        units=1,
-                        location=loc,
-                        canonical_callee=canon,
-                        is_conditional=conditional,
-                    )
-                )
+                    _emit_tick("1" if is_tail else "n", None if is_tail else recv)
+            elif spec.size_source == "arg0_or_const":
+                if has_variadic or not pos_args:
+                    _emit_tick("unknown", is_unknown=True)
+                elif len(pos_args) >= 2:
+                    _emit_tick("1")
+                else:
+                    _emit_tick(spec.bound.format_inner(), pos_args[0])
             elif spec.size_source == "numeric_sum":
-                is_num = self._is_provably_numeric_sum_call(node, env, scope_id)
-                bb.instrs.append(
-                    GhostTick(
-                        cost_expr="n" if is_num else "unknown",
-                        units=1,
-                        location=loc,
-                        size_expr=node.args[0] if (is_num and node.args) else None,
-                        canonical_callee=canon,
-                        is_conditional=conditional,
-                        is_unknown=not is_num,
-                    )
+                is_num = (not has_variadic) and self._is_provably_numeric_sum_call(node, env, scope_id)
+                _emit_tick(
+                    "n" if is_num else "unknown",
+                    pos_args[0] if (is_num and pos_args) else None,
+                    is_unknown=not is_num,
                 )
             elif spec.size_source in ("all_args", "self_plus_all_args"):
-                is_unbound = (
-                    isinstance(node.func, ast.Attribute)
-                    and isinstance(node.func.value, ast.Name)
-                    and node.func.value.id in _BUILTIN_CONTAINER_TYPE_NAMES
-                )
-                recv = (
-                    (node.args[0] if node.args else None)
-                    if is_unbound
-                    else (node.func.value if isinstance(node.func, ast.Attribute) else None)
-                )
-                iter_args = node.args[1:] if is_unbound else node.args
+                iter_args = pos_args
+                bad_kw = has_kw_unpack or (bool(node.keywords) and not spec.accepts_entry_kwargs)
+                bad_dict_arity = canon in ("dict.update", "builtins.dict.update") and len(iter_args) > 1
                 if spec.size_source == "self_plus_all_args" and recv is not None:
-                    bb.instrs.append(
-                        GhostTick(
-                            cost_expr="n",
-                            units=1,
-                            location=loc,
-                            size_expr=recv,
-                            canonical_callee=canon,
-                            is_conditional=conditional,
-                        )
-                    )
+                    _emit_tick("n", recv)
                 for arg in iter_args:
                     is_star = isinstance(arg, ast.Starred)
-                    bb.instrs.append(
-                        GhostTick(
-                            cost_expr="unknown" if is_star else "n",
-                            units=1,
-                            location=loc,
-                            size_expr=None if is_star else arg,
-                            canonical_callee=canon,
-                            is_conditional=conditional,
-                            is_unknown=is_star,
-                        )
-                    )
-                if spec.size_source == "all_args" and not iter_args:
-                    bb.instrs.append(
-                        GhostTick(
-                            cost_expr="1",
-                            units=1,
-                            location=loc,
-                            canonical_callee=canon,
-                            is_conditional=conditional,
-                        )
-                    )
+                    _emit_tick("unknown" if is_star else "n", None if is_star else arg, is_unknown=is_star)
+                if bad_kw or bad_dict_arity or (spec.size_source == "self_plus_all_args" and recv is None):
+                    _emit_tick("unknown", is_unknown=True)
+                elif spec.size_source == "all_args" and not iter_args:
+                    _emit_tick("1")
             elif spec.size_source == "self_strip_arg0":
-                recv = node.func.value if isinstance(node.func, ast.Attribute) else None
-                has_dynamic_chars = bool(node.args) and not (
-                    isinstance(node.args[0], ast.Constant)
-                    and (node.args[0].value is None or isinstance(node.args[0].value, str))
-                )
-                bb.instrs.append(
-                    GhostTick(
-                        cost_expr="n^2" if has_dynamic_chars else "n",
-                        units=1,
-                        location=loc,
-                        size_expr=recv,
-                        canonical_callee=canon,
-                        is_conditional=conditional,
+                if has_variadic or node.keywords or len(pos_args) > 1 or recv is None:
+                    _emit_tick("unknown", is_unknown=True)
+                else:
+                    has_dynamic_chars = bool(pos_args) and not (
+                        isinstance(pos_args[0], ast.Constant)
+                        and (pos_args[0].value is None or isinstance(pos_args[0].value, str))
                     )
-                )
+                    _emit_tick("n^2" if has_dynamic_chars else "n", recv)
             elif spec.size_source == "self_prefix_arg0":
-                recv = node.func.value if isinstance(node.func, ast.Attribute) else None
-                is_const_str = bool(node.args) and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str)
-                bb.instrs.append(
-                    GhostTick(
-                        cost_expr="n" if is_const_str else "n^2",
-                        units=1,
-                        location=loc,
-                        size_expr=recv,
-                        canonical_callee=canon,
-                        is_conditional=conditional,
+                if has_variadic or node.keywords or not pos_args or recv is None:
+                    _emit_tick("unknown", is_unknown=True)
+                else:
+                    is_const_str = (
+                        isinstance(pos_args[0], ast.Constant) and isinstance(pos_args[0].value, str)
                     )
-                )
+                    _emit_tick("n" if is_const_str else "n^2", recv)
             elif spec.size_source in ("self_times_arg1", "self_times_arg0"):
-                bb.instrs.append(
-                    GhostTick(
-                        cost_expr="n^2",
-                        units=1,
-                        location=loc,
-                        size_expr=node.func.value if isinstance(node.func, ast.Attribute) else None,
-                        canonical_callee=canon,
-                        is_conditional=conditional,
-                    )
+                invalid_replace = spec.size_source == "self_times_arg1" and (
+                    len(pos_args) < 2
+                    or len(pos_args) > 3
+                    or any(kw.arg != "count" for kw in node.keywords)
+                    or (len(pos_args) == 3 and bool(node.keywords))
                 )
+                invalid_find = spec.size_source == "self_times_arg0" and (not pos_args or bool(node.keywords))
+                if has_variadic or recv is None or invalid_replace or invalid_find:
+                    _emit_tick("unknown", is_unknown=True)
+                else:
+                    _emit_tick("n^2", recv)
+            elif spec.size_source == "arg0":
+                arg0_res = resolve_primitive_arg0(spec, pos_args, node.keywords)
+                if arg0_res.status is Arg0ResolutionStatus.BOUND:
+                    _emit_tick(spec.bound.format_inner(), arg0_res.expr)
+                elif arg0_res.status is Arg0ResolutionStatus.OMITTED_DEFAULT:
+                    _emit_tick("1")
+                else:
+                    _emit_tick("unknown", is_unknown=True)
+            elif spec.size_source == "self_plus_arg0":
+                if has_variadic or node.keywords or len(pos_args) != 1 or recv is None:
+                    _emit_tick("unknown", is_unknown=True)
+                else:
+                    _emit_tick(spec.bound.format_inner(), recv)
+            elif spec.size_source == "self":
+                if has_variadic or recv is None:
+                    _emit_tick("unknown", is_unknown=True)
+                else:
+                    _emit_tick(spec.bound.format_inner(), recv)
             else:
-                size_expr: ast.expr | None = None
-                if spec.size_source == "self" and isinstance(node.func, ast.Attribute):
-                    size_expr = node.func.value
-                elif spec.size_source in ("arg0", "arg0_or_const") and node.args:
-                    size_expr = node.args[0]
-                bb.instrs.append(
-                    GhostTick(
-                        cost_expr=spec.bound.format_inner(),
-                        units=1,
-                        location=loc,
-                        size_expr=size_expr,
-                        canonical_callee=canon,
-                        is_conditional=conditional,
-                    )
-                )
+                _emit_tick(spec.bound.format_inner())
 
         short = canon.removeprefix("builtins.")
         if short == "list.append":
@@ -1433,10 +1401,13 @@ class _SSABuilder:
                 )
             )
         elif short in ("dict", "dict.copy"):
+            has_var = any(isinstance(a, ast.Starred) for a in node.args) or any(
+                kw.arg is None for kw in node.keywords
+            )
             src = node.args[0] if node.args else (
                 node.func.value if isinstance(node.func, ast.Attribute) else None
             )
-            cnt, is_unk = self._emit_len_count(src, scope_id)
+            cnt, is_unk = (None, True) if has_var else self._emit_len_count(src, scope_id)
             base = self.mem.dict_empty_bytes if (src is None and not node.keywords) else self.mem.dict_header_bytes
             bb.instrs.append(
                 GhostAlloc(
@@ -1450,8 +1421,11 @@ class _SSABuilder:
                 )
             )
         elif short == "dict.update":
+            has_var = any(isinstance(a, ast.Starred) for a in node.args) or any(
+                kw.arg is None for kw in node.keywords
+            )
             src = node.args[0] if node.args else None
-            cnt, is_unk = self._emit_len_count(src, scope_id)
+            cnt, is_unk = (None, True) if has_var else self._emit_len_count(src, scope_id)
             bb.instrs.append(
                 GhostAlloc(
                     kind="dict_update",

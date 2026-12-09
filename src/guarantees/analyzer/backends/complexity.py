@@ -44,7 +44,12 @@ from guarantees.analyzer.backends.termination import (
     verify_while_invariants_sound,
 )
 from guarantees.analyzer.callgraph import CallGraph
-from guarantees.analyzer.cost_model import lookup_primitive_cost_spec
+from guarantees.analyzer.cost_model import (
+    Arg0ResolutionStatus,
+    PrimitiveCostSpec,
+    lookup_primitive_cost_spec,
+    resolve_primitive_arg0,
+)
 from guarantees.analyzer.exceptions_hierarchy import BUILTIN_EXCEPTION_NAMES, normalize_exc_name
 from guarantees.analyzer.ir import (
     BoolType,
@@ -1145,9 +1150,13 @@ def expr_size_bigo(
             "builtins.frozenset",
             "builtins.dict",
         ):
+            if any(isinstance(a, ast.Starred) for a in expr.args) or any(kw.arg is None for kw in expr.keywords):
+                return None
             if not expr.args:
-                return BigO.constant()
-            if len(expr.args) == 1 and not isinstance(expr.args[0], ast.Starred):
+                if canon == "builtins.dict":
+                    return BigO.constant()
+                return None if (expr.keywords or canon == "builtins.sorted") else BigO.constant()
+            if len(expr.args) == 1:
                 return iter_size_bigo(expr.args[0], size_map, var_sizes=var_sizes, mod=mod, scope_id=scope_id)
             return None
         if isinstance(expr.func, ast.Attribute) and not expr.args and not expr.keywords:
@@ -1830,9 +1839,10 @@ def infer_expr_complexity(
 
             op_sz = _primitive_operand_size(
                 canon=canon,
-                size_source=pspec.size_source,
+                spec=pspec,
                 recv_expr=recv_expr,
                 pos_args=pos_args,
+                keywords=node.keywords,
                 size_map=size_map,
                 cur_sizes=cur_sizes,
                 cur_types=cur_types,
@@ -2185,9 +2195,10 @@ def _is_numeric_sum_call(
 def _primitive_operand_size(
     *,
     canon: str,
-    size_source: str,
+    spec: PrimitiveCostSpec,
     recv_expr: ast.expr | None,
     pos_args: Sequence[ast.expr],
+    keywords: Sequence[ast.keyword],
     size_map: Mapping[str, str],
     cur_sizes: Mapping[str, BigO | None],
     cur_types: Mapping[str, str],
@@ -2199,17 +2210,25 @@ def _primitive_operand_size(
             return iter_size_bigo(e, size_map, var_sizes=cur_sizes, mod=mod, scope_id=cur_sid)
         return expr_size_bigo(e, size_map, var_sizes=cur_sizes, mod=mod, scope_id=cur_sid)
 
+    size_source = spec.size_source
     if size_source == "const":
         return BigO.constant()
     if size_source == "self":
         return _sz(recv_expr) if recv_expr is not None else None
-    if size_source in ("arg0", "numeric_sum"):
-        if not pos_args:
+    if size_source == "arg0":
+        arg0_res = resolve_primitive_arg0(spec, pos_args, keywords)
+        if arg0_res.status is Arg0ResolutionStatus.OMITTED_DEFAULT:
             return BigO.constant()
-        if canon in ("set.symmetric_difference_update", "builtins.set.symmetric_difference_update") and len(pos_args) != 1:
+        if arg0_res.status is Arg0ResolutionStatus.UNRESOLVED or arg0_res.expr is None:
+            return None
+        return _sz(arg0_res.expr, iterable=(canon in _ITERABLE_ARG0_BUILTINS))
+    if size_source == "numeric_sum":
+        if not pos_args:
             return None
         return _sz(pos_args[0], iterable=(canon in _ITERABLE_ARG0_BUILTINS))
     if size_source == "all_args":
+        if keywords and not spec.accepts_entry_kwargs:
+            return None
         acc = BigO.constant()
         is_iter = canon in _ITERABLE_ARG0_BUILTINS
         for arg in pos_args:
@@ -2220,6 +2239,10 @@ def _primitive_operand_size(
         return acc
     if size_source == "self_plus_all_args":
         if recv_expr is None:
+            return None
+        if keywords and not spec.accepts_entry_kwargs:
+            return None
+        if canon in ("dict.update", "builtins.dict.update") and len(pos_args) > 1:
             return None
         acc = _sz(recv_expr)
         if acc is None:
@@ -2232,7 +2255,7 @@ def _primitive_operand_size(
             acc = acc.add(s_arg)
         return acc
     if size_source == "self_strip_arg0":
-        if recv_expr is None or len(pos_args) > 1:
+        if recv_expr is None or len(pos_args) > 1 or keywords:
             return None
         s_self = _sz(recv_expr)
         if s_self is None:
@@ -2247,7 +2270,7 @@ def _primitive_operand_size(
         except InvalidSpecError:
             return None
     if size_source == "self_prefix_arg0":
-        if recv_expr is None or not pos_args:
+        if recv_expr is None or not pos_args or keywords:
             return None
         s_self = _sz(recv_expr)
         if s_self is None:
@@ -2280,17 +2303,19 @@ def _primitive_operand_size(
             return _sz(pos_args[0], iterable=True)
         return None
     if size_source == "pop_method":
-        if not pos_args or (len(pos_args) == 1 and const_int(pos_args[0]) == -1):
+        if keywords or len(pos_args) > 1:
+            return None
+        if not pos_args or const_int(pos_args[0]) == -1:
             return BigO.constant()
         return _sz(recv_expr) if recv_expr is not None else None
     if size_source == "self_plus_arg0":
-        if recv_expr is None or not pos_args:
+        if recv_expr is None or len(pos_args) != 1 or keywords:
             return None
         s_self = _sz(recv_expr)
         s_arg = _sz(pos_args[0], iterable=(canon in _ITERABLE_ARG0_BUILTINS))
         return s_self.add(s_arg) if (s_self is not None and s_arg is not None) else None
     if size_source == "self_times_arg0":
-        if recv_expr is None or not pos_args:
+        if recv_expr is None or not pos_args or keywords:
             return None
         s_self = _sz(recv_expr)
         s_arg = _sz(pos_args[0])
@@ -2301,7 +2326,13 @@ def _primitive_operand_size(
         except InvalidSpecError:
             return None
     if size_source == "self_times_arg1":
-        if recv_expr is None or len(pos_args) < 2:
+        if (
+            recv_expr is None
+            or len(pos_args) < 2
+            or len(pos_args) > 3
+            or any(kw.arg != "count" for kw in keywords)
+            or (len(pos_args) == 3 and keywords)
+        ):
             return None
         s_self = _sz(recv_expr)
         s_arg = _sz(pos_args[1])
