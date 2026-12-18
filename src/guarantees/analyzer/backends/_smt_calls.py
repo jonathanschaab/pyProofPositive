@@ -26,9 +26,11 @@ from guarantees.analyzer.backends.smt_expr import (
     gate_path_after_obligations,
     is_known_non_nan_fp,
     is_mutable_container_type,
+    list_probe_nan_conflict,
     make_elem_symval,
     materialize_empty_dict,
     materialize_empty_list,
+    may_trigger_nan_identity,
     merge_symvals,
     require_z3,
     truthy_bool,
@@ -1154,6 +1156,19 @@ def _apply_list_mutation(
                 "Match list.remove() argument type to list elements.",
             )
             return None
+        if isinstance(cur.typ.elem, FloatType) and may_trigger_nan_identity(
+            list_probe_nan_conflict(cur, item, ctx, probe_node=node.args[0]),
+            cur_path,
+            ctx,
+        ):
+            ctx.add_unsupported(
+                ReasonCode.UNSUPPORTED_CONSTRUCT,
+                f"Float `list.remove()` in `{ast.unparse(node)}` may compare NaN values "
+                "where Python identity short-circuiting differs from IEEE-754 `==`.",
+                node,
+                "Prove the removed value or list elements are non-NaN (e.g. `@requires(lambda x: not math.isnan(x))`).",
+            )
+            return None
         ridx = z3.Int(ctx.fresh_name("rem_idx"))
         present = z3.Exists(
             [ridx],
@@ -1722,6 +1737,7 @@ def _encode_special_builtin(
                 return None
             if record_checks:
                 may_v = z3.Bool(ctx.fresh_name("may_int_ve"))
+                ctx.may_raise_flags.append(may_v)
                 ctx.record_obligation(
                     exc_type="ValueError",
                     reason_code=ReasonCode.DOMAIN_ERROR,
@@ -1839,6 +1855,7 @@ def _encode_special_builtin(
             fp_path = cur_path
             if record_checks:
                 may_v = z3.Bool(ctx.fresh_name("may_float_ve"))
+                ctx.may_raise_flags.append(may_v)
                 ctx.record_obligation(
                     exc_type="ValueError",
                     reason_code=ReasonCode.DOMAIN_ERROR,
@@ -3106,6 +3123,7 @@ def summarize_contract_call(
                     if stub_name in _DOMAIN_GUARDED_MATH_STUBS and exc_name == "ValueError":
                         continue
                     may_flag = z3.Bool(ctx.fresh_name(f"may_raise_{exc_name.replace('.', '_')}"))
+                    ctx.may_raise_flags.append(may_flag)
                     ctx.record_obligation(
                         exc_type=exc_name,
                         reason_code=ReasonCode.UNHANDLED_RAISE,

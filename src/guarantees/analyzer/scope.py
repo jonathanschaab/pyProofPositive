@@ -415,12 +415,12 @@ class ModuleScope:
 
     def resolve_name(self, name: str, scope_id: int) -> ResolvedRef:
         """Resolve a bare identifier ``name`` referenced inside ``scope_id``."""
-        chain = self.scope_chain(scope_id)
-        cur = chain[0]
-        if name in cur.globals_declared:
-            return self._resolve_in_module(name)
-        for idx, sc in enumerate(chain):
+        for idx, sc in enumerate(self.scope_chain(scope_id)):
             if idx > 0 and sc.scope_type == "class":
+                continue  # Class bodies are not enclosing lexical scopes for nested defs/lambdas.
+            if name in sc.globals_declared:
+                return self._resolve_in_module(name)
+            if name in sc.nonlocals_declared:
                 continue
             if name in sc.bindings:
                 recs = sc.bindings[name]
@@ -924,6 +924,7 @@ class _ScopeBuilder:
         bare_target: bool = True,
         inferred_type: str | None = None,
         value_node: ast.AST | None = None,
+        unconditional_module: bool = False,
     ) -> None:
         """Single symmetric binding path enforcing global/nonlocal/const/type/lock guards."""
         assert self._mod_scope is not None
@@ -945,7 +946,13 @@ class _ScopeBuilder:
         scope.add_binding(rec)
         if scope.scope_type == "module":
             prev = self.module_const_candidates.get(name)
-            if prev is None and is_const_value and bare_target and kind in (BindingKind.ASSIGN, BindingKind.ANN_ASSIGN):
+            if (
+                unconditional_module
+                and prev is None
+                and is_const_value
+                and bare_target
+                and kind in (BindingKind.ASSIGN, BindingKind.ANN_ASSIGN)
+            ):
                 self.module_const_candidates[name] = True
             else:
                 self.module_const_candidates[name] = False
@@ -980,6 +987,7 @@ class _ScopeBuilder:
         is_const_value: bool = False,
         value_node: ast.AST | None = None,
         ann_type: str | None = None,
+        unconditional_module: bool = False,
     ) -> None:
         bare = isinstance(target, ast.Name)
         inferred = ann_type
@@ -995,6 +1003,7 @@ class _ScopeBuilder:
                 bare_target=bare,
                 inferred_type=inferred if bare else None,
                 value_node=value_node if bare else None,
+                unconditional_module=unconditional_module,
             )
 
     def _track_self_lock_attr(
@@ -1022,7 +1031,13 @@ class _ScopeBuilder:
         self._mod_scope = mod_scope
         self.scopes[id(tree)] = mod_scope
         for stmt in tree.body:
-            self._visit_stmt(stmt, mod_scope, enclosing_class=None, in_method_of=None)
+            self._visit_stmt(
+                stmt,
+                mod_scope,
+                enclosing_class=None,
+                in_method_of=None,
+                unconditional_module=True,
+            )
 
     def _visit_stmt(
         self,
@@ -1031,6 +1046,7 @@ class _ScopeBuilder:
         *,
         enclosing_class: str | None,
         in_method_of: str | None,
+        unconditional_module: bool = False,
     ) -> None:
         if isinstance(stmt, ast.Import):
             for alias in stmt.names:
@@ -1064,7 +1080,12 @@ class _ScopeBuilder:
                 self._scan_target_subexprs(tgt, scope)
                 self._track_self_lock_attr(tgt, stmt.value, in_method_of)
                 self._record_target_bindings(
-                    tgt, BindingKind.ASSIGN, scope, is_const_value=is_const, value_node=stmt.value
+                    tgt,
+                    BindingKind.ASSIGN,
+                    scope,
+                    is_const_value=is_const,
+                    value_node=stmt.value,
+                    unconditional_module=unconditional_module,
                 )
             return
 
@@ -1091,6 +1112,7 @@ class _ScopeBuilder:
                     is_const_value=is_const,
                     value_node=stmt.value,
                     ann_type=ann_type,
+                    unconditional_module=unconditional_module,
                 )
             return
 

@@ -224,6 +224,7 @@ def open(file: str) -> object: ...
 
 class list:
     @impure
+    @deterministic
     @no_io
     @non_blocking
     @terminates
@@ -232,6 +233,7 @@ class list:
     def append(self, item: object, /) -> None: ...
 
     @impure
+    @deterministic
     @no_io
     @terminates
     @no_raise(allowed=(TypeError,))
@@ -239,6 +241,7 @@ class list:
     def extend(self, items: object, /) -> None: ...
 
     @impure
+    @deterministic
     @no_io
     @terminates
     @no_raise(allowed=(IndexError, OverflowError, TypeError))
@@ -246,6 +249,7 @@ class list:
     def pop(self, index: int = -1, /) -> object: ...
 
     @impure
+    @deterministic
     @no_io
     @terminates
     @no_raise(allowed=(OverflowError, TypeError))
@@ -253,12 +257,14 @@ class list:
     def insert(self, index: int, item: object, /) -> None: ...
 
     @impure
+    @deterministic
     @no_io
     @terminates
     @no_raise(allowed=(ValueError,))
     def remove(self, item: object, /) -> None: ...
 
     @impure
+    @deterministic
     @no_io
     @terminates
     @no_raise
@@ -266,6 +272,7 @@ class list:
     def clear(self, /) -> None: ...
 
     @impure
+    @deterministic
     @no_io
     @terminates
     @no_raise(allowed=(TypeError, ValueError))
@@ -273,6 +280,7 @@ class list:
     def sort(self, /) -> None: ...
 
     @impure
+    @deterministic
     @no_io
     @terminates
     @no_raise
@@ -328,6 +336,7 @@ class dict:
     def copy(self, /) -> dict: ...
 
     @impure
+    @deterministic
     @no_io
     @terminates
     @no_raise(allowed=(TypeError, ValueError))
@@ -335,6 +344,7 @@ class dict:
     def update(self, other: object = (), /) -> None: ...
 
     @impure
+    @deterministic
     @no_io
     @non_blocking
     @terminates
@@ -343,6 +353,7 @@ class dict:
     def pop(self, key: object, default: object = None, /) -> object: ...
 
     @impure
+    @deterministic
     @no_io
     @non_blocking
     @terminates
@@ -351,6 +362,7 @@ class dict:
     def popitem(self, /) -> tuple: ...
 
     @impure
+    @deterministic
     @no_io
     @terminates
     @no_raise
@@ -358,6 +370,7 @@ class dict:
     def clear(self, /) -> None: ...
 
     @impure
+    @deterministic
     @no_io
     @non_blocking
     @terminates
@@ -368,6 +381,7 @@ class dict:
 
 class set:
     @impure
+    @deterministic
     @no_io
     @non_blocking
     @terminates
@@ -376,6 +390,7 @@ class set:
     def add(self, item: object, /) -> None: ...
 
     @impure
+    @deterministic
     @no_io
     @non_blocking
     @terminates
@@ -384,6 +399,7 @@ class set:
     def discard(self, item: object, /) -> None: ...
 
     @impure
+    @deterministic
     @no_io
     @non_blocking
     @terminates
@@ -401,6 +417,7 @@ class set:
     def pop(self, /) -> object: ...
 
     @impure
+    @deterministic
     @no_io
     @terminates
     @no_raise
@@ -408,24 +425,28 @@ class set:
     def clear(self, /) -> None: ...
 
     @impure
+    @deterministic
     @no_io
     @terminates
     @no_raise(allowed=(TypeError,))
     def update(self, other: object = (), /) -> None: ...
 
     @impure
+    @deterministic
     @no_io
     @terminates
     @no_raise(allowed=(TypeError,))
     def intersection_update(self, other: object = (), /) -> None: ...
 
     @impure
+    @deterministic
     @no_io
     @terminates
     @no_raise(allowed=(TypeError,))
     def difference_update(self, other: object = (), /) -> None: ...
 
     @impure
+    @deterministic
     @no_io
     @terminates
     @no_raise(allowed=(TypeError,))

@@ -33,7 +33,6 @@ from guarantees.analyzer.backends.termination import (
     havoc_loop_env,
     infer_loop_entry_states,
     is_unbound_container_call,
-    iter_body_nodes,
     load_names,
     lookup_cfg,
     make_encode_context,
@@ -55,6 +54,12 @@ from guarantees.analyzer.cost_model import (
 )
 from guarantees.analyzer.exceptions_hierarchy import BUILTIN_EXCEPTION_NAMES, normalize_exc_name
 from guarantees.analyzer.ir import (
+    BOOL_T,
+    BYTES_T,
+    FLOAT_T,
+    INT_T,
+    NONE_T,
+    STR_T,
     BoolType,
     BytesType,
     DictType,
@@ -64,14 +69,16 @@ from guarantees.analyzer.ir import (
     FrozenSetType,
     IntType,
     ListType,
-    LoopIR,
     MappingType,
+    NoneType,
     SSACFG,
     SequenceType,
     SetType,
     StaticType,
     StrType,
+    TopType,
     TupleType,
+    UnknownType,
     annotation_scope_id,
     parse_type_annotation,
 )
@@ -97,7 +104,8 @@ _TYPE_ALIAS_NODE: type[ast.AST] | None = getattr(ast, "TypeAlias", None)
 _TYPE_ALIAS_NODES: tuple[type[ast.AST], ...] = (
     (_TYPE_ALIAS_NODE,) if _TYPE_ALIAS_NODE is not None else ()
 )
-_IMMUTABLE_SEQ_KINDS: frozenset[str] = frozenset({"str", "bytes", "tuple"})
+_NUMERIC_KINDS: frozenset[str] = frozenset({"int", "float", "bool"})
+_IMMUTABLE_SEQ_KINDS: frozenset[str] = frozenset({"str", "bytes", "tuple", "sequence"})
 _SEQ_KINDS: frozenset[str] = _IMMUTABLE_SEQ_KINDS | frozenset({"list", "bytearray"})
 _HASH_KINDS: frozenset[str] = frozenset({"set", "frozenset", "dict", "mapping"})
 _ITERABLE_ARG0_BUILTINS: frozenset[str] = frozenset(
@@ -392,6 +400,7 @@ def check_complexity(
 
     init_sizes = _initial_var_sizes(fn, size_map, param_syms, pre, pre_ctx.axioms, timeout_ms)
     init_types = _initial_var_types(fn, mod, active_cfg)
+    init_static_types = _initial_var_static_types(fn, mod, active_cfg)
     bound = infer_stmts_complexity(
         fn.node.body,
         fn=fn,
@@ -406,6 +415,7 @@ def check_complexity(
         cfgs=cfgs,
         var_sizes=init_sizes,
         var_types=init_types,
+        var_static_types=init_static_types,
         active=frozenset({fn_key}),
         target_vars=target.variables(),
         unbounded_vars=unbounded_params,
@@ -656,6 +666,8 @@ def _kind_from_type(typ: StaticType) -> str | None:
         return "float"
     if isinstance(flat, BoolType):
         return "bool"
+    if isinstance(flat, NoneType):
+        return "none"
     if isinstance(flat, SequenceType):
         return "sequence"
     if isinstance(flat, MappingType):
@@ -684,9 +696,17 @@ def _kind_from_raw_str(raw: str | None) -> str | None:
         "int": "int",
         "float": "float",
         "bool": "bool",
+        "None": "none",
         "Sequence": "sequence",
         "Mapping": "mapping",
     }.get(base)
+
+
+def _is_concrete_static_type(typ: StaticType | None) -> bool:
+    if typ is None:
+        return False
+    flat = flatten_optional_type(typ)
+    return not isinstance(flat, (UnknownType, TopType))
 
 
 def _initial_var_types(fn: ParsedFunction, mod: ParsedModule, cfg: SSACFG) -> dict[str, str]:
@@ -706,14 +726,651 @@ def _initial_var_types(fn: ParsedFunction, mod: ParsedModule, cfg: SSACFG) -> di
     return out
 
 
+def _initial_var_static_types(
+    fn: ParsedFunction, mod: ParsedModule, cfg: SSACFG
+) -> dict[str, StaticType]:
+    out: dict[str, StaticType] = {}
+    ann_sid = annotation_scope_id(fn.node, mod.scope) if mod.scope is not None else None
+    for pname, pt in cfg.param_types.items():
+        if _is_concrete_static_type(pt):
+            out[pname] = flatten_optional_type(pt)
+    for arg in explicit_param_nodes(fn):
+        if arg.arg not in out and arg.annotation is not None:
+            pt = parse_type_annotation(arg.annotation, scope=mod.scope, scope_id=ann_sid)
+            if _is_concrete_static_type(pt):
+                out[arg.arg] = flatten_optional_type(pt)
+    if mod.scope is not None:
+        fn_sc = mod.scope.get_scope(fn.node)
+        for src_map in (fn_sc.param_types, fn_sc.var_types):
+            for nm, raw in src_map.items():
+                if nm in out or not raw or raw == "<ambiguous>":
+                    continue
+                try:
+                    parsed = parse_type_annotation(
+                        ast.parse(raw, mode="eval").body, scope=mod.scope, scope_id=ann_sid
+                    )
+                except SyntaxError:
+                    continue
+                if _is_concrete_static_type(parsed):
+                    out[nm] = flatten_optional_type(parsed)
+    return out
+
+
+def _static_type_from_kind(kind: str | None) -> StaticType | None:
+    if kind == "int":
+        return INT_T
+    if kind == "float":
+        return FLOAT_T
+    if kind == "bool":
+        return BOOL_T
+    if kind == "str":
+        return STR_T
+    if kind == "bytes":
+        return BYTES_T
+    if kind == "none":
+        return NONE_T
+    return None
+
+
+def _subscript_elem_static_type(
+    container_type: StaticType, slice_expr: ast.expr
+) -> StaticType | None:
+    """Return the unambiguous element ``StaticType`` for non-slice ``container[slice]``."""
+    flat = flatten_optional_type(container_type)
+    if isinstance(flat, (ListType, SequenceType)):
+        return flatten_optional_type(flat.elem) if _is_concrete_static_type(flat.elem) else None
+    if isinstance(flat, (DictType, MappingType)):
+        return flatten_optional_type(flat.val) if _is_concrete_static_type(flat.val) else None
+    if isinstance(flat, TupleType):
+        if not flat.elems:
+            return None
+        if flat.homogeneous:
+            return (
+                flatten_optional_type(flat.elems[0])
+                if _is_concrete_static_type(flat.elems[0])
+                else None
+            )
+        idx = const_int(slice_expr)
+        if idx is not None and -len(flat.elems) <= idx < len(flat.elems):
+            et = flat.elems[idx]
+            return flatten_optional_type(et) if _is_concrete_static_type(et) else None
+        first = flatten_optional_type(flat.elems[0])
+        if _is_concrete_static_type(first) and all(
+            flatten_optional_type(e) == first for e in flat.elems[1:]
+        ):
+            return first
+        return None
+    if isinstance(flat, StrType):
+        return STR_T
+    if isinstance(flat, BytesType):
+        return INT_T
+    return None
+
+
+def _resolve_call_return_static_type(
+    call: ast.Call,
+    mod: ParsedModule,
+    scope_id: int,
+    *,
+    callgraph: CallGraph | None = None,
+    stubs: StubRegistry | None = None,
+) -> StaticType | None:
+    if mod.scope is None or scope_id not in mod.scope.scopes:
+        return None
+    ref = mod.scope.resolve_call(call.func, scope_id)
+    if ref.is_shadowed_builtin:
+        return None
+    if ref.local_func_node_id is not None:
+        lfn = mod.functions_by_id.get(ref.local_func_node_id)
+        if lfn is not None and lfn.node.returns is not None:
+            rt = parse_type_annotation(
+                lfn.node.returns,
+                scope=mod.scope,
+                scope_id=annotation_scope_id(lfn.node, mod.scope),
+            )
+            if _is_concrete_static_type(rt):
+                return flatten_optional_type(rt)
+    canon = ref.canonical
+    if canon is not None and callgraph is not None:
+        ck = callgraph.canonical_to_key.get(canon, canon)
+        entry = callgraph.functions.get(ck)
+        if entry is not None:
+            cfn, cmod = entry
+            if cfn.node.returns is not None:
+                rt = parse_type_annotation(
+                    cfn.node.returns,
+                    scope=cmod.scope,
+                    scope_id=annotation_scope_id(cfn.node, cmod.scope) if cmod.scope else None,
+                )
+                if _is_concrete_static_type(rt):
+                    return flatten_optional_type(rt)
+    if canon is not None and stubs is not None:
+        stub = stubs.lookup(canon)
+        if stub is not None and stub.function.node.returns is not None:
+            rt = parse_type_annotation(stub.function.node.returns)
+            if _is_concrete_static_type(rt):
+                return flatten_optional_type(rt)
+    return None
+
+
+def _iterable_elem_static_type(
+    iter_expr: ast.expr,
+    var_types: Mapping[str, str],
+    var_static_types: Mapping[str, StaticType] | None,
+    mod: ParsedModule | None,
+    scope_id: int | None,
+    *,
+    callgraph: CallGraph | None = None,
+    stubs: StubRegistry | None = None,
+    depth: int = 0,
+) -> StaticType | None:
+    """Return the unambiguous element ``StaticType`` yielded by iterating ``iter_expr``."""
+    if depth > 6:
+        return None
+    if (
+        isinstance(iter_expr, ast.Call)
+        and mod is not None
+        and mod.scope is not None
+        and scope_id is not None
+        and scope_id in mod.scope.scopes
+    ):
+        ref = mod.scope.resolve_call(iter_expr.func, scope_id)
+        if not ref.is_shadowed_builtin:
+            canon = ref.canonical
+            if canon == "builtins.range":
+                return INT_T
+            if (
+                canon == "builtins.enumerate"
+                and iter_expr.args
+                and not isinstance(iter_expr.args[0], ast.Starred)
+            ):
+                inner = _iterable_elem_static_type(
+                    iter_expr.args[0],
+                    var_types,
+                    var_static_types,
+                    mod,
+                    scope_id,
+                    callgraph=callgraph,
+                    stubs=stubs,
+                    depth=depth + 1,
+                )
+                return TupleType((INT_T, inner if inner is not None else UnknownType()), homogeneous=False)
+            if (
+                canon
+                in (
+                    "builtins.reversed",
+                    "builtins.sorted",
+                    "builtins.iter",
+                    "builtins.list",
+                    "builtins.tuple",
+                    "builtins.set",
+                    "builtins.frozenset",
+                )
+                and len(iter_expr.args) == 1
+                and not isinstance(iter_expr.args[0], ast.Starred)
+            ):
+                return _iterable_elem_static_type(
+                    iter_expr.args[0],
+                    var_types,
+                    var_static_types,
+                    mod,
+                    scope_id,
+                    callgraph=callgraph,
+                    stubs=stubs,
+                    depth=depth + 1,
+                )
+            if (
+                canon == "builtins.zip"
+                and iter_expr.args
+                and not any(isinstance(a, ast.Starred) for a in iter_expr.args)
+            ):
+                parts = tuple(
+                    _iterable_elem_static_type(
+                        a,
+                        var_types,
+                        var_static_types,
+                        mod,
+                        scope_id,
+                        callgraph=callgraph,
+                        stubs=stubs,
+                        depth=depth + 1,
+                    )
+                    or UnknownType()
+                    for a in iter_expr.args
+                )
+                return TupleType(parts, homogeneous=False)
+            if isinstance(iter_expr.func, ast.Attribute):
+                unbound = is_unbound_container_call(iter_expr, mod, scope_id)
+                recv = (iter_expr.args[0] if iter_expr.args else None) if unbound else iter_expr.func.value
+                attr = iter_expr.func.attr
+                if recv is not None and not isinstance(recv, ast.Starred):
+                    rt = _infer_expr_static_type(
+                        recv,
+                        var_types,
+                        var_static_types,
+                        mod,
+                        scope_id,
+                        callgraph=callgraph,
+                        stubs=stubs,
+                        depth=depth + 1,
+                    )
+                    flat_rt = flatten_optional_type(rt) if rt is not None else None
+                    if attr == "keys" and isinstance(flat_rt, (DictType, MappingType)):
+                        return flatten_optional_type(flat_rt.key) if _is_concrete_static_type(flat_rt.key) else None
+                    if attr == "values" and isinstance(flat_rt, (DictType, MappingType)):
+                        return flatten_optional_type(flat_rt.val) if _is_concrete_static_type(flat_rt.val) else None
+                    if attr == "items" and isinstance(flat_rt, (DictType, MappingType)):
+                        kt = flatten_optional_type(flat_rt.key) if _is_concrete_static_type(flat_rt.key) else UnknownType()
+                        vt = flatten_optional_type(flat_rt.val) if _is_concrete_static_type(flat_rt.val) else UnknownType()
+                        return TupleType((kt, vt), homogeneous=False)
+                    if attr == "copy":
+                        return _iterable_elem_static_type(
+                            recv,
+                            var_types,
+                            var_static_types,
+                            mod,
+                            scope_id,
+                            callgraph=callgraph,
+                            stubs=stubs,
+                            depth=depth + 1,
+                        )
+
+    it = _infer_expr_static_type(
+        iter_expr,
+        var_types,
+        var_static_types,
+        mod,
+        scope_id,
+        callgraph=callgraph,
+        stubs=stubs,
+        depth=depth + 1,
+    )
+    if it is not None:
+        flat = flatten_optional_type(it)
+        if isinstance(flat, (ListType, SequenceType, SetType, FrozenSetType)):
+            return flatten_optional_type(flat.elem) if _is_concrete_static_type(flat.elem) else None
+        if isinstance(flat, (DictType, MappingType)):
+            return flatten_optional_type(flat.key) if _is_concrete_static_type(flat.key) else None
+        if isinstance(flat, TupleType) and flat.elems:
+            if flat.homogeneous:
+                return (
+                    flatten_optional_type(flat.elems[0])
+                    if _is_concrete_static_type(flat.elems[0])
+                    else None
+                )
+            first = flatten_optional_type(flat.elems[0])
+            if _is_concrete_static_type(first) and all(
+                flatten_optional_type(e) == first for e in flat.elems[1:]
+            ):
+                return first
+            return None
+        if isinstance(flat, StrType):
+            return STR_T
+        if isinstance(flat, BytesType):
+            return INT_T
+    kind = _infer_expr_kind(
+        iter_expr,
+        var_types,
+        mod,
+        scope_id,
+        var_static_types=var_static_types,
+        callgraph=callgraph,
+        stubs=stubs,
+    )
+    if kind == "str":
+        return STR_T
+    if kind in ("bytes", "bytearray"):
+        return INT_T
+    return None
+
+
+def _bind_target_static_types(
+    target: ast.AST,
+    rhs_type: StaticType | None,
+    types_out: dict[str, str],
+    static_types_out: dict[str, StaticType],
+) -> None:
+    """Bind unambiguous element kinds and ``StaticType``s to an assignment/loop target."""
+    for tname, _ in collect_target_names(target):
+        types_out.pop(tname, None)
+        static_types_out.pop(tname, None)
+    if rhs_type is None:
+        return
+    flat = flatten_optional_type(rhs_type)
+    if isinstance(target, ast.Name):
+        if _is_concrete_static_type(flat):
+            static_types_out[target.id] = flat
+            k = _kind_from_type(flat)
+            if k is not None:
+                types_out[target.id] = k
+        return
+    if isinstance(target, (ast.Tuple, ast.List)) and not any(
+        isinstance(e, ast.Starred) for e in target.elts
+    ):
+        if isinstance(flat, TupleType):
+            if flat.homogeneous and flat.elems:
+                for elt in target.elts:
+                    _bind_target_static_types(elt, flat.elems[0], types_out, static_types_out)
+            elif len(flat.elems) == len(target.elts):
+                for elt, et in zip(target.elts, flat.elems):
+                    _bind_target_static_types(elt, et, types_out, static_types_out)
+        elif isinstance(flat, (ListType, SequenceType)):
+            for elt in target.elts:
+                _bind_target_static_types(elt, flat.elem, types_out, static_types_out)
+
+
+_CALL_RETURN_KINDS: dict[str, str] = {
+    "builtins.list": "list",
+    "builtins.sorted": "list",
+    "list.copy": "list",
+    "str.split": "list",
+    "builtins.dict": "dict",
+    "dict.copy": "dict",
+    "builtins.set": "set",
+    "set.copy": "set",
+    "builtins.frozenset": "frozenset",
+    "builtins.tuple": "tuple",
+    "builtins.divmod": "tuple",
+    "builtins.str": "str",
+    "builtins.repr": "str",
+    "builtins.chr": "str",
+    "builtins.hex": "str",
+    "builtins.bin": "str",
+    "builtins.oct": "str",
+    "builtins.ascii": "str",
+    "builtins.format": "str",
+    "str.lower": "str",
+    "str.upper": "str",
+    "str.strip": "str",
+    "str.lstrip": "str",
+    "str.rstrip": "str",
+    "str.replace": "str",
+    "str.join": "str",
+    "str.format": "str",
+    "builtins.bytes": "bytes",
+    "str.encode": "bytes",
+    "builtins.bytearray": "bytearray",
+    "builtins.int": "int",
+    "builtins.len": "int",
+    "builtins.ord": "int",
+    "builtins.hash": "int",
+    "builtins.id": "int",
+    "math.floor": "int",
+    "math.ceil": "int",
+    "math.gcd": "int",
+    "math.isqrt": "int",
+    "random.randint": "int",
+    "random.randrange": "int",
+    "time.time_ns": "int",
+    "time.monotonic_ns": "int",
+    "time.perf_counter_ns": "int",
+    "list.count": "int",
+    "list.index": "int",
+    "str.find": "int",
+    "str.rfind": "int",
+    "str.count": "int",
+    "str.index": "int",
+    "builtins.bool": "bool",
+    "builtins.isinstance": "bool",
+    "builtins.issubclass": "bool",
+    "builtins.callable": "bool",
+    "builtins.all": "bool",
+    "builtins.any": "bool",
+    "math.isnan": "bool",
+    "math.isinf": "bool",
+    "math.isfinite": "bool",
+    "str.startswith": "bool",
+    "str.endswith": "bool",
+    "str.isdigit": "bool",
+    "str.isalpha": "bool",
+    "str.isalnum": "bool",
+    "str.isspace": "bool",
+    "builtins.float": "float",
+    "math.sqrt": "float",
+    "math.fabs": "float",
+    "math.log": "float",
+    "math.log2": "float",
+    "math.log10": "float",
+    "math.sin": "float",
+    "math.cos": "float",
+    "math.tan": "float",
+    "math.exp": "float",
+    "math.pow": "float",
+    "math.hypot": "float",
+    "math.fsum": "float",
+    "random.random": "float",
+    "random.uniform": "float",
+    "time.time": "float",
+    "time.monotonic": "float",
+    "time.perf_counter": "float",
+}
+
+
+def _infer_expr_static_type(
+    expr: ast.expr,
+    var_types: Mapping[str, str],
+    var_static_types: Mapping[str, StaticType] | None,
+    mod: ParsedModule | None,
+    scope_id: int | None,
+    *,
+    callgraph: CallGraph | None = None,
+    stubs: StubRegistry | None = None,
+    depth: int = 0,
+) -> StaticType | None:
+    """Return an unambiguous ``StaticType`` for ``expr``, or ``None`` if unknown."""
+    if depth > 8:
+        return None
+
+    def _st(e: ast.expr) -> StaticType | None:
+        return _infer_expr_static_type(
+            e, var_types, var_static_types, mod, scope_id, callgraph=callgraph, stubs=stubs, depth=depth + 1
+        )
+
+    def _elem(e: ast.expr) -> StaticType | None:
+        return _iterable_elem_static_type(
+            e, var_types, var_static_types, mod, scope_id, callgraph=callgraph, stubs=stubs, depth=depth + 1
+        )
+
+    def _k(e: ast.expr) -> str | None:
+        return _infer_expr_kind(
+            e, var_types, mod, scope_id, var_static_types=var_static_types, callgraph=callgraph, stubs=stubs
+        )
+
+    if isinstance(expr, ast.Name):
+        if var_static_types is not None and expr.id in var_static_types:
+            st = var_static_types[expr.id]
+            return flatten_optional_type(st) if _is_concrete_static_type(st) else None
+        return _static_type_from_kind(var_types.get(expr.id))
+    if isinstance(expr, ast.Constant):
+        if type(expr.value) is bool:
+            return BOOL_T
+        if type(expr.value) is int:
+            return INT_T
+        if type(expr.value) is float:
+            return FLOAT_T
+        if isinstance(expr.value, str):
+            return STR_T
+        if isinstance(expr.value, bytes):
+            return BYTES_T
+        if expr.value is None:
+            return NONE_T
+        return None
+    if isinstance(expr, ast.Subscript):
+        if isinstance(expr.slice, ast.Slice):
+            return _st(expr.value)
+        vt = _st(expr.value)
+        if vt is not None:
+            return _subscript_elem_static_type(vt, expr.slice)
+        vk = _k(expr.value)
+        if vk == "str":
+            return STR_T
+        if vk in ("bytes", "bytearray"):
+            return INT_T
+        return None
+    if isinstance(expr, (ast.List, ast.Set)):
+        if not expr.elts or any(isinstance(e, ast.Starred) for e in expr.elts):
+            return None
+        ets = [_st(e) for e in expr.elts]
+        if ets[0] is not None and all(et == ets[0] for et in ets[1:]):
+            return ListType(ets[0]) if isinstance(expr, ast.List) else SetType(ets[0])
+        return None
+    if isinstance(expr, ast.Tuple):
+        if any(isinstance(e, ast.Starred) for e in expr.elts):
+            return None
+        ets = [_st(e) for e in expr.elts]
+        if all(et is not None for et in ets):
+            return TupleType(tuple(et for et in ets if et is not None), homogeneous=False)
+        return None
+    if isinstance(expr, ast.Dict):
+        if not expr.keys or any(k is None for k in expr.keys):
+            return None
+        kts = [_st(k) for k in expr.keys if k is not None]
+        vts = [_st(v) for v in expr.values]
+        if (
+            kts
+            and vts
+            and kts[0] is not None
+            and vts[0] is not None
+            and all(kt == kts[0] for kt in kts[1:])
+            and all(vt == vts[0] for vt in vts[1:])
+        ):
+            return DictType(kts[0], vts[0])
+        return None
+    if isinstance(expr, (ast.ListComp, ast.SetComp, ast.DictComp)):
+        inner_types = dict(var_types)
+        inner_st = dict(var_static_types) if var_static_types is not None else {}
+        child_sid = (
+            id(expr)
+            if (mod is not None and mod.scope is not None and id(expr) in mod.scope.scopes)
+            else scope_id
+        )
+        for gi, gen in enumerate(expr.generators):
+            eval_sid = scope_id if gi == 0 else child_sid
+            et = _iterable_elem_static_type(
+                gen.iter,
+                var_types if gi == 0 else inner_types,
+                var_static_types if gi == 0 else inner_st,
+                mod,
+                eval_sid,
+                callgraph=callgraph,
+                stubs=stubs,
+                depth=depth + 1,
+            )
+            _bind_target_static_types(gen.target, et, inner_types, inner_st)
+        if isinstance(expr, ast.DictComp):
+            kt = _infer_expr_static_type(
+                expr.key, inner_types, inner_st, mod, child_sid, callgraph=callgraph, stubs=stubs, depth=depth + 1
+            )
+            vt = _infer_expr_static_type(
+                expr.value, inner_types, inner_st, mod, child_sid, callgraph=callgraph, stubs=stubs, depth=depth + 1
+            )
+            return DictType(kt, vt) if (kt is not None and vt is not None) else None
+        et = _infer_expr_static_type(
+            expr.elt, inner_types, inner_st, mod, child_sid, callgraph=callgraph, stubs=stubs, depth=depth + 1
+        )
+        if et is not None:
+            return ListType(et) if isinstance(expr, ast.ListComp) else SetType(et)
+        return None
+    if isinstance(expr, ast.JoinedStr):
+        return STR_T
+    if isinstance(expr, ast.Compare):
+        return BOOL_T
+    if isinstance(expr, ast.UnaryOp):
+        if isinstance(expr.op, ast.Not):
+            return BOOL_T
+        if isinstance(expr.op, (ast.UAdd, ast.USub, ast.Invert)):
+            ok = _k(expr.operand)
+            if ok in _NUMERIC_KINDS:
+                return FLOAT_T if ok == "float" else INT_T
+        return None
+    if isinstance(expr, ast.NamedExpr):
+        return _st(expr.value)
+    if isinstance(expr, ast.IfExp):
+        bt, ot = _st(expr.body), _st(expr.orelse)
+        if bt is not None and bt == ot:
+            return bt
+        bk = _kind_from_type(bt) if bt is not None else None
+        ok = _kind_from_type(ot) if ot is not None else None
+        if bk in _NUMERIC_KINDS and ok in _NUMERIC_KINDS:
+            return FLOAT_T if "float" in (bk, ok) else INT_T
+        return None
+    if isinstance(expr, ast.BinOp):
+        lt, rt = _st(expr.left), _st(expr.right)
+        if isinstance(expr.op, ast.Add) and lt is not None and lt == rt and _kind_from_type(lt) in _SEQ_KINDS:
+            return lt
+        if isinstance(expr.op, ast.Mult):
+            lk = _kind_from_type(lt) if lt is not None else None
+            rk = _kind_from_type(rt) if rt is not None else None
+            if lk in _SEQ_KINDS and rk in ("int", "bool") and lt is not None:
+                return lt
+            if rk in _SEQ_KINDS and lk in ("int", "bool") and rt is not None:
+                return rt
+        return _static_type_from_kind(_k(expr))
+    if (
+        isinstance(expr, ast.Call)
+        and mod is not None
+        and mod.scope is not None
+        and scope_id is not None
+        and scope_id in mod.scope.scopes
+    ):
+        ref = mod.scope.resolve_call(expr.func, scope_id)
+        if not ref.is_shadowed_builtin and ref.canonical:
+            c = ref.canonical
+            short_c = c.removeprefix("builtins.")
+            if len(expr.args) == 1 and not isinstance(expr.args[0], ast.Starred):
+                if c in ("builtins.list", "builtins.sorted") and (et := _elem(expr.args[0])) is not None:
+                    return ListType(et)
+                if c == "builtins.tuple" and (et := _elem(expr.args[0])) is not None:
+                    return TupleType((et,), homogeneous=True)
+                if c in ("builtins.set", "builtins.frozenset") and (et := _elem(expr.args[0])) is not None:
+                    return SetType(et) if c == "builtins.set" else FrozenSetType(et)
+            if short_c in ("list.copy", "dict.copy", "set.copy") and isinstance(expr.func, ast.Attribute):
+                unbound = is_unbound_container_call(expr, mod, scope_id)
+                recv = (expr.args[0] if expr.args else None) if unbound else expr.func.value
+                if recv is not None:
+                    return _st(recv)
+            if short_c == "dict.get" and isinstance(expr.func, ast.Attribute):
+                unbound = is_unbound_container_call(expr, mod, scope_id)
+                recv = (expr.args[0] if expr.args else None) if unbound else expr.func.value
+                margs = expr.args[1:] if unbound else expr.args
+                if recv is not None and len(margs) == 2 and not expr.keywords:
+                    rt = _st(recv)
+                    flat_rt = flatten_optional_type(rt) if rt is not None else None
+                    if isinstance(flat_rt, (DictType, MappingType)) and _is_concrete_static_type(flat_rt.val):
+                        dt = _st(margs[1])
+                        if dt is not None and flatten_optional_type(dt) == flatten_optional_type(flat_rt.val):
+                            return flatten_optional_type(flat_rt.val)
+        return _resolve_call_return_static_type(expr, mod, scope_id, callgraph=callgraph, stubs=stubs)
+    return None
+
+
 def _infer_expr_kind(
     expr: ast.expr,
     var_types: Mapping[str, str],
     mod: ParsedModule | None,
     scope_id: int | None,
+    *,
+    var_static_types: Mapping[str, StaticType] | None = None,
+    callgraph: CallGraph | None = None,
+    stubs: StubRegistry | None = None,
 ) -> str | None:
+    def _k(e: ast.expr) -> str | None:
+        return _infer_expr_kind(
+            e, var_types, mod, scope_id, var_static_types=var_static_types, callgraph=callgraph, stubs=stubs
+        )
+
+    def _elem(e: ast.expr) -> StaticType | None:
+        return _iterable_elem_static_type(
+            e, var_types, var_static_types, mod, scope_id, callgraph=callgraph, stubs=stubs
+        )
+
     if isinstance(expr, ast.Name):
-        return var_types.get(expr.id)
+        k = var_types.get(expr.id)
+        if k is not None:
+            return k
+        if var_static_types is not None and expr.id in var_static_types:
+            return _kind_from_type(var_static_types[expr.id])
+        return None
     if isinstance(expr, ast.Constant):
         if type(expr.value) is bool:
             return "bool"
@@ -725,7 +1382,7 @@ def _infer_expr_kind(
             return "str"
         if isinstance(expr.value, bytes):
             return "bytes"
-        return None
+        return "none" if expr.value is None else None
     if isinstance(expr, (ast.List, ast.ListComp)):
         return "list"
     if isinstance(expr, ast.Tuple):
@@ -736,59 +1393,132 @@ def _infer_expr_kind(
         return "dict"
     if isinstance(expr, ast.JoinedStr):
         return "str"
-    if isinstance(expr, ast.Subscript) and isinstance(expr.slice, ast.Slice):
-        return _infer_expr_kind(expr.value, var_types, mod, scope_id)
+    if isinstance(expr, ast.Compare):
+        return "bool"
+    if isinstance(expr, ast.UnaryOp):
+        if isinstance(expr.op, ast.Not):
+            return "bool"
+        if isinstance(expr.op, (ast.UAdd, ast.USub, ast.Invert)):
+            ok = _k(expr.operand)
+            if ok in _NUMERIC_KINDS:
+                return "int" if ok == "bool" else ok
+        return None
+    if isinstance(expr, ast.NamedExpr):
+        return _k(expr.value)
+    if isinstance(expr, ast.IfExp):
+        bk, ok = _k(expr.body), _k(expr.orelse)
+        if bk == ok and bk is not None:
+            return bk
+        if bk in _NUMERIC_KINDS and ok in _NUMERIC_KINDS:
+            return "float" if "float" in (bk, ok) else "int"
+        return None
+    if isinstance(expr, ast.BoolOp):
+        ks = [_k(v) for v in expr.values]
+        if ks and all(k is not None for k in ks):
+            if len(set(ks)) == 1:
+                return ks[0]
+            if all(k in _NUMERIC_KINDS for k in ks):
+                return "float" if "float" in ks else "int"
+        return None
+    if isinstance(expr, ast.Subscript):
+        if isinstance(expr.slice, ast.Slice):
+            return _k(expr.value)
+        st = _infer_expr_static_type(
+            expr, var_types, var_static_types, mod, scope_id, callgraph=callgraph, stubs=stubs
+        )
+        if st is not None:
+            return _kind_from_type(st)
+        vk = _k(expr.value)
+        if vk == "str":
+            return "str"
+        if vk in ("bytes", "bytearray"):
+            return "int"
+        return None
     if isinstance(expr, ast.BinOp):
-        lk = _infer_expr_kind(expr.left, var_types, mod, scope_id)
-        rk = _infer_expr_kind(expr.right, var_types, mod, scope_id)
+        lk, rk = _k(expr.left), _k(expr.right)
         if isinstance(expr.op, ast.Add):
-            if lk in _SEQ_KINDS:
-                return lk
-            if rk in _SEQ_KINDS:
-                return rk
-            if lk == "int" and rk == "int":
-                return "int"
-            if lk == "float" or rk == "float":
-                return "float"
+            if lk in _SEQ_KINDS and rk in _SEQ_KINDS:
+                return "sequence" if "sequence" in (lk, rk) else lk
+            if lk in _NUMERIC_KINDS and rk in _NUMERIC_KINDS:
+                return "float" if "float" in (lk, rk) else "int"
         elif isinstance(expr.op, ast.Mult):
-            if lk in _SEQ_KINDS:
+            if lk in _SEQ_KINDS and rk in ("int", "bool"):
                 return lk
-            if rk in _SEQ_KINDS:
+            if rk in _SEQ_KINDS and lk in ("int", "bool"):
                 return rk
-            if lk == "int" and rk == "int":
-                return "int"
-        elif isinstance(expr.op, (ast.Sub, ast.FloorDiv, ast.Mod, ast.LShift, ast.RShift, ast.BitAnd, ast.BitOr, ast.BitXor)):
-            if lk == "int" and rk == "int":
-                return "int"
-            if lk in ("set", "frozenset", "dict"):
+            if lk in _NUMERIC_KINDS and rk in _NUMERIC_KINDS:
+                return "float" if "float" in (lk, rk) else "int"
+        elif isinstance(expr.op, ast.Div):
+            if lk in _NUMERIC_KINDS and rk in _NUMERIC_KINDS:
+                return "float"
+        elif isinstance(expr.op, (ast.Sub, ast.FloorDiv, ast.Mod, ast.Pow)):
+            if lk in _NUMERIC_KINDS and rk in _NUMERIC_KINDS:
+                return "float" if "float" in (lk, rk) else "int"
+            if isinstance(expr.op, ast.Sub) and lk in ("set", "frozenset"):
                 return lk
-    if isinstance(expr, ast.Call) and mod is not None and mod.scope is not None and scope_id is not None:
-        if scope_id in mod.scope.scopes:
-            ref = mod.scope.resolve_call(expr.func, scope_id)
-            if not ref.is_shadowed_builtin and ref.canonical:
-                c = ref.canonical
-                if c in ("builtins.list", "builtins.sorted", "list.copy", "str.split"):
-                    return "list"
-                if c in ("builtins.dict", "dict.copy"):
-                    return "dict"
-                if c in ("builtins.set", "set.copy"):
-                    return "set"
-                if c == "builtins.frozenset":
-                    return "frozenset"
-                if c == "builtins.tuple":
-                    return "tuple"
-                if c in ("builtins.str", "builtins.repr", "builtins.chr", "str.lower", "str.upper", "str.strip", "str.lstrip", "str.rstrip", "str.replace", "str.join", "str.format"):
-                    return "str"
-                if c in ("builtins.bytes", "str.encode"):
-                    return "bytes"
-                if c == "builtins.bytearray":
-                    return "bytearray"
-                if c in ("builtins.int", "builtins.len", "builtins.ord", "builtins.hash", "builtins.id"):
-                    return "int"
-                if c == "builtins.bool":
-                    return "bool"
-                if c == "builtins.float":
-                    return "float"
+        elif isinstance(expr.op, (ast.LShift, ast.RShift, ast.BitAnd, ast.BitOr, ast.BitXor)):
+            if lk in ("int", "bool") and rk in ("int", "bool"):
+                return "int"
+            if isinstance(expr.op, (ast.BitAnd, ast.BitOr, ast.BitXor)) and lk in ("set", "frozenset", "dict"):
+                return lk
+        return None
+    if (
+        isinstance(expr, ast.Call)
+        and mod is not None
+        and mod.scope is not None
+        and scope_id is not None
+        and scope_id in mod.scope.scopes
+    ):
+        ref = mod.scope.resolve_call(expr.func, scope_id)
+        if not ref.is_shadowed_builtin and ref.canonical:
+            c = ref.canonical
+            sc = c.removeprefix("builtins.")
+            if (fixed := _CALL_RETURN_KINDS.get(c) or _CALL_RETURN_KINDS.get(sc)) is not None:
+                return fixed
+            if c == "builtins.abs" and len(expr.args) == 1 and not expr.keywords:
+                ak = _k(expr.args[0])
+                if ak in _NUMERIC_KINDS:
+                    return "float" if ak == "float" else "int"
+            if c == "builtins.round" and expr.args:
+                ak = _k(expr.args[0])
+                if ak in _NUMERIC_KINDS:
+                    return "int" if (len(expr.args) == 1 and not expr.keywords) else "float"
+            if c == "builtins.pow" and len(expr.args) >= 2:
+                ks = [_k(a) for a in expr.args[:2]]
+                if all(k in _NUMERIC_KINDS for k in ks):
+                    return "float" if "float" in ks else "int"
+            if c in ("builtins.min", "builtins.max") and not any(isinstance(a, ast.Starred) for a in expr.args):
+                if len(expr.args) >= 2:
+                    ks = [_k(a) for a in expr.args]
+                    if all(k is not None for k in ks):
+                        if len(set(ks)) == 1:
+                            return ks[0]
+                        if all(k in _NUMERIC_KINDS for k in ks):
+                            return "float" if "float" in ks else "int"
+                elif len(expr.args) == 1 and (et := _elem(expr.args[0])) is not None:
+                    return _kind_from_type(et)
+            if c == "builtins.sum" and expr.args and not isinstance(expr.args[0], ast.Starred):
+                et = _elem(expr.args[0])
+                ek = _kind_from_type(et) if et is not None else None
+                start_k: str | None = "int"
+                if len(expr.args) >= 2:
+                    start_k = _k(expr.args[1])
+                else:
+                    for kw in expr.keywords:
+                        if kw.arg == "start":
+                            start_k = _k(kw.value)
+                if ek in _NUMERIC_KINDS and start_k in _NUMERIC_KINDS:
+                    return "float" if "float" in (ek, start_k) else "int"
+            if sc == "list.pop" and isinstance(expr.func, ast.Attribute):
+                unbound = is_unbound_container_call(expr, mod, scope_id)
+                recv = (expr.args[0] if expr.args else None) if unbound else expr.func.value
+                if recv is not None and (et := _elem(recv)) is not None:
+                    return _kind_from_type(et)
+        st = _infer_expr_static_type(
+            expr, var_types, var_static_types, mod, scope_id, callgraph=callgraph, stubs=stubs
+        )
+        if st is not None:
+            return _kind_from_type(st)
     return None
 
 
@@ -1162,9 +1892,24 @@ def expr_size_bigo(
             if len(expr.args) == 1:
                 return iter_size_bigo(expr.args[0], size_map, var_sizes=var_sizes, mod=mod, scope_id=scope_id)
             return None
-        if isinstance(expr.func, ast.Attribute) and not expr.args and not expr.keywords:
-            if expr.func.attr in ("copy", "keys", "values", "items", "lower", "upper", "strip", "encode"):
-                return expr_size_bigo(expr.func.value, size_map, var_sizes=var_sizes, mod=mod, scope_id=scope_id)
+        if isinstance(expr.func, ast.Attribute) and not expr.keywords:
+            unbound = is_unbound_container_call(expr, mod, scope_id)
+            recv = (
+                expr.args[0]
+                if (unbound and len(expr.args) == 1 and not isinstance(expr.args[0], ast.Starred))
+                else (expr.func.value if (not unbound and not expr.args) else None)
+            )
+            if recv is not None and expr.func.attr in (
+                "copy",
+                "keys",
+                "values",
+                "items",
+                "lower",
+                "upper",
+                "strip",
+                "encode",
+            ):
+                return expr_size_bigo(recv, size_map, var_sizes=var_sizes, mod=mod, scope_id=scope_id)
         return None
 
     return None
@@ -1362,6 +2107,7 @@ def infer_expr_complexity(
     *,
     var_sizes: Mapping[str, BigO | None] | None = None,
     var_types: Mapping[str, str] | None = None,
+    var_static_types: Mapping[str, StaticType] | None = None,
     hints: list[Hint] | None = None,
     active: frozenset[str] = frozenset(),
     skip_call_ids: AbstractSet[int] = frozenset(),
@@ -1384,8 +2130,14 @@ def infer_expr_complexity(
     eff_sizes: Mapping[str, BigO | None] = (
         var_sizes if var_sizes is not None else {k: _var_bigo(v) for k, v in size_map.items()}
     )
+    eff_cfg = lookup_cfg(fn, mod, cfgs) if (var_types is None or var_static_types is None) else None
     eff_types: Mapping[str, str] = (
-        var_types if var_types is not None else _initial_var_types(fn, mod, lookup_cfg(fn, mod, cfgs))
+        var_types if var_types is not None else _initial_var_types(fn, mod, eff_cfg)  # type: ignore[arg-type]
+    )
+    eff_static_types: Mapping[str, StaticType] = (
+        var_static_types
+        if var_static_types is not None
+        else _initial_var_static_types(fn, mod, eff_cfg)  # type: ignore[arg-type]
     )
     caller_key = callgraph.key_for_function(fn)
 
@@ -1393,10 +2145,27 @@ def infer_expr_complexity(
         if hints is not None:
             hints.append(Hint(code, msg, SourceLocation.from_node(fn.filename, node), sugg))
 
+    def _kind_of(
+        e: ast.expr,
+        cur_types: Mapping[str, str],
+        cur_st: Mapping[str, StaticType],
+        cur_sid: int,
+    ) -> str | None:
+        return _infer_expr_kind(
+            e,
+            cur_types,
+            mod,
+            cur_sid,
+            var_static_types=cur_st,
+            callgraph=callgraph,
+            stubs=stubs,
+        )
+
     def _eval(
         node: ast.AST,
         cur_sizes: Mapping[str, BigO | None],
         cur_types: Mapping[str, str],
+        cur_st: Mapping[str, StaticType],
         cur_sid: int,
     ) -> CostBound | None:
         if isinstance(node, (ast.Constant, ast.Name)):
@@ -1406,13 +2175,13 @@ def infer_expr_complexity(
             up = BigO.constant()
             lo = BigO.constant()
             for d in node.args.defaults:
-                dc = _eval(d, cur_sizes, cur_types, cur_sid)
+                dc = _eval(d, cur_sizes, cur_types, cur_st, cur_sid)
                 if dc is None:
                     return None
                 up, lo = up.add(dc.upper), lo.add(dc.lower)
             for d in node.args.kw_defaults:
                 if d is not None:
-                    dc = _eval(d, cur_sizes, cur_types, cur_sid)
+                    dc = _eval(d, cur_sizes, cur_types, cur_st, cur_sid)
                     if dc is None:
                         return None
                     up, lo = up.add(dc.upper), lo.add(dc.lower)
@@ -1421,16 +2190,16 @@ def infer_expr_complexity(
         if isinstance(node, ast.GeneratorExp):
             # Creating a generator expression evaluates only its first iterable eagerly.
             if node.generators:
-                return _eval(node.generators[0].iter, cur_sizes, cur_types, cur_sid)
+                return _eval(node.generators[0].iter, cur_sizes, cur_types, cur_st, cur_sid)
             return CostBound(BigO.constant(), BigO.constant())
 
         if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp)):
-            return _eval_comp(node, cur_sizes, cur_types, cur_sid, materialize=True)
+            return _eval_comp(node, cur_sizes, cur_types, cur_st, cur_sid, materialize=True)
 
         if isinstance(node, ast.IfExp):
-            tc = _eval(node.test, cur_sizes, cur_types, cur_sid)
-            bc = _eval(node.body, cur_sizes, cur_types, cur_sid)
-            oc = _eval(node.orelse, cur_sizes, cur_types, cur_sid)
+            tc = _eval(node.test, cur_sizes, cur_types, cur_st, cur_sid)
+            bc = _eval(node.body, cur_sizes, cur_types, cur_st, cur_sid)
+            oc = _eval(node.orelse, cur_sizes, cur_types, cur_st, cur_sid)
             if tc is None or bc is None or oc is None:
                 return None
             return CostBound(
@@ -1442,7 +2211,7 @@ def infer_expr_complexity(
             up = BigO.constant()
             lo = BigO.constant()
             for idx, val in enumerate(node.values):
-                vc = _eval(val, cur_sizes, cur_types, cur_sid)
+                vc = _eval(val, cur_sizes, cur_types, cur_st, cur_sid)
                 if vc is None:
                     return None
                 up = up.add(vc.upper)
@@ -1451,12 +2220,12 @@ def infer_expr_complexity(
             return CostBound(up, lo)
 
         if isinstance(node, ast.Compare):
-            lc = _eval(node.left, cur_sizes, cur_types, cur_sid)
+            lc = _eval(node.left, cur_sizes, cur_types, cur_st, cur_sid)
             if lc is None:
                 return None
             up, lo = lc.upper, lc.lower
             for idx, (op, comp) in enumerate(zip(node.ops, node.comparators)):
-                cc = _eval(comp, cur_sizes, cur_types, cur_sid)
+                cc = _eval(comp, cur_sizes, cur_types, cur_st, cur_sid)
                 if cc is None:
                     return None
                 up = up.add(cc.upper)
@@ -1464,7 +2233,7 @@ def infer_expr_complexity(
                     lo = lo.add(cc.lower)
                 if isinstance(op, (ast.In, ast.NotIn)):
                     left_expr = node.left if idx == 0 else node.comparators[idx - 1]
-                    ck = _infer_expr_kind(comp, cur_types, mod, cur_sid)
+                    ck = _kind_of(comp, cur_types, cur_st, cur_sid)
                     if ck not in _HASH_KINDS:
                         if ck in ("str", "bytes", "bytearray") and isinstance(comp, ast.Constant):
                             continue
@@ -1476,6 +2245,7 @@ def infer_expr_complexity(
                             size_map=size_map,
                             cur_sizes=cur_sizes,
                             cur_types=cur_types,
+                            cur_static_types=cur_st,
                             mod=mod,
                             cur_sid=cur_sid,
                         )
@@ -1491,8 +2261,8 @@ def infer_expr_complexity(
             return CostBound(up, lo)
 
         if isinstance(node, ast.Subscript):
-            vc = _eval(node.value, cur_sizes, cur_types, cur_sid)
-            sc = _eval(node.slice, cur_sizes, cur_types, cur_sid)
+            vc = _eval(node.value, cur_sizes, cur_types, cur_st, cur_sid)
+            sc = _eval(node.slice, cur_sizes, cur_types, cur_st, cur_sid)
             if vc is None or sc is None:
                 return None
             up, lo = vc.upper.add(sc.upper), vc.lower.add(sc.lower)
@@ -1514,50 +2284,73 @@ def infer_expr_complexity(
             lo = BigO.constant()
             for part in (node.lower, node.upper, node.step):
                 if part is not None:
-                    pc = _eval(part, cur_sizes, cur_types, cur_sid)
+                    pc = _eval(part, cur_sizes, cur_types, cur_st, cur_sid)
                     if pc is None:
                         return None
                     up, lo = up.add(pc.upper), lo.add(pc.lower)
             return CostBound(up, lo)
 
         if isinstance(node, ast.BinOp):
-            lc = _eval(node.left, cur_sizes, cur_types, cur_sid)
-            rc = _eval(node.right, cur_sizes, cur_types, cur_sid)
+            lc = _eval(node.left, cur_sizes, cur_types, cur_st, cur_sid)
+            rc = _eval(node.right, cur_sizes, cur_types, cur_st, cur_sid)
             if lc is None or rc is None:
                 return None
             up, lo = lc.upper.add(rc.upper), lc.lower.add(rc.lower)
-            lk = _infer_expr_kind(node.left, cur_types, mod, cur_sid)
-            rk = _infer_expr_kind(node.right, cur_types, mod, cur_sid)
-            if isinstance(node.op, ast.Add) and (lk in _SEQ_KINDS or rk in _SEQ_KINDS):
-                lsz = expr_size_bigo(node.left, size_map, var_sizes=cur_sizes, mod=mod, scope_id=cur_sid)
-                rsz = expr_size_bigo(node.right, size_map, var_sizes=cur_sizes, mod=mod, scope_id=cur_sid)
-                if lsz is None or rsz is None:
+            lk = _kind_of(node.left, cur_types, cur_st, cur_sid)
+            rk = _kind_of(node.right, cur_types, cur_st, cur_sid)
+            if isinstance(node.op, ast.Add):
+                if lk in _NUMERIC_KINDS and rk in _NUMERIC_KINDS:
+                    pass
+                elif lk in _SEQ_KINDS and rk in _SEQ_KINDS:
+                    lsz = expr_size_bigo(node.left, size_map, var_sizes=cur_sizes, mod=mod, scope_id=cur_sid)
+                    rsz = expr_size_bigo(node.right, size_map, var_sizes=cur_sizes, mod=mod, scope_id=cur_sid)
+                    if lsz is None or rsz is None:
+                        _note(
+                            ReasonCode.COMPLEXITY_UNPROVEN,
+                            f"Cannot bound sequence concatenation `{ast.unparse(node)}` on line {node.lineno}.",
+                            node,
+                            "Concatenate sequences with statically bounded sizes.",
+                        )
+                        return None
+                    up = up.add(lsz).add(rsz)
+                else:
                     _note(
                         ReasonCode.COMPLEXITY_UNPROVEN,
-                        f"Cannot bound sequence concatenation `{ast.unparse(node)}` on line {node.lineno}.",
+                        f"Cannot bound `+` expression `{ast.unparse(node)}` on line {node.lineno} "
+                        f"with operand types `{lk or 'unknown'}` and `{rk or 'unknown'}`.",
                         node,
-                        "Concatenate sequences with statically bounded sizes.",
+                        "Annotate operands as numeric scalars (`int`/`float`/`bool`) or sized sequences.",
                     )
                     return None
-                up = up.add(lsz).add(rsz)
-            elif isinstance(node.op, ast.Mult) and (lk in _SEQ_KINDS or rk in _SEQ_KINDS):
-                lsz = expr_size_bigo(node.left, size_map, var_sizes=cur_sizes, mod=mod, scope_id=cur_sid)
-                rsz = expr_size_bigo(node.right, size_map, var_sizes=cur_sizes, mod=mod, scope_id=cur_sid)
-                if lsz is None or rsz is None:
+            elif isinstance(node.op, ast.Mult):
+                if lk in _NUMERIC_KINDS and rk in _NUMERIC_KINDS:
+                    pass
+                elif (lk in _SEQ_KINDS and rk in ("int", "bool")) or (
+                    rk in _SEQ_KINDS and lk in ("int", "bool")
+                ):
+                    lsz = expr_size_bigo(node.left, size_map, var_sizes=cur_sizes, mod=mod, scope_id=cur_sid)
+                    rsz = expr_size_bigo(node.right, size_map, var_sizes=cur_sizes, mod=mod, scope_id=cur_sid)
+                    if lsz is None or rsz is None:
+                        _note(
+                            ReasonCode.COMPLEXITY_UNPROVEN,
+                            f"Cannot bound sequence repetition `{ast.unparse(node)}` on line {node.lineno}.",
+                            node,
+                            "Repeat sequences by statically bounded integer sizes.",
+                        )
+                        return None
+                    try:
+                        up = up.add(lsz.mul(rsz))
+                    except InvalidSpecError:
+                        return None
+                else:
                     _note(
                         ReasonCode.COMPLEXITY_UNPROVEN,
-                        f"Cannot bound sequence repetition `{ast.unparse(node)}` on line {node.lineno}.",
+                        f"Cannot bound `*` expression `{ast.unparse(node)}` on line {node.lineno} "
+                        f"with operand types `{lk or 'unknown'}` and `{rk or 'unknown'}`.",
                         node,
-                        "Repeat sequences by statically bounded integer sizes.",
+                        "Annotate operands as numeric scalars (`int`/`float`/`bool`) or a sized sequence and integer.",
                     )
                     return None
-                try:
-                    up = up.add(lsz.mul(rsz))
-                except InvalidSpecError:
-                    return None
-            elif isinstance(node.op, ast.Add) and lk is None and rk is None:
-                # Unknown operand types may be strings or lists.
-                pass
             elif isinstance(node.op, ast.Pow):
                 exp_c = const_int(node.right)
                 if exp_c is None and lk != "float" and rk != "float":
@@ -1585,11 +2378,11 @@ def infer_expr_complexity(
             lo = BigO.constant()
             for part in node.values:
                 if isinstance(part, ast.FormattedValue):
-                    vc = _eval(part.value, cur_sizes, cur_types, cur_sid)
+                    vc = _eval(part.value, cur_sizes, cur_types, cur_st, cur_sid)
                     if vc is None:
                         return None
                     up, lo = up.add(vc.upper), lo.add(vc.lower)
-                    pk = _infer_expr_kind(part.value, cur_types, mod, cur_sid)
+                    pk = _kind_of(part.value, cur_types, cur_st, cur_sid)
                     if pk == "str":
                         psz = expr_size_bigo(part.value, size_map, var_sizes=cur_sizes, mod=mod, scope_id=cur_sid)
                         if psz is None:
@@ -1610,13 +2403,13 @@ def infer_expr_complexity(
             lo = BigO.constant()
             for elt in node.elts:
                 if isinstance(elt, ast.Starred):
-                    ec = _eval(elt.value, cur_sizes, cur_types, cur_sid)
+                    ec = _eval(elt.value, cur_sizes, cur_types, cur_st, cur_sid)
                     esz = iter_size_bigo(elt.value, size_map, var_sizes=cur_sizes, mod=mod, scope_id=cur_sid)
                     if ec is None or esz is None:
                         return None
                     up, lo = up.add(ec.upper).add(esz), lo.add(ec.lower)
                 else:
-                    ec = _eval(elt, cur_sizes, cur_types, cur_sid)
+                    ec = _eval(elt, cur_sizes, cur_types, cur_st, cur_sid)
                     if ec is None:
                         return None
                     up, lo = up.add(ec.upper), lo.add(ec.lower)
@@ -1627,14 +2420,14 @@ def infer_expr_complexity(
             lo = BigO.constant()
             for k, v in zip(node.keys, node.values):
                 if k is None:
-                    vc = _eval(v, cur_sizes, cur_types, cur_sid)
+                    vc = _eval(v, cur_sizes, cur_types, cur_st, cur_sid)
                     vsz = expr_size_bigo(v, size_map, var_sizes=cur_sizes, mod=mod, scope_id=cur_sid)
                     if vc is None or vsz is None:
                         return None
                     up, lo = up.add(vc.upper).add(vsz), lo.add(vc.lower)
                 else:
-                    kc = _eval(k, cur_sizes, cur_types, cur_sid)
-                    vc = _eval(v, cur_sizes, cur_types, cur_sid)
+                    kc = _eval(k, cur_sizes, cur_types, cur_st, cur_sid)
+                    vc = _eval(v, cur_sizes, cur_types, cur_st, cur_sid)
                     if kc is None or vc is None:
                         return None
                     up = up.add(kc.upper).add(vc.upper)
@@ -1642,12 +2435,12 @@ def infer_expr_complexity(
             return CostBound(up, lo)
 
         if isinstance(node, ast.Call):
-            return _eval_call(node, cur_sizes, cur_types, cur_sid)
+            return _eval_call(node, cur_sizes, cur_types, cur_st, cur_sid)
 
         up = BigO.constant()
         lo = BigO.constant()
         for ch in ast.iter_child_nodes(node):
-            cc = _eval(ch, cur_sizes, cur_types, cur_sid)
+            cc = _eval(ch, cur_sizes, cur_types, cur_st, cur_sid)
             if cc is None:
                 return None
             up, lo = up.add(cc.upper), lo.add(cc.lower)
@@ -1657,6 +2450,7 @@ def infer_expr_complexity(
         node: ast.ListComp | ast.SetComp | ast.DictComp | ast.GeneratorExp,
         cur_sizes: Mapping[str, BigO | None],
         cur_types: Mapping[str, str],
+        cur_st: Mapping[str, StaticType],
         cur_sid: int,
         *,
         materialize: bool,
@@ -1665,6 +2459,7 @@ def infer_expr_complexity(
         child_sid = id(node) if id(node) in scope.scopes else cur_sid
         inner_sizes = dict(cur_sizes)
         inner_types = dict(cur_types)
+        inner_st = dict(cur_st)
         up = BigO.constant()
         lo = BigO.constant()
         mult_up = BigO.constant()
@@ -1675,7 +2470,8 @@ def infer_expr_complexity(
             eval_sid = cur_sid if gi == 0 else child_sid
             eval_sizes = cur_sizes if gi == 0 else inner_sizes
             eval_types = cur_types if gi == 0 else inner_types
-            ic = _eval(gen.iter, eval_sizes, eval_types, eval_sid)
+            eval_st = cur_st if gi == 0 else inner_st
+            ic = _eval(gen.iter, eval_sizes, eval_types, eval_st, eval_sid)
             if ic is None:
                 return None
             gsz = iter_size_bigo(gen.iter, size_map, var_sizes=eval_sizes, mod=mod, scope_id=eval_sid)
@@ -1698,16 +2494,26 @@ def infer_expr_complexity(
             mult_lo = mult_lo.mul(glo)
 
             is_range = _is_range_call(gen.iter, mod, eval_sid)
+            elem_st = (
+                INT_T
+                if is_range
+                else _iterable_elem_static_type(
+                    gen.iter,
+                    eval_types,
+                    eval_st,
+                    mod,
+                    eval_sid,
+                    callgraph=callgraph,
+                    stubs=stubs,
+                )
+            )
+            _bind_target_static_types(gen.target, elem_st, inner_types, inner_st)
             for tname, _ in collect_target_names(gen.target):
                 inner_sizes[tname] = gsz if (is_range and isinstance(gen.target, ast.Name)) else None
-                if is_range and isinstance(gen.target, ast.Name):
-                    inner_types[tname] = "int"
-                else:
-                    inner_types.pop(tname, None)
 
             for cond in gen.ifs:
                 all_unfiltered = False
-                fc = _eval(cond, inner_sizes, inner_types, child_sid)
+                fc = _eval(cond, inner_sizes, inner_types, inner_st, child_sid)
                 if fc is None:
                     return None
                 try:
@@ -1716,14 +2522,14 @@ def infer_expr_complexity(
                     return None
 
         if isinstance(node, ast.DictComp):
-            kc = _eval(node.key, inner_sizes, inner_types, child_sid)
-            vc = _eval(node.value, inner_sizes, inner_types, child_sid)
+            kc = _eval(node.key, inner_sizes, inner_types, inner_st, child_sid)
+            vc = _eval(node.value, inner_sizes, inner_types, inner_st, child_sid)
             if kc is None or vc is None:
                 return None
             body_up = kc.upper.add(vc.upper)
             body_lo = kc.lower.add(vc.lower)
         else:
-            ec = _eval(node.elt, inner_sizes, inner_types, child_sid)
+            ec = _eval(node.elt, inner_sizes, inner_types, inner_st, child_sid)
             if ec is None:
                 return None
             body_up = ec.upper
@@ -1741,25 +2547,29 @@ def infer_expr_complexity(
         node: ast.Call,
         cur_sizes: Mapping[str, BigO | None],
         cur_types: Mapping[str, str],
+        cur_st: Mapping[str, StaticType],
         cur_sid: int,
     ) -> CostBound | None:
-        fc = _eval(node.func, cur_sizes, cur_types, cur_sid)
+        fc = _eval(node.func, cur_sizes, cur_types, cur_st, cur_sid)
         if fc is None:
             return None
         up, lo = fc.upper, fc.lower
 
         ref = scope.resolve_call(node.func, cur_sid)
         canon = ref.canonical
+        short_canon = canon.removeprefix("builtins.") if canon else None
+        unbound = is_unbound_container_call(node, mod, cur_sid)
+        genexpr_idx = 1 if unbound else 0
 
         for idx, arg in enumerate(node.args):
             # When a consumer eagerly drives a GeneratorExp argument, evaluate its full iteration cost.
             if (
-                idx == 0
+                idx == genexpr_idx
                 and isinstance(arg, ast.GeneratorExp)
                 and not ref.is_shadowed_builtin
-                and canon in _GENEXPR_CONSUMERS
+                and (canon in _GENEXPR_CONSUMERS or short_canon in _GENEXPR_CONSUMERS)
             ):
-                gc = _eval_comp(arg, cur_sizes, cur_types, cur_sid, materialize=True)
+                gc = _eval_comp(arg, cur_sizes, cur_types, cur_st, cur_sid, materialize=True)
                 if gc is None:
                     return None
                 up = up.add(gc.upper)
@@ -1767,13 +2577,13 @@ def infer_expr_complexity(
                     lo = lo.add(gc.lower)
                 continue
             inner_arg = arg.value if isinstance(arg, ast.Starred) else arg
-            ac = _eval(inner_arg, cur_sizes, cur_types, cur_sid)
+            ac = _eval(inner_arg, cur_sizes, cur_types, cur_st, cur_sid)
             if ac is None:
                 return None
             up, lo = up.add(ac.upper), lo.add(ac.lower)
 
         for kw in node.keywords:
-            kc = _eval(kw.value, cur_sizes, cur_types, cur_sid)
+            kc = _eval(kw.value, cur_sizes, cur_types, cur_st, cur_sid)
             if kc is None:
                 return None
             up, lo = up.add(kc.upper), lo.add(kc.lower)
@@ -1825,7 +2635,6 @@ def infer_expr_complexity(
                 )
                 return None
 
-            unbound = is_unbound_container_call(node, mod, cur_sid)
             recv_expr: ast.expr | None = (
                 (node.args[0] if node.args else None)
                 if unbound
@@ -1839,6 +2648,7 @@ def infer_expr_complexity(
                     keywords=node.keywords,
                     fn=fn,
                     cur_types=cur_types,
+                    cur_static_types=cur_st,
                     mod=mod,
                     cur_sid=cur_sid,
                 ):
@@ -1863,6 +2673,7 @@ def infer_expr_complexity(
                 size_map=size_map,
                 cur_sizes=cur_sizes,
                 cur_types=cur_types,
+                cur_static_types=cur_st,
                 mod=mod,
                 cur_sid=cur_sid,
             )
@@ -2028,11 +2839,11 @@ def infer_expr_complexity(
         )
         return None
 
-    return _eval(expr, eff_sizes, eff_types, fn_sid)
+    return _eval(expr, eff_sizes, eff_types, eff_static_types, fn_sid)
 
 
-_NUMERIC_SUM_KINDS: frozenset[str] = frozenset({"int", "float", "bool"})
-_SCALAR_EQ_KINDS: frozenset[str] = frozenset({"int", "float", "bool", "None"})
+_NUMERIC_SUM_KINDS: frozenset[str] = _NUMERIC_KINDS
+_SCALAR_EQ_KINDS: frozenset[str] = frozenset({"int", "float", "bool", "None", "none"})
 _NUMERIC_SUM_PASSTHROUGH_CALLS: frozenset[str] = frozenset(
     {
         "builtins.reversed",
@@ -2172,6 +2983,7 @@ def _is_numeric_sum_call(
     keywords: Sequence[ast.keyword],
     fn: ParsedFunction,
     cur_types: Mapping[str, str],
+    cur_static_types: Mapping[str, StaticType] | None = None,
     mod: ParsedModule,
     cur_sid: int,
 ) -> bool:
@@ -2185,7 +2997,12 @@ def _is_numeric_sum_call(
         return False
     start_expr = pos_args[1] if len(pos_args) == 2 else (start_kws[0] if start_kws else None)
     if start_expr is not None:
-        if _infer_expr_kind(start_expr, cur_types, mod, cur_sid) not in _NUMERIC_SUM_KINDS:
+        if (
+            _infer_expr_kind(
+                start_expr, cur_types, mod, cur_sid, var_static_types=cur_static_types
+            )
+            not in _NUMERIC_SUM_KINDS
+        ):
             return False
     ann_sid = annotation_scope_id(fn.node, mod.scope)
     param_elem_kinds: dict[str, str] = {}
@@ -2228,6 +3045,7 @@ def _elem_eq_search_bigo(
     size_map: Mapping[str, str],
     cur_sizes: Mapping[str, BigO | None],
     cur_types: Mapping[str, str],
+    cur_static_types: Mapping[str, StaticType] | None = None,
     mod: ParsedModule,
     cur_sid: int,
 ) -> BigO | None:
@@ -2243,9 +3061,18 @@ def _elem_eq_search_bigo(
         mod_scope=mod.scope,
         param_types=_fn_param_static_types(fn, mod),
         modified_vars=collect_modified_vars(fn.node.body),
-        expr_is_scalar=lambda e, sid: _infer_expr_kind(e, cur_types, mod, sid) in _SCALAR_EQ_KINDS,
-        expr_is_int=lambda e, sid: _infer_expr_kind(e, cur_types, mod, sid) == "int",
-        expr_is_char_seq=lambda e, sid: _infer_expr_kind(e, cur_types, mod, sid) in ("str", "bytes", "bytearray"),
+        expr_is_scalar=lambda e, sid: _infer_expr_kind(
+            e, cur_types, mod, sid, var_static_types=cur_static_types
+        )
+        in _SCALAR_EQ_KINDS,
+        expr_is_int=lambda e, sid: _infer_expr_kind(
+            e, cur_types, mod, sid, var_static_types=cur_static_types
+        )
+        == "int",
+        expr_is_char_seq=lambda e, sid: _infer_expr_kind(
+            e, cur_types, mod, sid, var_static_types=cur_static_types
+        )
+        in ("str", "bytes", "bytearray"),
     )
     if eq_kind is ElemEqCostKind.CONST:
         return s_self
@@ -2271,6 +3098,7 @@ def _primitive_operand_size(
     size_map: Mapping[str, str],
     cur_sizes: Mapping[str, BigO | None],
     cur_types: Mapping[str, str],
+    cur_static_types: Mapping[str, StaticType] | None = None,
     mod: ParsedModule,
     cur_sid: int,
 ) -> BigO | None:
@@ -2279,6 +3107,8 @@ def _primitive_operand_size(
             return iter_size_bigo(e, size_map, var_sizes=cur_sizes, mod=mod, scope_id=cur_sid)
         return expr_size_bigo(e, size_map, var_sizes=cur_sizes, mod=mod, scope_id=cur_sid)
 
+    short_canon = canon.removeprefix("builtins.")
+    is_iter_builtin = canon in _ITERABLE_ARG0_BUILTINS or short_canon in _ITERABLE_ARG0_BUILTINS
     size_source = spec.size_source
     if size_source == "const":
         return BigO.constant()
@@ -2290,18 +3120,17 @@ def _primitive_operand_size(
             return BigO.constant()
         if arg0_res.status is Arg0ResolutionStatus.UNRESOLVED or arg0_res.expr is None:
             return None
-        return _sz(arg0_res.expr, iterable=(canon in _ITERABLE_ARG0_BUILTINS))
+        return _sz(arg0_res.expr, iterable=is_iter_builtin)
     if size_source == "numeric_sum":
         if not pos_args:
             return None
-        return _sz(pos_args[0], iterable=(canon in _ITERABLE_ARG0_BUILTINS))
+        return _sz(pos_args[0], iterable=is_iter_builtin)
     if size_source == "all_args":
         if keywords and not spec.accepts_entry_kwargs:
             return None
         acc = BigO.constant()
-        is_iter = canon in _ITERABLE_ARG0_BUILTINS
         for arg in pos_args:
-            s_arg = _sz(arg, iterable=is_iter)
+            s_arg = _sz(arg, iterable=is_iter_builtin)
             if s_arg is None:
                 return None
             acc = acc.add(s_arg)
@@ -2311,14 +3140,13 @@ def _primitive_operand_size(
             return None
         if keywords and not spec.accepts_entry_kwargs:
             return None
-        if canon in ("dict.update", "builtins.dict.update") and len(pos_args) > 1:
+        if short_canon == "dict.update" and len(pos_args) > 1:
             return None
         acc = _sz(recv_expr)
         if acc is None:
             return None
-        is_iter = canon in _ITERABLE_ARG0_BUILTINS
         for arg in pos_args:
-            s_arg = _sz(arg, iterable=is_iter)
+            s_arg = _sz(arg, iterable=is_iter_builtin)
             if s_arg is None:
                 return None
             acc = acc.add(s_arg)
@@ -2344,7 +3172,9 @@ def _primitive_operand_size(
         s_self = _sz(recv_expr)
         if s_self is None:
             return None
-        p_kind = _infer_expr_kind(pos_args[0], cur_types, mod, cur_sid)
+        p_kind = _infer_expr_kind(
+            pos_args[0], cur_types, mod, cur_sid, var_static_types=cur_static_types
+        )
         if p_kind == "str":
             return s_self
         s_pref = _sz(pos_args[0])
@@ -2357,8 +3187,11 @@ def _primitive_operand_size(
     if size_source == "arg0_or_const":
         if len(pos_args) >= 2:
             # Comparing two scalar numbers is O(1); comparing sequences takes up to their length.
-            kinds = [_infer_expr_kind(a, cur_types, mod, cur_sid) for a in pos_args]
-            if all(k in ("int", "float", "bool") for k in kinds):
+            kinds = [
+                _infer_expr_kind(a, cur_types, mod, cur_sid, var_static_types=cur_static_types)
+                for a in pos_args
+            ]
+            if all(k in _NUMERIC_KINDS for k in kinds):
                 return BigO.constant()
             sizes = [_sz(a) for a in pos_args]
             if any(s is None for s in sizes):
@@ -2381,7 +3214,7 @@ def _primitive_operand_size(
         if recv_expr is None or len(pos_args) != 1 or keywords:
             return None
         s_self = _sz(recv_expr)
-        s_arg = _sz(pos_args[0], iterable=(canon in _ITERABLE_ARG0_BUILTINS))
+        s_arg = _sz(pos_args[0], iterable=is_iter_builtin)
         return s_self.add(s_arg) if (s_self is not None and s_arg is not None) else None
     if size_source == "self_times_arg0":
         if recv_expr is None or not pos_args or keywords:
@@ -2423,6 +3256,7 @@ def _primitive_operand_size(
             size_map=size_map,
             cur_sizes=cur_sizes,
             cur_types=cur_types,
+            cur_static_types=cur_static_types,
             mod=mod,
             cur_sid=cur_sid,
         )
@@ -2519,125 +3353,273 @@ def _apply_loop_growth(
     size_map: Mapping[str, str],
     mod: ParsedModule,
     scope_id: int,
+    *,
+    base_static_types: Mapping[str, StaticType] | None = None,
+    outer_target_sizes: Mapping[str, BigO | None] | None = None,
+    callgraph: CallGraph | None = None,
+    stubs: StubRegistry | None = None,
 ) -> tuple[dict[str, BigO | None], dict[str, str]]:
     """Compute sound worst-case sizes inside and after a loop executing up to ``iter_upper`` times.
 
-    Tracks incremental string/list/bytes/tuple concatenation (`s += chunk`, `out = out + [x]`),
-    container insertions (`append`, `insert`, `add`, `extend`, `dict[k] = v`), rejects
-    self-doubling (`s += s`, `s *= 2`), and clears unmodeled integer mutations.
+    Walks ``body`` structurally so mutations inside nested ``for`` loops are multiplied by
+    every enclosing inner loop's iteration bound, failing closed (clearing size to ``None``)
+    whenever an inner loop bound is unknown (e.g. nested ``while`` or unsized ``for``), a
+    chunk depends on loop-modified state, or growth is multiplicative/nonlinear.
     """
     grown_sizes = dict(base_sizes)
     grown_types = dict(base_types)
     mod_vars = collect_modified_vars(body)
     handled_seq: set[str] = set()
     exponential_vars: set[str] = set()
+    reassigned_vars: set[str] = set()
     chunk_add: dict[str, BigO | None] = {}
 
-    def _record_growth(name: str, chunk: BigO | None) -> None:
+    invariant_sizes: dict[str, BigO | None] = dict(base_sizes)
+    if outer_target_sizes is not None:
+        for tnm, tsz in outer_target_sizes.items():
+            invariant_sizes[tnm] = tsz
+    for nm in mod_vars:
+        invariant_sizes[nm] = None
+
+    def _mul_bigo(a: BigO | None, b: BigO | None) -> BigO | None:
+        if a is None or b is None:
+            return None
+        try:
+            return a.mul(b)
+        except InvalidSpecError:
+            return None
+
+    def _record_growth(name: str, chunk: BigO | None, mult: BigO | None) -> None:
         if name in exponential_vars:
             return
-        if chunk is None:
+        scaled = _mul_bigo(chunk, mult)
+        if scaled is None:
             chunk_add[name] = None
             return
         prev = chunk_add.get(name)
         if name in chunk_add and prev is None:
             return
-        chunk_add[name] = chunk if prev is None else prev.add(chunk)
+        chunk_add[name] = scaled if prev is None else prev.add(scaled)
 
-    for node in iter_body_nodes(body):
-        if isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
-            nm = node.target.id
-            kind = grown_types.get(nm) or _infer_expr_kind(node.value, grown_types, mod, scope_id)
-            if kind in _SEQ_KINDS or kind in ("set", "dict"):
-                if isinstance(node.op, ast.Mult) or nm in load_names(node.value):
-                    exponential_vars.add(nm)
-                    handled_seq.add(nm)
-                elif isinstance(node.op, (ast.Add, ast.BitOr)):
-                    csz = expr_size_bigo(node.value, size_map, var_sizes=base_sizes, mod=mod, scope_id=scope_id)
-                    _record_growth(nm, csz)
-                    handled_seq.add(nm)
-                    if kind:
-                        grown_types[nm] = kind
-        elif isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-            nm = node.targets[0].id
-            val = node.value
-            kind = grown_types.get(nm) or _infer_expr_kind(val, grown_types, mod, scope_id)
-            if kind in _SEQ_KINDS and isinstance(val, ast.BinOp) and isinstance(val.op, ast.Add):
-                in_l = nm in load_names(val.left)
-                in_r = nm in load_names(val.right)
-                if in_l and in_r:
-                    exponential_vars.add(nm)
-                    handled_seq.add(nm)
-                elif isinstance(val.left, ast.Name) and val.left.id == nm and not in_r:
-                    csz = expr_size_bigo(val.right, size_map, var_sizes=base_sizes, mod=mod, scope_id=scope_id)
-                    _record_growth(nm, csz)
-                    handled_seq.add(nm)
-                    grown_types[nm] = kind
-                elif isinstance(val.right, ast.Name) and val.right.id == nm and not in_l:
-                    csz = expr_size_bigo(val.left, size_map, var_sizes=base_sizes, mod=mod, scope_id=scope_id)
-                    _record_growth(nm, csz)
-                    handled_seq.add(nm)
-                    grown_types[nm] = kind
-                elif in_l or in_r:
-                    exponential_vars.add(nm)
-                    handled_seq.add(nm)
-            elif kind in _SEQ_KINDS and isinstance(val, ast.BinOp) and isinstance(val.op, ast.Mult):
-                if nm in load_names(val):
-                    exponential_vars.add(nm)
-                    handled_seq.add(nm)
-        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-            attr = node.func.attr
-            unbound = is_unbound_container_call(node, mod, scope_id)
-            recv = (node.args[0] if node.args else None) if unbound else node.func.value
-            args = node.args[1:] if unbound else node.args
+    def _walk_expr(
+        expr: ast.AST | None,
+        mult: BigO | None,
+        cur_inv: Mapping[str, BigO | None],
+    ) -> None:
+        if expr is None or isinstance(expr, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            return
+        if isinstance(expr, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            comp_mult = _mul_bigo(
+                mult,
+                _comp_size_bigo(expr, size_map, var_sizes=cur_inv, mod=mod, scope_id=scope_id),
+            )
+            inner_inv = dict(cur_inv)
+            for gi, gen in enumerate(expr.generators):
+                _walk_expr(gen.iter, mult if gi == 0 else comp_mult, cur_inv if gi == 0 else inner_inv)
+                for tnm, _ in collect_target_names(gen.target):
+                    inner_inv[tnm] = None
+                for cond in gen.ifs:
+                    _walk_expr(cond, comp_mult, inner_inv)
+            if isinstance(expr, ast.DictComp):
+                _walk_expr(expr.key, comp_mult, inner_inv)
+                _walk_expr(expr.value, comp_mult, inner_inv)
+            else:
+                _walk_expr(expr.elt, comp_mult, inner_inv)
+            return
+        if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute):
+            attr = expr.func.attr
+            unbound = is_unbound_container_call(expr, mod, scope_id)
+            recv = (expr.args[0] if expr.args else None) if unbound else expr.func.value
+            args = expr.args[1:] if unbound else expr.args
             rn = root_name(recv) if recv is not None else None
-            if rn is None:
-                continue
-            if attr in ("append", "insert", "add", "setdefault"):
-                _record_growth(rn, BigO.constant())
-                handled_seq.add(rn)
-            elif attr in ("extend", "update", "symmetric_difference_update"):
-                if any(rn in load_names(a) for a in args):
-                    exponential_vars.add(rn)
-                elif args:
-                    total_csz: BigO | None = BigO.constant()
-                    for a in args:
-                        csz = iter_size_bigo(a, size_map, var_sizes=base_sizes, mod=mod, scope_id=scope_id)
-                        if csz is None:
-                            total_csz = None
-                            break
-                        total_csz = total_csz.add(csz)
-                    _record_growth(rn, total_csz)
-                handled_seq.add(rn)
-        elif isinstance(node, ast.Assign):
-            for tgt in node.targets:
-                if isinstance(tgt, ast.Subscript) and (rn := root_name(tgt.value)) is not None:
-                    if isinstance(tgt.slice, ast.Slice):
-                        csz = iter_size_bigo(node.value, size_map, var_sizes=base_sizes, mod=mod, scope_id=scope_id)
-                        _record_growth(rn, csz)
-                    else:
-                        _record_growth(rn, BigO.constant())
+            if rn is not None:
+                if attr in ("append", "insert", "add", "setdefault"):
+                    _record_growth(rn, BigO.constant(), mult)
                     handled_seq.add(rn)
+                elif attr in ("extend", "update", "symmetric_difference_update"):
+                    if any(rn in load_names(a) for a in args):
+                        exponential_vars.add(rn)
+                    elif args:
+                        total_csz: BigO | None = BigO.constant()
+                        for a in args:
+                            csz = iter_size_bigo(
+                                a, size_map, var_sizes=cur_inv, mod=mod, scope_id=scope_id
+                            )
+                            if csz is None:
+                                total_csz = None
+                                break
+                            total_csz = total_csz.add(csz)
+                        _record_growth(rn, total_csz, mult)
+                    handled_seq.add(rn)
+        for ch in ast.iter_child_nodes(expr):
+            _walk_expr(ch, mult, cur_inv)
 
-    # Any variable reassigned to an arbitrary unrelated expression inside the loop becomes unknown.
-    for node in iter_body_nodes(body):
-        if isinstance(node, ast.Assign):
-            for tgt in node.targets:
-                if isinstance(tgt, ast.Name) and tgt.id in handled_seq:
-                    v = node.value
-                    is_self_add = (
-                        isinstance(v, ast.BinOp)
-                        and isinstance(v.op, ast.Add)
-                        and (
-                            (isinstance(v.left, ast.Name) and v.left.id == tgt.id)
-                            or (isinstance(v.right, ast.Name) and v.right.id == tgt.id)
+    def _walk_stmts(
+        stmts: Sequence[ast.stmt],
+        mult: BigO | None,
+        cur_inv: Mapping[str, BigO | None],
+    ) -> None:
+        for stmt in stmts:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            if isinstance(stmt, ast.For):
+                _walk_expr(stmt.iter, mult, cur_inv)
+                inner_iters = iter_size_bigo(
+                    stmt.iter, size_map, var_sizes=cur_inv, mod=mod, scope_id=scope_id
+                )
+                nested_mult = _mul_bigo(mult, inner_iters)
+                inner_inv = dict(cur_inv)
+                inner_mod = collect_modified_vars(stmt.body)
+                is_rng = _is_range_call(stmt.iter, mod, scope_id)
+                for tnm, _ in collect_target_names(stmt.target):
+                    if is_rng and isinstance(stmt.target, ast.Name) and tnm not in inner_mod:
+                        inner_inv[tnm] = inner_iters
+                    else:
+                        inner_inv[tnm] = None
+                _walk_stmts(stmt.body, nested_mult, inner_inv)
+                _walk_stmts(stmt.orelse, mult, cur_inv)
+                continue
+            if isinstance(stmt, ast.While):
+                _walk_expr(stmt.test, None, cur_inv)
+                _walk_stmts(stmt.body, None, cur_inv)
+                _walk_stmts(stmt.orelse, mult, cur_inv)
+                continue
+            if isinstance(stmt, ast.AsyncFor):
+                _walk_expr(stmt.iter, mult, cur_inv)
+                _walk_stmts(stmt.body, None, cur_inv)
+                _walk_stmts(stmt.orelse, mult, cur_inv)
+                continue
+            if isinstance(stmt, ast.If):
+                _walk_expr(stmt.test, mult, cur_inv)
+                _walk_stmts(stmt.body, mult, cur_inv)
+                _walk_stmts(stmt.orelse, mult, cur_inv)
+                continue
+            if isinstance(stmt, (ast.With, ast.AsyncWith)):
+                for item in stmt.items:
+                    _walk_expr(item.context_expr, mult, cur_inv)
+                _walk_stmts(stmt.body, mult, cur_inv)
+                continue
+            if isinstance(stmt, (ast.Try, ast.TryStar)):
+                _walk_stmts(stmt.body, mult, cur_inv)
+                for h in stmt.handlers:
+                    _walk_expr(h.type, mult, cur_inv)
+                    _walk_stmts(h.body, mult, cur_inv)
+                _walk_stmts(stmt.orelse, mult, cur_inv)
+                _walk_stmts(stmt.finalbody, mult, cur_inv)
+                continue
+            if isinstance(stmt, ast.Match):
+                _walk_expr(stmt.subject, mult, cur_inv)
+                for case in stmt.cases:
+                    _walk_expr(case.guard, mult, cur_inv)
+                    _walk_stmts(case.body, mult, cur_inv)
+                continue
+
+            if isinstance(stmt, ast.AugAssign):
+                _walk_expr(stmt.target, mult, cur_inv)
+                _walk_expr(stmt.value, mult, cur_inv)
+                if isinstance(stmt.target, ast.Name):
+                    nm = stmt.target.id
+                    kind = grown_types.get(nm)
+                    if kind is None and isinstance(stmt.op, (ast.Add, ast.BitOr)):
+                        vk = _infer_expr_kind(
+                            stmt.value,
+                            grown_types,
+                            mod,
+                            scope_id,
+                            var_static_types=base_static_types,
+                            callgraph=callgraph,
+                            stubs=stubs,
                         )
+                        if vk in _SEQ_KINDS or vk in ("set", "dict"):
+                            kind = vk
+                    if kind in _SEQ_KINDS or kind in ("set", "dict"):
+                        if isinstance(stmt.op, ast.Mult) or nm in load_names(stmt.value):
+                            exponential_vars.add(nm)
+                            handled_seq.add(nm)
+                        elif isinstance(stmt.op, (ast.Add, ast.BitOr)):
+                            csz = (
+                                iter_size_bigo(stmt.value, size_map, var_sizes=cur_inv, mod=mod, scope_id=scope_id)
+                                if (isinstance(stmt.op, ast.Add) and kind in ("list", "bytearray"))
+                                else expr_size_bigo(stmt.value, size_map, var_sizes=cur_inv, mod=mod, scope_id=scope_id)
+                            )
+                            _record_growth(nm, csz, mult)
+                            handled_seq.add(nm)
+                            if kind:
+                                grown_types[nm] = kind
+            elif isinstance(stmt, ast.Assign):
+                _walk_expr(stmt.value, mult, cur_inv)
+                for tgt in stmt.targets:
+                    _walk_expr(tgt, mult, cur_inv)
+                if len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+                    nm = stmt.targets[0].id
+                    val = stmt.value
+                    kind = grown_types.get(nm) or _infer_expr_kind(
+                        val,
+                        grown_types,
+                        mod,
+                        scope_id,
+                        var_static_types=base_static_types,
+                        callgraph=callgraph,
+                        stubs=stubs,
                     )
+                    is_self_add = False
+                    if kind in _SEQ_KINDS and isinstance(val, ast.BinOp) and isinstance(val.op, ast.Add):
+                        in_l = nm in load_names(val.left)
+                        in_r = nm in load_names(val.right)
+                        if in_l and in_r:
+                            exponential_vars.add(nm)
+                            handled_seq.add(nm)
+                            is_self_add = True
+                        elif isinstance(val.left, ast.Name) and val.left.id == nm and not in_r:
+                            csz = expr_size_bigo(val.right, size_map, var_sizes=cur_inv, mod=mod, scope_id=scope_id)
+                            _record_growth(nm, csz, mult)
+                            handled_seq.add(nm)
+                            grown_types[nm] = kind
+                            is_self_add = True
+                        elif isinstance(val.right, ast.Name) and val.right.id == nm and not in_l:
+                            csz = expr_size_bigo(val.left, size_map, var_sizes=cur_inv, mod=mod, scope_id=scope_id)
+                            _record_growth(nm, csz, mult)
+                            handled_seq.add(nm)
+                            grown_types[nm] = kind
+                            is_self_add = True
+                        elif in_l or in_r:
+                            exponential_vars.add(nm)
+                            handled_seq.add(nm)
+                            is_self_add = True
+                    elif kind in _SEQ_KINDS and isinstance(val, ast.BinOp) and isinstance(val.op, ast.Mult):
+                        if nm in load_names(val):
+                            exponential_vars.add(nm)
+                            handled_seq.add(nm)
                     if not is_self_add:
-                        exponential_vars.add(tgt.id)
-        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
-            if node.target.id in handled_seq:
-                exponential_vars.add(node.target.id)
+                        reassigned_vars.add(nm)
+                else:
+                    for tgt in stmt.targets:
+                        if isinstance(tgt, ast.Subscript) and (rn := root_name(tgt.value)) is not None:
+                            if isinstance(tgt.slice, ast.Slice):
+                                csz = iter_size_bigo(
+                                    stmt.value, size_map, var_sizes=cur_inv, mod=mod, scope_id=scope_id
+                                )
+                                _record_growth(rn, csz, mult)
+                            else:
+                                _record_growth(rn, BigO.constant(), mult)
+                            handled_seq.add(rn)
+                        else:
+                            for nm, _ in collect_target_names(tgt):
+                                reassigned_vars.add(nm)
+            elif isinstance(stmt, ast.AnnAssign):
+                _walk_expr(stmt.target, mult, cur_inv)
+                _walk_expr(stmt.value, mult, cur_inv)
+                if isinstance(stmt.target, ast.Name) and stmt.value is not None:
+                    reassigned_vars.add(stmt.target.id)
+            else:
+                for ch in ast.iter_child_nodes(stmt):
+                    _walk_expr(ch, mult, cur_inv)
+
+    _walk_stmts(body, BigO.constant(), invariant_sizes)
+
+    for nm in reassigned_vars:
+        if nm in handled_seq:
+            exponential_vars.add(nm)
 
     for nm in mod_vars:
         if nm in exponential_vars:
@@ -2671,6 +3653,17 @@ def _merge_var_sizes(
     return out
 
 
+@dataclass(frozen=True, slots=True)
+class _StmtFlowResult:
+    """Flow-sensitive result of analyzing a statement block in the complexity backend."""
+
+    bound: CostBound
+    sizes: dict[str, BigO | None]
+    types: dict[str, str]
+    static_types: dict[str, StaticType]
+    terminated: bool
+
+
 def infer_stmts_complexity(
     stmts: Sequence[ast.stmt],
     *,
@@ -2686,6 +3679,7 @@ def infer_stmts_complexity(
     cfgs: Mapping[str, SSACFG] | None = None,
     var_sizes: Mapping[str, BigO | None] | None = None,
     var_types: Mapping[str, str] | None = None,
+    var_static_types: Mapping[str, StaticType] | None = None,
     active: frozenset[str] = frozenset(),
     skip_call_ids: AbstractSet[int] = frozenset(),
     target_vars: AbstractSet[str] | None = None,
@@ -2704,6 +3698,11 @@ def infer_stmts_complexity(
     cur_types: dict[str, str] = (
         dict(var_types) if var_types is not None else _initial_var_types(fn, mod, active_cfg)
     )
+    cur_static_types: dict[str, StaticType] = (
+        dict(var_static_types)
+        if var_static_types is not None
+        else _initial_var_static_types(fn, mod, active_cfg)
+    )
     out_hints = hints if hints is not None else []
     res = _infer_stmts_impl(
         stmts=stmts,
@@ -2719,6 +3718,7 @@ def infer_stmts_complexity(
         hints=out_hints,
         cur_sizes=cur_sizes,
         cur_types=cur_types,
+        cur_static_types=cur_static_types,
         active=active,
         skip_call_ids=skip_call_ids,
         target_vars=target_vars,
@@ -2727,7 +3727,7 @@ def infer_stmts_complexity(
         param_syms=param_syms,
         pre=pre,
     )
-    return res[0] if res is not None else None
+    return res.bound if res is not None else None
 
 
 def _infer_stmts_impl(
@@ -2745,6 +3745,7 @@ def _infer_stmts_impl(
     hints: list[Hint],
     cur_sizes: dict[str, BigO | None],
     cur_types: dict[str, str],
+    cur_static_types: dict[str, StaticType],
     active: frozenset[str],
     skip_call_ids: AbstractSet[int],
     target_vars: AbstractSet[str] | None,
@@ -2752,12 +3753,13 @@ def _infer_stmts_impl(
     pre_ctx: EncodeContext | None,
     param_syms: Mapping[str, SymVal] | None,
     pre: Any,
-) -> tuple[CostBound, dict[str, BigO | None], dict[str, str], bool] | None:
+) -> _StmtFlowResult | None:
     fn_sid = id(fn.node)
     upper = BigO.constant()
     lower = BigO.constant()
     sizes = dict(cur_sizes)
     types = dict(cur_types)
+    static_types = dict(cur_static_types)
 
     def _ec(e: ast.AST) -> CostBound | None:
         return infer_expr_complexity(
@@ -2769,6 +3771,7 @@ def _infer_stmts_impl(
             stubs,
             var_sizes=sizes,
             var_types=types,
+            var_static_types=static_types,
             hints=hints,
             active=active,
             skip_call_ids=skip_call_ids,
@@ -2815,11 +3818,20 @@ def _infer_stmts_impl(
     def _update_assign_target(tgt: ast.AST, val: ast.expr) -> None:
         if isinstance(tgt, ast.Name):
             sizes[tgt.id] = expr_size_bigo(val, size_map, var_sizes=sizes, mod=mod, scope_id=fn_sid)
-            vk = _infer_expr_kind(val, types, mod, fn_sid)
+            vk = _infer_expr_kind(
+                val, types, mod, fn_sid, var_static_types=static_types, callgraph=callgraph, stubs=stubs
+            )
+            vst = _infer_expr_static_type(
+                val, types, static_types, mod, fn_sid, callgraph=callgraph, stubs=stubs
+            )
             if vk is not None:
                 types[tgt.id] = vk
             else:
                 types.pop(tgt.id, None)
+            if vst is not None:
+                static_types[tgt.id] = vst
+            else:
+                static_types.pop(tgt.id, None)
             return
         if (
             isinstance(tgt, (ast.Tuple, ast.List))
@@ -2831,17 +3843,42 @@ def _infer_stmts_impl(
                 expr_size_bigo(ve, size_map, var_sizes=sizes, mod=mod, scope_id=fn_sid)
                 for ve in val.elts
             ]
-            new_tp = [_infer_expr_kind(ve, types, mod, fn_sid) for ve in val.elts]
-            for te, sz, tp in zip(tgt.elts, new_sz, new_tp):
+            new_tp = [
+                _infer_expr_kind(
+                    ve, types, mod, fn_sid, var_static_types=static_types, callgraph=callgraph, stubs=stubs
+                )
+                for ve in val.elts
+            ]
+            new_st = [
+                _infer_expr_static_type(
+                    ve, types, static_types, mod, fn_sid, callgraph=callgraph, stubs=stubs
+                )
+                for ve in val.elts
+            ]
+            for te, sz, tp, vst in zip(tgt.elts, new_sz, new_tp, new_st):
                 if isinstance(te, ast.Name):
                     sizes[te.id] = sz
                     if tp is not None:
                         types[te.id] = tp
                     else:
                         types.pop(te.id, None)
+                    if vst is not None:
+                        static_types[te.id] = vst
+                    else:
+                        static_types.pop(te.id, None)
                 else:
                     for nm, _ in collect_target_names(te):
                         sizes[nm] = None
+                        types.pop(nm, None)
+                        static_types.pop(nm, None)
+            return
+        if isinstance(tgt, (ast.Tuple, ast.List)):
+            val_st = _infer_expr_static_type(
+                val, types, static_types, mod, fn_sid, callgraph=callgraph, stubs=stubs
+            )
+            _bind_target_static_types(tgt, val_st, types, static_types)
+            for nm, _ in collect_target_names(tgt):
+                sizes[nm] = None
             return
         if isinstance(tgt, ast.Subscript):
             rn = root_name(tgt.value)
@@ -2855,12 +3892,15 @@ def _infer_stmts_impl(
             return
         for nm, _ in collect_target_names(tgt):
             sizes[nm] = None
+            types.pop(nm, None)
+            static_types.pop(nm, None)
 
     def _sub(
         sub_stmts: Sequence[ast.stmt],
         s_in: dict[str, BigO | None],
         t_in: dict[str, str],
-    ) -> tuple[CostBound, dict[str, BigO | None], dict[str, str], bool] | None:
+        st_in: dict[str, StaticType],
+    ) -> _StmtFlowResult | None:
         return _infer_stmts_impl(
             stmts=sub_stmts,
             fn=fn,
@@ -2875,6 +3915,7 @@ def _infer_stmts_impl(
             hints=hints,
             cur_sizes=s_in,
             cur_types=t_in,
+            cur_static_types=st_in,
             active=active,
             skip_call_ids=skip_call_ids,
             target_vars=target_vars,
@@ -2888,17 +3929,20 @@ def _infer_stmts_impl(
         if isinstance(stmt, (ast.Pass, ast.Global, ast.Nonlocal)):
             continue
         if isinstance(stmt, (ast.Break, ast.Continue)):
-            return (CostBound(upper, lower), sizes, types, True)
+            return _StmtFlowResult(CostBound(upper, lower), sizes, types, static_types, True)
         if isinstance(stmt, (ast.Import, ast.ImportFrom)):
             for al in stmt.names:
                 if al.name != "*":
                     nm = al.asname or al.name.split(".", 1)[0]
                     sizes[nm] = None
                     types.pop(nm, None)
+                    static_types.pop(nm, None)
             continue
         if _TYPE_ALIAS_NODE is not None and isinstance(stmt, _TYPE_ALIAS_NODE):
             if isinstance(stmt.name, ast.Name):
                 sizes[stmt.name.id] = None
+                types.pop(stmt.name.id, None)
+                static_types.pop(stmt.name.id, None)
             continue
         if isinstance(stmt, ast.Expr):
             if isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str):
@@ -2932,11 +3976,12 @@ def _infer_stmts_impl(
                 upper, lower = upper.add(cb.upper), lower.add(cb.lower)
                 _update_assign_target(stmt.target, stmt.value)
             if isinstance(stmt.target, ast.Name):
-                ak = _kind_from_type(
-                    parse_type_annotation(stmt.annotation, scope=mod.scope, scope_id=fn_sid)
-                )
+                ann_st = parse_type_annotation(stmt.annotation, scope=mod.scope, scope_id=fn_sid)
+                ak = _kind_from_type(ann_st)
                 if ak is not None:
                     types[stmt.target.id] = ak
+                if _is_concrete_static_type(ann_st):
+                    static_types[stmt.target.id] = flatten_optional_type(ann_st)
         elif isinstance(stmt, ast.AugAssign):
             tc = _target_cost(stmt.target)
             cb = _ec(stmt.value)
@@ -2946,38 +3991,120 @@ def _infer_stmts_impl(
             lower = lower.add(tc.lower).add(cb.lower)
             if isinstance(stmt.target, ast.Name):
                 nm = stmt.target.id
-                tk = types.get(nm) or _infer_expr_kind(stmt.value, types, mod, fn_sid)
+                lk = types.get(nm)
+                rk = _infer_expr_kind(
+                    stmt.value,
+                    types,
+                    mod,
+                    fn_sid,
+                    var_static_types=static_types,
+                    callgraph=callgraph,
+                    stubs=stubs,
+                )
                 old_sz = sizes.get(nm)
                 rhs_sz = expr_size_bigo(stmt.value, size_map, var_sizes=sizes, mod=mod, scope_id=fn_sid)
-                if isinstance(stmt.op, ast.Add) and tk in _IMMUTABLE_SEQ_KINDS:
-                    if old_sz is None or rhs_sz is None:
+                if isinstance(stmt.op, ast.Add):
+                    if lk in _NUMERIC_KINDS and rk in _NUMERIC_KINDS:
+                        synth = ast.BinOp(
+                            left=ast.Name(id=nm, ctx=ast.Load()), op=stmt.op, right=stmt.value
+                        )
+                        sizes[nm] = expr_size_bigo(
+                            synth, size_map, var_sizes=sizes, mod=mod, scope_id=fn_sid
+                        )
+                        if lk == "float" or rk == "float":
+                            types[nm] = "float"
+                            static_types[nm] = FLOAT_T
+                        else:
+                            types[nm] = "int"
+                            static_types[nm] = INT_T
+                    elif lk in _IMMUTABLE_SEQ_KINDS and rk in _SEQ_KINDS:
+                        if old_sz is None or rhs_sz is None:
+                            hints.append(
+                                Hint(
+                                    code=ReasonCode.COMPLEXITY_UNPROVEN,
+                                    message=f"Cannot bound `{nm} += ...` concatenation on line {stmt.lineno}.",
+                                    location=SourceLocation.from_node(fn.filename, stmt),
+                                    suggestion="Ensure both concatenated sequences have statically bounded sizes.",
+                                )
+                            )
+                            return None
+                        new_sz = old_sz.add(rhs_sz)
+                        upper = upper.add(new_sz)
+                        sizes[nm] = new_sz
+                    elif lk in ("list", "bytearray"):
+                        rhs_iter_sz = iter_size_bigo(
+                            stmt.value, size_map, var_sizes=sizes, mod=mod, scope_id=fn_sid
+                        )
+                        if rhs_iter_sz is None:
+                            hints.append(
+                                Hint(
+                                    code=ReasonCode.COMPLEXITY_UNPROVEN,
+                                    message=f"Cannot bound `{nm} += ...` extension on line {stmt.lineno}.",
+                                    location=SourceLocation.from_node(fn.filename, stmt),
+                                    suggestion="Extend lists only with statically sized iterables.",
+                                )
+                            )
+                            return None
+                        upper = upper.add(rhs_iter_sz)
+                        sizes[nm] = old_sz.add(rhs_iter_sz) if old_sz is not None else None
+                    else:
                         hints.append(
                             Hint(
                                 code=ReasonCode.COMPLEXITY_UNPROVEN,
-                                message=f"Cannot bound `{nm} += ...` concatenation on line {stmt.lineno}.",
+                                message=(
+                                    f"Cannot bound `{nm} += ...` on line {stmt.lineno} "
+                                    f"with operand types `{lk or 'unknown'}` and `{rk or 'unknown'}`."
+                                ),
                                 location=SourceLocation.from_node(fn.filename, stmt),
-                                suggestion="Ensure both concatenated sequences have statically bounded sizes.",
+                                suggestion="Annotate operands as numeric scalars (`int`/`float`/`bool`) or sized sequences.",
                             )
                         )
                         return None
-                    new_sz = old_sz.add(rhs_sz)
-                    upper = upper.add(new_sz)
-                    sizes[nm] = new_sz
-                elif isinstance(stmt.op, ast.Add) and tk == "list":
-                    if rhs_sz is None:
+                elif isinstance(stmt.op, ast.Mult):
+                    if lk in _NUMERIC_KINDS and rk in _NUMERIC_KINDS:
+                        synth = ast.BinOp(
+                            left=ast.Name(id=nm, ctx=ast.Load()), op=stmt.op, right=stmt.value
+                        )
+                        sizes[nm] = expr_size_bigo(
+                            synth, size_map, var_sizes=sizes, mod=mod, scope_id=fn_sid
+                        )
+                        if lk == "float" or rk == "float":
+                            types[nm] = "float"
+                            static_types[nm] = FLOAT_T
+                        else:
+                            types[nm] = "int"
+                            static_types[nm] = INT_T
+                    elif lk in _SEQ_KINDS and rk in ("int", "bool"):
+                        if old_sz is None or rhs_sz is None:
+                            hints.append(
+                                Hint(
+                                    code=ReasonCode.COMPLEXITY_UNPROVEN,
+                                    message=f"Cannot bound `{nm} *= ...` sequence repetition on line {stmt.lineno}.",
+                                    location=SourceLocation.from_node(fn.filename, stmt),
+                                    suggestion="Ensure both the sequence and repeat count have statically bounded sizes.",
+                                )
+                            )
+                            return None
+                        try:
+                            new_sz = old_sz.mul(rhs_sz)
+                        except InvalidSpecError:
+                            return None
+                        upper = upper.add(new_sz)
+                        sizes[nm] = new_sz
+                    else:
+                        hints.append(
+                            Hint(
+                                code=ReasonCode.COMPLEXITY_UNPROVEN,
+                                message=(
+                                    f"Cannot bound `{nm} *= ...` on line {stmt.lineno} "
+                                    f"with operand types `{lk or 'unknown'}` and `{rk or 'unknown'}`."
+                                ),
+                                location=SourceLocation.from_node(fn.filename, stmt),
+                                suggestion="Annotate operands as numeric scalars (`int`/`float`/`bool`) or a sized sequence and integer.",
+                            )
+                        )
                         return None
-                    upper = upper.add(rhs_sz)
-                    sizes[nm] = old_sz.add(rhs_sz) if old_sz is not None else None
-                elif isinstance(stmt.op, ast.Mult) and tk in _SEQ_KINDS:
-                    if old_sz is None or rhs_sz is None:
-                        return None
-                    try:
-                        new_sz = old_sz.mul(rhs_sz)
-                    except InvalidSpecError:
-                        return None
-                    upper = upper.add(new_sz)
-                    sizes[nm] = new_sz
-                elif isinstance(stmt.op, ast.BitOr) and tk in ("set", "dict"):
+                elif isinstance(stmt.op, ast.BitOr) and lk in ("set", "dict"):
                     if rhs_sz is None:
                         return None
                     upper = upper.add(rhs_sz)
@@ -2988,6 +4115,39 @@ def _infer_stmts_impl(
                     )
                     sizes[nm] = expr_size_bigo(synth, size_map, var_sizes=sizes, mod=mod, scope_id=fn_sid)
             else:
+                if isinstance(stmt.op, (ast.Add, ast.Mult)):
+                    lk = _infer_expr_kind(
+                        stmt.target,
+                        types,
+                        mod,
+                        fn_sid,
+                        var_static_types=static_types,
+                        callgraph=callgraph,
+                        stubs=stubs,
+                    )
+                    rk = _infer_expr_kind(
+                        stmt.value,
+                        types,
+                        mod,
+                        fn_sid,
+                        var_static_types=static_types,
+                        callgraph=callgraph,
+                        stubs=stubs,
+                    )
+                    if not (lk in _NUMERIC_KINDS and rk in _NUMERIC_KINDS):
+                        op_sym = "+=" if isinstance(stmt.op, ast.Add) else "*="
+                        hints.append(
+                            Hint(
+                                code=ReasonCode.COMPLEXITY_UNPROVEN,
+                                message=(
+                                    f"Cannot bound `{ast.unparse(stmt.target)} {op_sym} ...` on line {stmt.lineno} "
+                                    f"with operand types `{lk or 'unknown'}` and `{rk or 'unknown'}`."
+                                ),
+                                location=SourceLocation.from_node(fn.filename, stmt),
+                                suggestion="Restrict non-name `+=`/`*=` updates to provably numeric scalar elements.",
+                            )
+                        )
+                        return None
                 rn = root_name(stmt.target)
                 if rn is not None:
                     sizes[rn] = None
@@ -2997,7 +4157,7 @@ def _infer_stmts_impl(
                 if cb is None:
                     return None
                 upper, lower = upper.add(cb.upper), lower.add(cb.lower)
-            return (CostBound(upper, lower), sizes, types, True)
+            return _StmtFlowResult(CostBound(upper, lower), sizes, types, static_types, True)
         elif isinstance(stmt, ast.Raise):
             if stmt.exc is not None:
                 ec = _ec(stmt.exc)
@@ -3009,7 +4169,7 @@ def _infer_stmts_impl(
                 if cc is None:
                     return None
                 upper, lower = upper.add(cc.upper), lower.add(cc.lower)
-            return (CostBound(upper, lower), sizes, types, True)
+            return _StmtFlowResult(CostBound(upper, lower), sizes, types, static_types, True)
         elif isinstance(stmt, ast.Assert):
             tc = _ec(stmt.test)
             if tc is None:
@@ -3029,7 +4189,15 @@ def _infer_stmts_impl(
                         return None
                     upper = upper.add(vc.upper).add(sc.upper)
                     lower = lower.add(vc.lower).add(sc.lower)
-                    vk = _infer_expr_kind(tgt.value, types, mod, fn_sid)
+                    vk = _infer_expr_kind(
+                        tgt.value,
+                        types,
+                        mod,
+                        fn_sid,
+                        var_static_types=static_types,
+                        callgraph=callgraph,
+                        stubs=stubs,
+                    )
                     if vk not in _HASH_KINDS:
                         if not (not isinstance(tgt.slice, ast.Slice) and const_int(tgt.slice) == -1):
                             vsz = expr_size_bigo(tgt.value, size_map, var_sizes=sizes, mod=mod, scope_id=fn_sid)
@@ -3047,6 +4215,7 @@ def _infer_stmts_impl(
                 elif isinstance(tgt, ast.Name):
                     sizes.pop(tgt.id, None)
                     types.pop(tgt.id, None)
+                    static_types.pop(tgt.id, None)
                 elif isinstance(tgt, ast.Attribute):
                     vc = _ec(tgt.value)
                     if vc is None:
@@ -3056,25 +4225,26 @@ def _infer_stmts_impl(
             tc = _ec(stmt.test)
             if tc is None:
                 return None
-            br = _sub(stmt.body, dict(sizes), dict(types))
-            er = _sub(stmt.orelse, dict(sizes), dict(types))
+            br = _sub(stmt.body, dict(sizes), dict(types), dict(static_types))
+            er = _sub(stmt.orelse, dict(sizes), dict(types), dict(static_types))
             if br is None or er is None:
                 return None
-            bc, b_sz, b_tp, b_term = br
-            ec, e_sz, e_tp, e_term = er
-            upper = upper.add(tc.upper).add(bc.upper).add(ec.upper)
+            upper = upper.add(tc.upper).add(br.bound.upper).add(er.bound.upper)
             lower = lower.add(tc.lower)
             if stmt.orelse:
-                lower = lower.add(_min_comparable(bc.lower, ec.lower))
-            if b_term and e_term:
-                return (CostBound(upper, lower), sizes, types, True)
-            if b_term:
-                sizes, types = e_sz, e_tp
-            elif e_term:
-                sizes, types = b_sz, b_tp
+                lower = lower.add(_min_comparable(br.bound.lower, er.bound.lower))
+            if br.terminated and er.terminated:
+                return _StmtFlowResult(CostBound(upper, lower), sizes, types, static_types, True)
+            if br.terminated:
+                sizes, types, static_types = er.sizes, er.types, er.static_types
+            elif er.terminated:
+                sizes, types, static_types = br.sizes, br.types, br.static_types
             else:
-                sizes = _merge_var_sizes(b_sz, e_sz)
-                types = {k: v for k, v in b_tp.items() if e_tp.get(k) == v}
+                sizes = _merge_var_sizes(br.sizes, er.sizes)
+                types = {k: v for k, v in br.types.items() if er.types.get(k) == v}
+                static_types = {
+                    k: v for k, v in br.static_types.items() if er.static_types.get(k) == v
+                }
         elif isinstance(stmt, ast.For):
             ic = _ec(stmt.iter)
             if ic is None:
@@ -3102,16 +4272,42 @@ def _infer_stmts_impl(
                 pre_ctx=pre_ctx,
                 timeout_ms=timeout_ms,
             )
-            loop_sizes, loop_types = _apply_loop_growth(
-                stmt.body, iter_up, sizes, types, size_map, mod, fn_sid
-            )
             is_rng = _is_range_call(stmt.iter, mod, fn_sid)
+            outer_tgt_sizes = (
+                {stmt.target.id: iter_up}
+                if (is_rng and isinstance(stmt.target, ast.Name))
+                else None
+            )
+            loop_sizes, loop_types = _apply_loop_growth(
+                stmt.body,
+                iter_up,
+                sizes,
+                types,
+                size_map,
+                mod,
+                fn_sid,
+                base_static_types=static_types,
+                outer_target_sizes=outer_tgt_sizes,
+                callgraph=callgraph,
+                stubs=stubs,
+            )
+            loop_st = dict(static_types)
+            elem_st = (
+                INT_T
+                if is_rng
+                else _iterable_elem_static_type(
+                    stmt.iter,
+                    types,
+                    static_types,
+                    mod,
+                    fn_sid,
+                    callgraph=callgraph,
+                    stubs=stubs,
+                )
+            )
+            _bind_target_static_types(stmt.target, elem_st, loop_types, loop_st)
             for tname, _ in collect_target_names(stmt.target):
                 loop_sizes[tname] = iter_up if (is_rng and isinstance(stmt.target, ast.Name)) else None
-                if is_rng and isinstance(stmt.target, ast.Name):
-                    loop_types[tname] = "int"
-                else:
-                    loop_types.pop(tname, None)
 
             tgt_c = infer_expr_complexity(
                 stmt.target,
@@ -3122,6 +4318,7 @@ def _infer_stmts_impl(
                 stubs,
                 var_sizes=loop_sizes,
                 var_types=loop_types,
+                var_static_types=loop_st,
                 hints=hints,
                 active=active,
                 skip_call_ids=skip_call_ids,
@@ -3130,32 +4327,31 @@ def _infer_stmts_impl(
                 unbounded_vars=unbounded_vars,
                 cfgs=cfgs,
             )
-            br = _sub(stmt.body, dict(loop_sizes), dict(loop_types))
+            br = _sub(stmt.body, dict(loop_sizes), dict(loop_types), dict(loop_st))
             if tgt_c is None or br is None:
                 return None
-            bc, _, _, _ = br
             try:
-                upper = upper.add(ic.upper).add(iter_up.mul(tgt_c.upper.add(bc.upper)))
+                upper = upper.add(ic.upper).add(iter_up.mul(tgt_c.upper.add(br.bound.upper)))
             except InvalidSpecError:
                 return None
             lower = lower.add(ic.lower)
             if not has_loop_exit(stmt.body):
                 try:
-                    lower = lower.add(iter_lo.mul(bc.lower))
+                    lower = lower.add(iter_lo.mul(br.bound.lower))
                 except InvalidSpecError:
                     pass
             if stmt.orelse:
-                orr = _sub(stmt.orelse, dict(loop_sizes), dict(loop_types))
+                orr = _sub(stmt.orelse, dict(loop_sizes), dict(loop_types), dict(loop_st))
                 if orr is None:
                     return None
-                oc, o_sz, o_tp, _ = orr
-                upper = upper.add(oc.upper)
+                upper = upper.add(orr.bound.upper)
                 if not has_loop_exit(stmt.body):
-                    lower = lower.add(oc.lower)
-                sizes = _merge_var_sizes(loop_sizes, o_sz)
-                types = {k: v for k, v in loop_types.items() if o_tp.get(k) == v}
+                    lower = lower.add(orr.bound.lower)
+                sizes = _merge_var_sizes(loop_sizes, orr.sizes)
+                types = {k: v for k, v in loop_types.items() if orr.types.get(k) == v}
+                static_types = {k: v for k, v in loop_st.items() if orr.static_types.get(k) == v}
             else:
-                sizes, types = loop_sizes, loop_types
+                sizes, types, static_types = loop_sizes, loop_types, loop_st
         elif isinstance(stmt, ast.AsyncFor):
             hints.append(
                 Hint(
@@ -3184,8 +4380,18 @@ def _infer_stmts_impl(
             if w_iters is None:
                 return None
             loop_sizes, loop_types = _apply_loop_growth(
-                stmt.body, w_iters.upper, sizes, types, size_map, mod, fn_sid
+                stmt.body,
+                w_iters.upper,
+                sizes,
+                types,
+                size_map,
+                mod,
+                fn_sid,
+                base_static_types=static_types,
+                callgraph=callgraph,
+                stubs=stubs,
             )
+            loop_st = dict(static_types)
             test_c = infer_expr_complexity(
                 stmt.test,
                 fn,
@@ -3195,6 +4401,7 @@ def _infer_stmts_impl(
                 stubs,
                 var_sizes=loop_sizes,
                 var_types=loop_types,
+                var_static_types=loop_st,
                 hints=hints,
                 active=active,
                 skip_call_ids=skip_call_ids,
@@ -3203,30 +4410,29 @@ def _infer_stmts_impl(
                 unbounded_vars=unbounded_vars,
                 cfgs=cfgs,
             )
-            br = _sub(stmt.body, dict(loop_sizes), dict(loop_types))
+            br = _sub(stmt.body, dict(loop_sizes), dict(loop_types), dict(loop_st))
             if test_c is None or br is None:
                 return None
-            bc, _, _, _ = br
             try:
-                upper = upper.add(test_c.upper).add(w_iters.upper.mul(test_c.upper.add(bc.upper)))
+                upper = upper.add(test_c.upper).add(w_iters.upper.mul(test_c.upper.add(br.bound.upper)))
             except InvalidSpecError:
                 return None
             lower = lower.add(test_c.lower)
             if not has_loop_exit(stmt.body):
                 try:
-                    lower = lower.add(w_iters.lower.mul(test_c.lower.add(bc.lower)))
+                    lower = lower.add(w_iters.lower.mul(test_c.lower.add(br.bound.lower)))
                 except InvalidSpecError:
                     pass
             if stmt.orelse:
-                orr = _sub(stmt.orelse, dict(loop_sizes), dict(loop_types))
+                orr = _sub(stmt.orelse, dict(loop_sizes), dict(loop_types), dict(loop_st))
                 if orr is None:
                     return None
-                oc, o_sz, o_tp, _ = orr
-                upper = upper.add(oc.upper)
-                sizes = _merge_var_sizes(loop_sizes, o_sz)
-                types = {k: v for k, v in loop_types.items() if o_tp.get(k) == v}
+                upper = upper.add(orr.bound.upper)
+                sizes = _merge_var_sizes(loop_sizes, orr.sizes)
+                types = {k: v for k, v in loop_types.items() if orr.types.get(k) == v}
+                static_types = {k: v for k, v in loop_st.items() if orr.static_types.get(k) == v}
             else:
-                sizes, types = loop_sizes, loop_types
+                sizes, types, static_types = loop_sizes, loop_types, loop_st
         elif isinstance(stmt, (ast.With, ast.AsyncWith)):
             for item in stmt.items:
                 cc = _ec(item.context_expr)
@@ -3241,23 +4447,23 @@ def _infer_stmts_impl(
                     for nm, _ in collect_target_names(item.optional_vars):
                         sizes[nm] = None
                         types.pop(nm, None)
-            wr = _sub(stmt.body, sizes, types)
+                        static_types.pop(nm, None)
+            wr = _sub(stmt.body, sizes, types, static_types)
             if wr is None:
                 return None
-            wc, sizes, types, w_term = wr
-            upper, lower = upper.add(wc.upper), lower.add(wc.lower)
-            if w_term:
-                return (CostBound(upper, lower), sizes, types, True)
+            sizes, types, static_types = wr.sizes, wr.types, wr.static_types
+            upper, lower = upper.add(wr.bound.upper), lower.add(wr.bound.lower)
+            if wr.terminated:
+                return _StmtFlowResult(CostBound(upper, lower), sizes, types, static_types, True)
         elif isinstance(stmt, (ast.Try, ast.TryStar)):
-            br = _sub(stmt.body, dict(sizes), dict(types))
+            br = _sub(stmt.body, dict(sizes), dict(types), dict(static_types))
             if br is None:
                 return None
-            bc, b_sz, b_tp, b_term = br
-            upper = upper.add(bc.upper)
+            upper = upper.add(br.bound.upper)
             exc_sizes = dict(sizes)
             for nm in collect_modified_vars(stmt.body):
                 exc_sizes[nm] = None
-            merged_sizes = b_sz if not b_term else dict(exc_sizes)
+            merged_sizes = br.sizes if not br.terminated else dict(exc_sizes)
             for h in stmt.handlers:
                 if h.type is not None:
                     htc = _ec(h.type)
@@ -3265,36 +4471,38 @@ def _infer_stmts_impl(
                         return None
                     upper = upper.add(htc.upper)
                 h_sz = dict(exc_sizes)
+                h_tp = dict(types)
+                h_st = dict(static_types)
                 if h.name is not None:
                     h_sz[h.name] = None
-                hr = _sub(h.body, h_sz, dict(types))
+                    h_tp.pop(h.name, None)
+                    h_st.pop(h.name, None)
+                hr = _sub(h.body, h_sz, h_tp, h_st)
                 if hr is None:
                     return None
-                hc, ho_sz, _, h_term = hr
-                upper = upper.add(hc.upper)
-                if not h_term:
-                    merged_sizes = _merge_var_sizes(merged_sizes, ho_sz)
-            if stmt.orelse and not b_term:
-                orr = _sub(stmt.orelse, dict(b_sz), dict(b_tp))
+                upper = upper.add(hr.bound.upper)
+                if not hr.terminated:
+                    merged_sizes = _merge_var_sizes(merged_sizes, hr.sizes)
+            if stmt.orelse and not br.terminated:
+                orr = _sub(stmt.orelse, dict(br.sizes), dict(br.types), dict(br.static_types))
                 if orr is None:
                     return None
-                oc, o_sz, _, o_term = orr
-                upper = upper.add(oc.upper)
-                if not o_term:
-                    merged_sizes = _merge_var_sizes(merged_sizes, o_sz)
+                upper = upper.add(orr.bound.upper)
+                if not orr.terminated:
+                    merged_sizes = _merge_var_sizes(merged_sizes, orr.sizes)
             sizes = merged_sizes
             if stmt.finalbody:
                 fin_in = dict(sizes)
                 for nm in collect_modified_vars([stmt]):
                     fin_in[nm] = None
-                fr = _sub(stmt.finalbody, fin_in, dict(types))
+                fr = _sub(stmt.finalbody, fin_in, dict(types), dict(static_types))
                 if fr is None:
                     return None
-                fc, sizes, types, f_term = fr
-                upper = upper.add(fc.upper)
-                lower = lower.add(fc.lower)
-                if f_term:
-                    return (CostBound(upper, lower), sizes, types, True)
+                sizes, types, static_types = fr.sizes, fr.types, fr.static_types
+                upper = upper.add(fr.bound.upper)
+                lower = lower.add(fr.bound.lower)
+                if fr.terminated:
+                    return _StmtFlowResult(CostBound(upper, lower), sizes, types, static_types, True)
         elif isinstance(stmt, ast.Match):
             sc = _ec(stmt.subject)
             if sc is None:
@@ -3304,9 +4512,11 @@ def _infer_stmts_impl(
             for case in stmt.cases:
                 c_sz = dict(sizes)
                 c_tp = dict(types)
+                c_st = dict(static_types)
                 for pname, _ in collect_pattern_names(case.pattern):
                     c_sz[pname] = None
                     c_tp.pop(pname, None)
+                    c_st.pop(pname, None)
                 if case.guard is not None:
                     gc = infer_expr_complexity(
                         case.guard,
@@ -3317,6 +4527,7 @@ def _infer_stmts_impl(
                         stubs,
                         var_sizes=c_sz,
                         var_types=c_tp,
+                        var_static_types=c_st,
                         hints=hints,
                         active=active,
                         skip_call_ids=skip_call_ids,
@@ -3328,13 +4539,12 @@ def _infer_stmts_impl(
                     if gc is None:
                         return None
                     upper = upper.add(gc.upper)
-                cr = _sub(case.body, c_sz, c_tp)
+                cr = _sub(case.body, c_sz, c_tp, c_st)
                 if cr is None:
                     return None
-                cc, co_sz, _, c_term = cr
-                upper = upper.add(cc.upper)
-                if not c_term:
-                    case_sizes.append(co_sz)
+                upper = upper.add(cr.bound.upper)
+                if not cr.terminated:
+                    case_sizes.append(cr.sizes)
             if case_sizes:
                 acc = case_sizes[0]
                 for cs in case_sizes[1:]:
@@ -3362,6 +4572,7 @@ def _infer_stmts_impl(
                     upper, lower = upper.add(dc.upper), lower.add(dc.lower)
             sizes[stmt.name] = None
             types.pop(stmt.name, None)
+            static_types.pop(stmt.name, None)
         elif isinstance(stmt, ast.ClassDef):
             for dec in stmt.decorator_list:
                 dc = _ec(dec)
@@ -3380,6 +4591,7 @@ def _infer_stmts_impl(
                 upper, lower = upper.add(kc.upper), lower.add(kc.lower)
             sizes[stmt.name] = None
             types.pop(stmt.name, None)
+            static_types.pop(stmt.name, None)
         else:
             hints.append(
                 Hint(
@@ -3391,7 +4603,7 @@ def _infer_stmts_impl(
             )
             return None
 
-    return (CostBound(upper, lower), sizes, types, False)
+    return _StmtFlowResult(CostBound(upper, lower), sizes, types, static_types, False)
 
 
 def _update_expr_mutation_sizes(

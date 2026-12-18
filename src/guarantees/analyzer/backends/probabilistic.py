@@ -711,6 +711,15 @@ def _enumerate_exact_dist_pmf(
             count = k**length_val
             if len(out_lists) + count > max_points:
                 return None
+            if k == 1:
+                ev, pe = elem_pmf[0]
+                if isinstance(ev, (int, float, bool, str, bytes, type(None))):
+                    built = [ev] * length_val
+                else:
+                    built = [copy.deepcopy(ev) for _ in range(length_val)]
+                prob = p_len if pe == 1 else p_len * (pe**length_val)
+                out_lists.append((built, prob))
+                continue
             acc: list[tuple[list[Any], Fraction]] = [([], p_len)]
             for _ in range(length_val):
                 nxt: list[tuple[list[Any], Fraction]] = []

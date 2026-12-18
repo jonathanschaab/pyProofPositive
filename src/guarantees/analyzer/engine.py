@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import ast
 import logging
+from collections import deque
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 from guarantees.analyzer.backends.concurrency import check_thread_safe_all
@@ -48,6 +50,7 @@ from guarantees.analyzer.backends.smt_single import (
 )
 from guarantees.analyzer.callgraph import CallGraph
 from guarantees.analyzer.config import AnalyzerConfig
+from guarantees.analyzer.cost_model import callback_kwargs_for
 from guarantees.analyzer.gatekeeper import GatekeeperResult, check_verifiable_subset
 from guarantees.analyzer.ir import SSACFG, TensorType, parse_type_annotation
 from guarantees.analyzer.lowering import lower_to_ssa
@@ -67,6 +70,7 @@ from guarantees.analyzer.results import (
     Outcome,
     ProofBasis,
     ReasonCode,
+    SourceLocation,
 )
 from guarantees.analyzer.stubs import StubRegistry
 from guarantees.specs import GuaranteeKind
@@ -108,6 +112,218 @@ _ALLOWED_SHAPE_OPS = frozenset(
 VALID_ONLY_GUARANTEES: frozenset[str] = frozenset(
     {g.value for g in GuaranteeKind if g not in METADATA_ONLY_KINDS} | {GuaranteeKind.REQUIRES.value}
 )
+
+_POSITIONAL_CALLBACK_CALLS: frozenset[str] = frozenset(
+    {
+        "builtins.map",
+        "builtins.filter",
+        "functools.reduce",
+        "functools.partial",
+        "itertools.takewhile",
+        "itertools.dropwhile",
+        "itertools.filterfalse",
+    }
+)
+
+_SMT_CALLEE_DEPS: frozenset[GuaranteeKind] = frozenset(
+    {
+        GuaranteeKind.REQUIRES,
+        GuaranteeKind.ENSURES,
+        GuaranteeKind.RETURNS,
+        GuaranteeKind.NO_RAISE,
+        GuaranteeKind.NO_NAN_OR_INF,
+        GuaranteeKind.PURE,
+        GuaranteeKind.READ_ONLY,
+    }
+)
+
+_RELATIONAL_CALLEE_DEPS: frozenset[GuaranteeKind] = _SMT_CALLEE_DEPS | frozenset(
+    {
+        GuaranteeKind.DETERMINISTIC,
+        GuaranteeKind.NO_IO,
+    }
+)
+
+# Data-driven assume-guarantee contract dependency table:
+# maps each caller GuaranteeKind to the set of callee GuaranteeKinds whose
+# declared contracts Stage 4 backends may assume when verifying the caller.
+_CALLEE_CONTRACT_DEPS: Mapping[GuaranteeKind, frozenset[GuaranteeKind]] = {
+    GuaranteeKind.REQUIRES: _SMT_CALLEE_DEPS,
+    GuaranteeKind.ENSURES: _SMT_CALLEE_DEPS,
+    GuaranteeKind.RETURNS: _SMT_CALLEE_DEPS,
+    GuaranteeKind.NO_RAISE: _SMT_CALLEE_DEPS,
+    GuaranteeKind.NO_NAN_OR_INF: _SMT_CALLEE_DEPS,
+    GuaranteeKind.TERMINATES: frozenset(
+        {
+            GuaranteeKind.TERMINATES,
+            GuaranteeKind.REQUIRES,
+            GuaranteeKind.ENSURES,
+            GuaranteeKind.RETURNS,
+            GuaranteeKind.NO_RAISE,
+            GuaranteeKind.PURE,
+            GuaranteeKind.READ_ONLY,
+        }
+    ),
+    GuaranteeKind.COMPLEXITY: frozenset(
+        {
+            GuaranteeKind.COMPLEXITY,
+            GuaranteeKind.TERMINATES,
+            GuaranteeKind.REQUIRES,
+            GuaranteeKind.ENSURES,
+            GuaranteeKind.RETURNS,
+            GuaranteeKind.PURE,
+            GuaranteeKind.READ_ONLY,
+        }
+    ),
+    GuaranteeKind.PERCENTILE_COMPLEXITY: frozenset(
+        {
+            GuaranteeKind.COMPLEXITY,
+            GuaranteeKind.PERCENTILE_COMPLEXITY,
+            GuaranteeKind.TERMINATES,
+            GuaranteeKind.REQUIRES,
+            GuaranteeKind.ENSURES,
+            GuaranteeKind.RETURNS,
+        }
+    ),
+    GuaranteeKind.MAX_MEMORY: frozenset(
+        {
+            GuaranteeKind.MAX_MEMORY,
+            GuaranteeKind.TERMINATES,
+            GuaranteeKind.REQUIRES,
+            GuaranteeKind.ENSURES,
+            GuaranteeKind.RETURNS,
+            GuaranteeKind.PURE,
+            GuaranteeKind.READ_ONLY,
+        }
+    ),
+    GuaranteeKind.PURE: frozenset(
+        {
+            GuaranteeKind.PURE,
+            GuaranteeKind.READ_ONLY,
+            GuaranteeKind.NO_IO,
+            GuaranteeKind.DETERMINISTIC,
+        }
+    ),
+    GuaranteeKind.READ_ONLY: frozenset(
+        {
+            GuaranteeKind.PURE,
+            GuaranteeKind.READ_ONLY,
+            GuaranteeKind.NO_IO,
+        }
+    ),
+    GuaranteeKind.NO_IO: frozenset(
+        {
+            GuaranteeKind.PURE,
+            GuaranteeKind.READ_ONLY,
+            GuaranteeKind.NO_IO,
+        }
+    ),
+    GuaranteeKind.NON_BLOCKING: frozenset(
+        {
+            GuaranteeKind.NON_BLOCKING,
+            GuaranteeKind.TERMINATES,
+            GuaranteeKind.REQUIRES,
+        }
+    ),
+    GuaranteeKind.DETERMINISTIC: frozenset(
+        {
+            GuaranteeKind.PURE,
+            GuaranteeKind.DETERMINISTIC,
+            GuaranteeKind.NO_IO,
+        }
+    ),
+    GuaranteeKind.THREAD_SAFE: frozenset(
+        {
+            GuaranteeKind.THREAD_SAFE,
+            GuaranteeKind.PURE,
+            GuaranteeKind.READ_ONLY,
+        }
+    ),
+    GuaranteeKind.NO_LEAK: frozenset(
+        {
+            GuaranteeKind.NO_LEAK,
+            GuaranteeKind.PURE,
+            GuaranteeKind.NO_IO,
+        }
+    ),
+    GuaranteeKind.CONSTANT_TIME: frozenset(
+        {
+            GuaranteeKind.CONSTANT_TIME,
+            GuaranteeKind.NO_LEAK,
+            GuaranteeKind.PURE,
+            GuaranteeKind.NO_IO,
+            GuaranteeKind.DETERMINISTIC,
+        }
+    ),
+    GuaranteeKind.SANITIZED: frozenset(
+        {
+            GuaranteeKind.SANITIZED,
+        }
+    ),
+    GuaranteeKind.IDEMPOTENT: _RELATIONAL_CALLEE_DEPS,
+    GuaranteeKind.MONOTONIC: _RELATIONAL_CALLEE_DEPS,
+    GuaranteeKind.ANTI_MONOTONIC: _RELATIONAL_CALLEE_DEPS,
+    GuaranteeKind.ROUNDTRIP: _RELATIONAL_CALLEE_DEPS | frozenset({GuaranteeKind.ROUNDTRIP}),
+    GuaranteeKind.PRESERVES_SHAPE: frozenset(
+        {
+            GuaranteeKind.PRESERVES_SHAPE,
+            GuaranteeKind.BROADCAST_SAFE,
+            GuaranteeKind.RETURNS,
+            GuaranteeKind.REQUIRES,
+        }
+    ),
+    GuaranteeKind.BROADCAST_SAFE: frozenset(
+        {
+            GuaranteeKind.PRESERVES_SHAPE,
+            GuaranteeKind.BROADCAST_SAFE,
+            GuaranteeKind.RETURNS,
+            GuaranteeKind.REQUIRES,
+        }
+    ),
+}
+
+
+@dataclass
+class _TrackedResult:
+    """Internal check record pairing a CheckResult with its callgraph identity and output visibility."""
+
+    fn_key: str | None
+    kind: GuaranteeKind | None
+    is_requested: bool
+    result: CheckResult
+
+
+@dataclass(frozen=True, slots=True)
+class _CalleeFailure:
+    """Record of an unverified callee contract or Stage 2 failure."""
+
+    callee_qualname: str
+    guarantee_label: str
+    outcome: Outcome
+    reason_code: ReasonCode | None
+    location: SourceLocation
+    is_gatekeeper: bool = False
+    is_decorator_diag: bool = False
+
+    def dedup_key(self) -> tuple[str, str, str, str | None]:
+        return (
+            self.callee_qualname,
+            self.guarantee_label,
+            self.outcome.value,
+            self.reason_code.value if self.reason_code is not None else None,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class _AnalysisPlan:
+    """Planned targets and transitive callee verification requirements for a run."""
+
+    requested_keys: frozenset[str]
+    requested_kinds: Mapping[str, frozenset[GuaranteeKind]]
+    needed_kinds: Mapping[str, frozenset[GuaranteeKind]]
+    gatekeeper_check_keys: frozenset[str]
+    relied_callees: Mapping[str, tuple[str, ...]]
+    roundtrip_callees: Mapping[str, tuple[str, ...]]
 
 
 def analyze_source(
@@ -413,6 +629,434 @@ def _missing_backend_result(
     )
 
 
+def _relied_upon_callee_kinds(
+    caller_kind: GuaranteeKind,
+    proof_basis: ProofBasis | None = None,
+    *,
+    conservative_smt: bool = False,
+) -> frozenset[GuaranteeKind]:
+    """Return callee ``GuaranteeKind``s whose contracts may be assumed for ``caller_kind``."""
+    deps = _CALLEE_CONTRACT_DEPS.get(caller_kind, frozenset())
+    if caller_kind in (GuaranteeKind.NO_LEAK, GuaranteeKind.CONSTANT_TIME):
+        if conservative_smt or proof_basis is ProofBasis.DEDUCTIVE_SMT:
+            return deps | _SMT_CALLEE_DEPS
+    return deps
+
+
+def _select_verifiable_specs(
+    fn: ParsedFunction,
+    *,
+    allowed_kinds: frozenset[GuaranteeKind] | None = None,
+) -> list[ParsedGuarantee]:
+    """Return deduplicated verifiable guarantee specs on ``fn``, optionally filtered by kind."""
+    specs = [g for g in fn.guarantees if g.kind not in METADATA_ONLY_KINDS]
+    if allowed_kinds is not None:
+        specs = [g for g in specs if g.kind in allowed_kinds]
+    deduped: list[ParsedGuarantee] = []
+    seen_singleton_kinds: set[GuaranteeKind] = set()
+    for g in specs:
+        if g.kind in (GuaranteeKind.THREAD_SAFE, GuaranteeKind.REQUIRES):
+            if g.kind in seen_singleton_kinds:
+                continue
+            seen_singleton_kinds.add(g.kind)
+        deduped.append(g)
+    return deduped
+
+
+def _resolve_roundtrip_inverse_keys(
+    fn: ParsedFunction,
+    mod: ParsedModule,
+    callgraph: CallGraph,
+) -> tuple[str, ...]:
+    """Resolve workspace ``@roundtrip(inverse_fn)`` target keys declared on ``fn``."""
+    if mod.scope is None:
+        return ()
+    fn_sc = mod.scope.scopes.get(id(fn.node))
+    parent_sid = (
+        fn_sc.parent_id
+        if fn_sc is not None and fn_sc.parent_id is not None
+        else mod.scope.module_scope_id
+    )
+    out: list[str] = []
+    for spec in fn.get_guarantees(GuaranteeKind.ROUNDTRIP):
+        if spec.inverse_fn_ast is None:
+            continue
+        inv_ref = mod.scope.resolve_call(spec.inverse_fn_ast, parent_sid)
+        inv_key = callgraph.resolve_workspace_key(inv_ref, mod)
+        if inv_key is not None and inv_key not in out:
+            out.append(inv_key)
+    return tuple(out)
+
+
+def _collect_direct_workspace_callees(
+    fn_key: str,
+    fn: ParsedFunction,
+    mod: ParsedModule,
+    callgraph: CallGraph,
+    *,
+    include_roundtrip_inverse: bool = False,
+) -> tuple[str, ...]:
+    """Collect direct workspace callees (calls, callbacks, predicate calls, and optional roundtrip inverse)."""
+    seen: list[str] = []
+
+    def _add(key: str | None) -> None:
+        if key is not None and key in callgraph.functions and key not in seen:
+            seen.append(key)
+
+    fn_sid = id(fn.node)
+    for site in callgraph.call_sites(fn_key, include_deferred=True):
+        _add(site.callee_key)
+        if mod.scope is None:
+            continue
+        callee_canon = site.callee_key or site.resolved.canonical
+        cb_kwargs = callback_kwargs_for(callee_canon)
+        if cb_kwargs:
+            for kw in site.call_node.keywords:
+                if kw.arg in cb_kwargs and not isinstance(kw.value, ast.Lambda):
+                    cb_ref = mod.scope.resolve_call(kw.value, fn_sid)
+                    _add(callgraph.resolve_workspace_key(cb_ref, mod))
+        if callee_canon in _POSITIONAL_CALLBACK_CALLS and site.call_node.args:
+            first_arg = site.call_node.args[0]
+            if not isinstance(first_arg, (ast.Lambda, ast.Starred)):
+                cb_ref = mod.scope.resolve_call(first_arg, fn_sid)
+                _add(callgraph.resolve_workspace_key(cb_ref, mod))
+
+    if mod.scope is not None:
+        fn_sc = mod.scope.scopes.get(fn_sid)
+        parent_sid = (
+            fn_sc.parent_id
+            if fn_sc is not None and fn_sc.parent_id is not None
+            else mod.scope.module_scope_id
+        )
+        for spec in fn.guarantees:
+            if spec.predicate_ast is None:
+                continue
+            pred_sid = id(spec.predicate_ast) if id(spec.predicate_ast) in mod.scope.scopes else parent_sid
+            for node in ast.walk(spec.predicate_ast.body):
+                if isinstance(node, ast.Call):
+                    pref = mod.scope.resolve_call(node.func, pred_sid)
+                    _add(callgraph.resolve_workspace_key(pref, mod))
+
+    if include_roundtrip_inverse:
+        for inv_key in _resolve_roundtrip_inverse_keys(fn, mod, callgraph):
+            _add(inv_key)
+
+    return tuple(seen)
+
+
+def _collect_relied_upon_callees(
+    fn_key: str,
+    callgraph: CallGraph,
+    direct_cache: dict[tuple[str, bool], tuple[str, ...]],
+    *,
+    infer_private_helpers: bool,
+    include_roundtrip_inverse: bool,
+) -> tuple[str, ...]:
+    """Return workspace callees relied upon by ``fn_key``, traversing transparently through inlined helpers."""
+    root_fn, root_mod = callgraph.functions[fn_key]
+
+    def _direct(k: str, inc_rt: bool) -> tuple[str, ...]:
+        ck = (k, inc_rt)
+        cached = direct_cache.get(ck)
+        if cached is None:
+            f, m = callgraph.functions[k]
+            cached = _collect_direct_workspace_callees(
+                k, f, m, callgraph, include_roundtrip_inverse=inc_rt
+            )
+            direct_cache[ck] = cached
+        return cached
+
+    inv_keys: frozenset[str] = (
+        frozenset(_resolve_roundtrip_inverse_keys(root_fn, root_mod, callgraph))
+        if include_roundtrip_inverse
+        else frozenset()
+    )
+
+    ordered: list[str] = []
+    seen: set[str] = set()
+    queue: deque[tuple[str, str]] = deque()  # (callee_key, caller_filename)
+    for dk in _direct(fn_key, include_roundtrip_inverse):
+        if dk not in seen:
+            seen.add(dk)
+            ordered.append(dk)
+            queue.append((dk, root_mod.filename))
+
+    while queue:
+        cur_key, caller_filename = queue.popleft()
+        cur_fn, cur_mod = callgraph.functions[cur_key]
+        is_inlined_private = (
+            infer_private_helpers
+            and cur_fn.is_private
+            and cur_mod.filename == caller_filename
+        )
+        is_transparent = (
+            is_inlined_private
+            or not cur_fn.has_verifiable_guarantees
+            or cur_key in inv_keys
+        )
+        if not is_transparent:
+            continue
+        for nxt in _direct(cur_key, False):
+            if nxt not in seen:
+                seen.add(nxt)
+                ordered.append(nxt)
+                queue.append((nxt, cur_mod.filename))
+
+    return tuple(ordered)
+
+
+def _plan_analysis_targets(
+    valid_modules: list[ParsedModule],
+    callgraph: CallGraph,
+    cfg: AnalyzerConfig,
+) -> _AnalysisPlan:
+    """Compute requested checks and the transitive closure of relied-upon workspace callee checks."""
+    only_kind_set: frozenset[GuaranteeKind] | None = (
+        frozenset(GuaranteeKind(name) for name in cfg.only_guarantees)
+        if cfg.only_guarantees
+        else None
+    )
+
+    requested_keys: set[str] = set()
+    requested_kinds: dict[str, frozenset[GuaranteeKind]] = {}
+    needed_kinds: dict[str, set[GuaranteeKind]] = {}
+    gatekeeper_check_keys: set[str] = set()
+    direct_cache: dict[tuple[str, bool], tuple[str, ...]] = {}
+    relied_callees: dict[str, tuple[str, ...]] = {}
+    roundtrip_callees: dict[str, tuple[str, ...]] = {}
+
+    def _get_relied(k: str, *, inc_rt: bool) -> tuple[str, ...]:
+        store = roundtrip_callees if inc_rt else relied_callees
+        existing = store.get(k)
+        if existing is not None:
+            return existing
+        computed = _collect_relied_upon_callees(
+            k,
+            callgraph,
+            direct_cache,
+            infer_private_helpers=cfg.infer_private_helpers,
+            include_roundtrip_inverse=inc_rt,
+        )
+        store[k] = computed
+        return computed
+
+    worklist: deque[tuple[str, GuaranteeKind]] = deque()
+    expanded_pairs: set[tuple[str, GuaranteeKind]] = set()
+    expanded_gk_keys: set[str] = set()
+
+    for mod in valid_modules:
+        for fn in mod.functions:
+            if not fn.has_guarantees and not fn.diagnostics:
+                continue
+            if (
+                cfg.only_functions
+                and fn.name not in cfg.only_functions
+                and fn.qualname not in cfg.only_functions
+                and fn.canonical_name not in cfg.only_functions
+            ):
+                continue
+            key = callgraph.key_for_function(fn)
+            req_specs = _select_verifiable_specs(fn, allowed_kinds=only_kind_set)
+            if not req_specs and not fn.diagnostics:
+                continue
+            requested_keys.add(key)
+            rk = frozenset(g.kind for g in req_specs)
+            requested_kinds[key] = rk
+            if rk:
+                nk = needed_kinds.setdefault(key, set())
+                for knd in rk:
+                    if knd not in nk:
+                        nk.add(knd)
+                        worklist.append((key, knd))
+
+    while worklist:
+        caller_key, caller_kind = worklist.popleft()
+        if (caller_key, caller_kind) in expanded_pairs:
+            continue
+        expanded_pairs.add((caller_key, caller_kind))
+        inc_rt = caller_kind is GuaranteeKind.ROUNDTRIP
+        callees = _get_relied(caller_key, inc_rt=inc_rt)
+        dep_kinds = _relied_upon_callee_kinds(caller_kind, conservative_smt=True)
+        for callee_key in callees:
+            callee_fn, _ = callgraph.functions[callee_key]
+            if callee_fn.has_guarantees or callee_fn.diagnostics:
+                gatekeeper_check_keys.add(callee_key)
+                if callee_key not in expanded_gk_keys:
+                    expanded_gk_keys.add(callee_key)
+                    # Ensure transitive relied-upon callees of gatekeeper-checked callees are also reachable.
+                    for sub_callee in _get_relied(callee_key, inc_rt=False):
+                        sub_fn, _ = callgraph.functions[sub_callee]
+                        if sub_fn.has_guarantees or sub_fn.diagnostics:
+                            gatekeeper_check_keys.add(sub_callee)
+            callee_declared = frozenset(
+                g.kind for g in callee_fn.guarantees if g.kind not in METADATA_ONLY_KINDS
+            )
+            matched = callee_declared & dep_kinds
+            if matched:
+                ck_set = needed_kinds.setdefault(callee_key, set())
+                for ck in matched:
+                    if ck not in ck_set:
+                        ck_set.add(ck)
+                        worklist.append((callee_key, ck))
+
+    return _AnalysisPlan(
+        requested_keys=frozenset(requested_keys),
+        requested_kinds=requested_kinds,
+        needed_kinds={k: frozenset(v) for k, v in needed_kinds.items()},
+        gatekeeper_check_keys=frozenset(gatekeeper_check_keys),
+        relied_callees=relied_callees,
+        roundtrip_callees=roundtrip_callees,
+    )
+
+
+def _format_callee_failure_hint(
+    caller_res: CheckResult,
+    failure: _CalleeFailure,
+) -> Hint:
+    status_desc = (
+        f"{failure.outcome.value} ({failure.reason_code.value})"
+        if failure.reason_code is not None
+        else failure.outcome.value
+    )
+    if failure.is_decorator_diag:
+        msg = (
+            f"Callee `{failure.callee_qualname}` has invalid or shadowed guarantee decorators "
+            f"({status_desc})."
+        )
+        suggestion = (
+            f"Fix the decorator diagnostics on `{failure.callee_qualname}` "
+            f"so `{caller_res.qualname}`'s `@{caller_res.guarantee}` proof rests on verified contracts."
+        )
+    elif failure.is_gatekeeper:
+        msg = (
+            f"Callee `{failure.callee_qualname}` failed verifiable-subset checks "
+            f"({status_desc})."
+        )
+        suggestion = (
+            f"Bring `{failure.callee_qualname}` into the verifiable subset "
+            f"so `{caller_res.qualname}`'s `@{caller_res.guarantee}` proof rests on verified contracts."
+        )
+    else:
+        msg = (
+            f"Assumed contract `@{failure.guarantee_label}` on callee `{failure.callee_qualname}` "
+            f"was not verified ({status_desc})."
+        )
+        suggestion = (
+            f"Fix or verify `@{failure.guarantee_label}` on `{failure.callee_qualname}` "
+            f"so `{caller_res.qualname}`'s `@{caller_res.guarantee}` proof rests on verified contracts."
+        )
+    return Hint(
+        code=ReasonCode.UNVERIFIED_CALLEE_CONTRACT,
+        message=msg,
+        location=failure.location,
+        suggestion=suggestion,
+    )
+
+
+def _downgrade_unverified_callee_contracts(
+    tracked: list[_TrackedResult],
+    gatekeeper_failures: Mapping[str, _CalleeFailure],
+    plan: _AnalysisPlan,
+    callgraph: CallGraph,
+) -> None:
+    """Fixed-point assume-guarantee pass downgrading callers of unverified workspace callees."""
+    changed = True
+    while changed:
+        changed = False
+        by_key_kind: dict[tuple[str, GuaranteeKind], list[CheckResult]] = {}
+        for entry in tracked:
+            if entry.fn_key is not None and entry.kind is not None:
+                by_key_kind.setdefault((entry.fn_key, entry.kind), []).append(entry.result)
+
+        for entry in tracked:
+            res = entry.result
+            if (
+                res.outcome is not Outcome.VERIFIED
+                or entry.fn_key is None
+                or entry.kind is None
+            ):
+                continue
+            caller_key = entry.fn_key
+            caller_kind = entry.kind
+            callees = (
+                plan.roundtrip_callees.get(caller_key, ())
+                if caller_kind is GuaranteeKind.ROUNDTRIP
+                else plan.relied_callees.get(caller_key, ())
+            )
+            if not callees:
+                continue
+
+            relied_kinds = _relied_upon_callee_kinds(caller_kind, res.proof_basis)
+            failures: list[_CalleeFailure] = []
+            seen_fail_keys: set[tuple[str, str, str, str | None]] = set()
+
+            def _record_failure(f: _CalleeFailure) -> None:
+                dk = f.dedup_key()
+                if dk not in seen_fail_keys:
+                    seen_fail_keys.add(dk)
+                    failures.append(f)
+
+            for callee_key in callees:
+                if callee_key not in callgraph.functions:
+                    continue
+                callee_fn, _ = callgraph.functions[callee_key]
+
+                gk_fail = gatekeeper_failures.get(callee_key)
+                if gk_fail is not None and callee_key != caller_key:
+                    _record_failure(gk_fail)
+                    continue
+
+                if not relied_kinds:
+                    continue
+
+                callee_specs_by_kind: dict[GuaranteeKind, ParsedGuarantee] = {}
+                for g in callee_fn.guarantees:
+                    if g.kind not in METADATA_ONLY_KINDS and g.kind in relied_kinds:
+                        callee_specs_by_kind.setdefault(g.kind, g)
+
+                for ckind, cspec in callee_specs_by_kind.items():
+                    c_results = by_key_kind.get((callee_key, ckind), ())
+                    if not c_results:
+                        _record_failure(
+                            _CalleeFailure(
+                                callee_qualname=callee_fn.qualname,
+                                guarantee_label=ckind.value,
+                                outcome=Outcome.INCONCLUSIVE,
+                                reason_code=ReasonCode.UNVERIFIED_CALLEE_CONTRACT,
+                                location=cspec.location,
+                            )
+                        )
+                        continue
+                    for cr in c_results:
+                        if cr.outcome is not Outcome.VERIFIED:
+                            _record_failure(
+                                _CalleeFailure(
+                                    callee_qualname=cr.qualname,
+                                    guarantee_label=cr.guarantee,
+                                    outcome=cr.outcome,
+                                    reason_code=cr.reason_code,
+                                    location=cr.location,
+                                )
+                            )
+
+            if failures:
+                failures.sort(key=lambda f: (f.callee_qualname, f.guarantee_label))
+                hints = tuple(_format_callee_failure_hint(res, f) for f in failures)
+                entry.result = CheckResult(
+                    function=res.function,
+                    qualname=res.qualname,
+                    guarantee=res.guarantee,
+                    outcome=Outcome.INCONCLUSIVE,
+                    proof_basis=ProofBasis.UNPROVEN_SUBSET,
+                    reason_code=ReasonCode.UNVERIFIED_CALLEE_CONTRACT,
+                    message=f"Cannot verify @{res.guarantee} for `{res.qualname}`: {hints[0].message}",
+                    location=res.location,
+                    hints=hints,
+                    details=res.details,
+                )
+                changed = True
+
+
 def _analyze_modules(
     modules: list[ParsedModule],
     cfg: AnalyzerConfig,
@@ -424,7 +1068,8 @@ def _analyze_modules(
         project_dirs=cfg.project_stub_paths,
         sibling_dirs=sibling_dirs,
     )
-    results: list[CheckResult] = []
+    tracked: list[_TrackedResult] = []
+    gatekeeper_failures: dict[str, _CalleeFailure] = {}
     warnings: list[str] = []
     missing_stub_names: set[str] = set()
 
@@ -439,22 +1084,27 @@ def _analyze_modules(
     valid_modules: list[ParsedModule] = []
     for mod in modules:
         for diag in mod.diagnostics:
-            results.append(
-                CheckResult(
-                    function=diag.function,
-                    qualname=diag.function,
-                    guarantee="parse",
-                    outcome=Outcome.INCONCLUSIVE,
-                    proof_basis=ProofBasis.GATEKEEPER_REJECTED,
-                    reason_code=diag.code,
-                    message=diag.message,
-                    location=diag.location,
-                    hints=(
-                        Hint(
-                            code=diag.code,
-                            message=diag.message,
-                            location=diag.location,
-                            suggestion=diag.suggestion,
+            tracked.append(
+                _TrackedResult(
+                    fn_key=None,
+                    kind=None,
+                    is_requested=True,
+                    result=CheckResult(
+                        function=diag.function,
+                        qualname=diag.function,
+                        guarantee="parse",
+                        outcome=Outcome.INCONCLUSIVE,
+                        proof_basis=ProofBasis.GATEKEEPER_REJECTED,
+                        reason_code=diag.code,
+                        message=diag.message,
+                        location=diag.location,
+                        hints=(
+                            Hint(
+                                code=diag.code,
+                                message=diag.message,
+                                location=diag.location,
+                                suggestion=diag.suggestion,
+                            ),
                         ),
                     ),
                 )
@@ -487,69 +1137,67 @@ def _analyze_modules(
         callgraph, stubs, infer_private_helpers=cfg.infer_private_helpers, cfgs=cfgs
     )
     thread_safe_results = check_thread_safe_all(callgraph, cfgs=cfgs)
+    plan = _plan_analysis_targets(valid_modules, callgraph, cfg)
 
     for mod in valid_modules:
         for fn in mod.functions:
             if not fn.has_guarantees and not fn.diagnostics:
                 continue
-            if (
-                cfg.only_functions
-                and fn.name not in cfg.only_functions
-                and fn.qualname not in cfg.only_functions
-                and fn.canonical_name not in cfg.only_functions
-            ):
+            key = callgraph.key_for_function(fn)
+            fn_is_requested = key in plan.requested_keys
+            needed = plan.needed_kinds.get(key, frozenset())
+            needs_gk_only = key in plan.gatekeeper_check_keys
+            if not fn_is_requested and not needed and not needs_gk_only:
                 continue
 
             # Always surface shadowed decorator / invalid spec diagnostics even when
             # metadata-only decorators (e.g. @sanitizer, @input_dist) also survive.
             if fn.diagnostics:
-                for diag in fn.diagnostics:
-                    results.append(
-                        CheckResult(
-                            function=fn.name,
-                            qualname=fn.qualname,
-                            guarantee="decorator",
-                            outcome=Outcome.INCONCLUSIVE,
-                            proof_basis=ProofBasis.GATEKEEPER_REJECTED,
-                            reason_code=diag.code,
-                            message=diag.message,
-                            location=diag.location,
-                            hints=(
-                                Hint(
-                                    code=diag.code,
+                first_diag = fn.diagnostics[0]
+                gatekeeper_failures[key] = _CalleeFailure(
+                    callee_qualname=fn.qualname,
+                    guarantee_label="decorator",
+                    outcome=Outcome.INCONCLUSIVE,
+                    reason_code=first_diag.code,
+                    location=first_diag.location,
+                    is_gatekeeper=True,
+                    is_decorator_diag=True,
+                )
+                if fn_is_requested:
+                    for diag in fn.diagnostics:
+                        tracked.append(
+                            _TrackedResult(
+                                fn_key=key,
+                                kind=None,
+                                is_requested=True,
+                                result=CheckResult(
+                                    function=fn.name,
+                                    qualname=fn.qualname,
+                                    guarantee="decorator",
+                                    outcome=Outcome.INCONCLUSIVE,
+                                    proof_basis=ProofBasis.GATEKEEPER_REJECTED,
+                                    reason_code=diag.code,
                                     message=diag.message,
                                     location=diag.location,
-                                    suggestion=diag.suggestion,
+                                    hints=(
+                                        Hint(
+                                            code=diag.code,
+                                            message=diag.message,
+                                            location=diag.location,
+                                            suggestion=diag.suggestion,
+                                        ),
+                                    ),
                                 ),
-                            ),
+                            )
                         )
-                    )
                 if not fn.has_guarantees:
                     continue
 
-            verifiable_specs = [g for g in fn.guarantees if g.kind not in METADATA_ONLY_KINDS]
-            req_specs = fn.get_guarantees(GuaranteeKind.REQUIRES)
-            if req_specs:
-                if not verifiable_specs or GuaranteeKind.REQUIRES.value in cfg.only_guarantees:
-                    verifiable_specs.append(req_specs[0])
-
-            if cfg.only_guarantees:
-                verifiable_specs = [
-                    g for g in verifiable_specs if g.kind.value in cfg.only_guarantees
-                ]
-            if not verifiable_specs:
+            verifiable_specs = _select_verifiable_specs(fn, allowed_kinds=needed) if needed else []
+            if not verifiable_specs and not needs_gk_only:
                 continue
 
-            # Deduplicate stacked @thread_safe and @requires entries to prevent double-counting.
-            deduped_specs: list[ParsedGuarantee] = []
-            seen_singleton_kinds: set[GuaranteeKind] = set()
-            for g in verifiable_specs:
-                if g.kind in (GuaranteeKind.THREAD_SAFE, GuaranteeKind.REQUIRES):
-                    if g.kind in seen_singleton_kinds:
-                        continue
-                    seen_singleton_kinds.add(g.kind)
-                deduped_specs.append(g)
-            verifiable_specs = deduped_specs
+            req_kinds_for_fn = plan.requested_kinds.get(key, frozenset())
 
             # Flag same-scope duplicate or colliding cross-module canonical definitions cleanly.
             if fn.is_duplicate_def or fn.canonical_name in callgraph.canonical_collisions:
@@ -558,6 +1206,14 @@ def _analyze_modules(
                     if fn.is_duplicate_def
                     else f"Canonical module/function name collision for `{fn.canonical_name}` across analyzed files."
                 )
+                gatekeeper_failures[key] = _CalleeFailure(
+                    callee_qualname=fn.qualname,
+                    guarantee_label="gatekeeper",
+                    outcome=Outcome.INCONCLUSIVE,
+                    reason_code=ReasonCode.INVALID_SPEC,
+                    location=fn.location,
+                    is_gatekeeper=True,
+                )
                 hint = Hint(
                     code=ReasonCode.INVALID_SPEC,
                     message=reason_msg,
@@ -565,22 +1221,26 @@ def _analyze_modules(
                     suggestion="Ensure each decorated function has a unique qualified/module name (add __init__.py files for distinct packages).",
                 )
                 for g in verifiable_specs:
-                    results.append(
-                        CheckResult(
-                            function=fn.name,
-                            qualname=fn.qualname,
-                            guarantee=g.kind.value,
-                            outcome=Outcome.INCONCLUSIVE,
-                            proof_basis=ProofBasis.GATEKEEPER_REJECTED,
-                            reason_code=ReasonCode.INVALID_SPEC,
-                            message=f"Cannot verify @{g.kind.value}: {reason_msg}",
-                            location=g.location,
-                            hints=(hint,),
+                    tracked.append(
+                        _TrackedResult(
+                            fn_key=key,
+                            kind=g.kind,
+                            is_requested=fn_is_requested and g.kind in req_kinds_for_fn,
+                            result=CheckResult(
+                                function=fn.name,
+                                qualname=fn.qualname,
+                                guarantee=g.kind.value,
+                                outcome=Outcome.INCONCLUSIVE,
+                                proof_basis=ProofBasis.GATEKEEPER_REJECTED,
+                                reason_code=ReasonCode.INVALID_SPEC,
+                                message=f"Cannot verify @{g.kind.value}: {reason_msg}",
+                                location=g.location,
+                                hints=(hint,),
+                            ),
                         )
                     )
                 continue
 
-            key = callgraph.key_for_function(fn)
             fn_cfg = cfgs[key]
 
             # Stage 2: Verifiable Subset Gatekeeper
@@ -598,15 +1258,35 @@ def _analyze_modules(
                     fn, mod, gate
                 )
 
-            all_specs_are_shape = all(g.kind in _SHAPE_KINDS for g in verifiable_specs)
-            if gate.missing_callees and not (all_shape_ok and all_specs_are_shape):
+            all_specs_are_shape = bool(verifiable_specs) and all(
+                g.kind in _SHAPE_KINDS for g in verifiable_specs
+            )
+            if fn_is_requested and gate.missing_callees and not (all_shape_ok and all_specs_are_shape):
                 for mc in gate.missing_callees:
                     if all_shape_ok and mc in allowlisted_shape_labels:
                         continue
                     _LOG.info("Missing guarantee/stub for callee %s (in %s)", mc, fn.qualname)
                     missing_stub_names.add(mc)
 
+            if not gate.accepted and not (all_shape_ok and all_specs_are_shape):
+                first = gate.hints[0]
+                gatekeeper_failures.setdefault(
+                    key,
+                    _CalleeFailure(
+                        callee_qualname=fn.qualname,
+                        guarantee_label="gatekeeper",
+                        outcome=Outcome.INCONCLUSIVE,
+                        reason_code=first.code,
+                        location=first.location,
+                        is_gatekeeper=True,
+                    ),
+                )
+
+            if not verifiable_specs:
+                continue
+
             # Evaluate @requires consistency once per function when reachable by any backend.
+            req_specs = fn.get_guarantees(GuaranteeKind.REQUIRES)
             req_res: RequiresConsistencyResult | None = None
             req_missing_err: MissingBackendError | None = None
             will_run_any = gate.accepted or (
@@ -617,7 +1297,7 @@ def _analyze_modules(
                     req_res = check_requires_consistency(
                         fn, mod, stubs, timeout_ms=cfg.timeout_ms, cfg=fn_cfg
                     )
-                    if req_res.status is RequiresStatus.UNSAT and req_res.detail:
+                    if fn_is_requested and req_res.status is RequiresStatus.UNSAT and req_res.detail:
                         warnings.append(req_res.detail)
                 except MissingBackendError as exc:
                     req_missing_err = exc
@@ -633,61 +1313,80 @@ def _analyze_modules(
                     else ProofBasis.GATEKEEPER_REJECTED
                 )
                 for g in verifiable_specs:
+                    spec_req = fn_is_requested and g.kind in req_kinds_for_fn
                     if g.kind in _SHAPE_KINDS and all_shape_ok:
-                        results.append(
-                            _dispatch_single(
-                                fn,
-                                mod,
-                                g,
-                                key,
-                                fn_cfg,
-                                cfgs,
-                                smt_workspace_funcs,
-                                callgraph,
-                                stubs,
-                                effect_summaries,
-                                thread_safe_results,
-                                cfg,
-                                req_res=req_res,
-                                req_missing_err=req_missing_err,
+                        tracked.append(
+                            _TrackedResult(
+                                fn_key=key,
+                                kind=g.kind,
+                                is_requested=spec_req,
+                                result=_dispatch_single(
+                                    fn,
+                                    mod,
+                                    g,
+                                    key,
+                                    fn_cfg,
+                                    cfgs,
+                                    smt_workspace_funcs,
+                                    callgraph,
+                                    stubs,
+                                    effect_summaries,
+                                    thread_safe_results,
+                                    cfg,
+                                    req_res=req_res,
+                                    req_missing_err=req_missing_err,
+                                ),
                             )
                         )
                         continue
-                    results.append(
-                        CheckResult(
-                            function=fn.name,
-                            qualname=fn.qualname,
-                            guarantee=g.kind.value,
-                            outcome=Outcome.INCONCLUSIVE,
-                            proof_basis=basis,
-                            reason_code=first.code,
-                            message=f"Cannot verify @{g.kind.value}: {first.message}",
-                            location=first.location,
-                            hints=gate.hints,
+                    tracked.append(
+                        _TrackedResult(
+                            fn_key=key,
+                            kind=g.kind,
+                            is_requested=spec_req,
+                            result=CheckResult(
+                                function=fn.name,
+                                qualname=fn.qualname,
+                                guarantee=g.kind.value,
+                                outcome=Outcome.INCONCLUSIVE,
+                                proof_basis=basis,
+                                reason_code=first.code,
+                                message=f"Cannot verify @{g.kind.value}: {first.message}",
+                                location=first.location,
+                                hints=gate.hints,
+                            ),
                         )
                     )
                 continue
 
             # Stage 4: Dispatch each guarantee to its verification backend
             for g in verifiable_specs:
-                results.append(
-                    _dispatch_single(
-                        fn,
-                        mod,
-                        g,
-                        key,
-                        fn_cfg,
-                        cfgs,
-                        smt_workspace_funcs,
-                        callgraph,
-                        stubs,
-                        effect_summaries,
-                        thread_safe_results,
-                        cfg,
-                        req_res=req_res,
-                        req_missing_err=req_missing_err,
+                spec_req = fn_is_requested and g.kind in req_kinds_for_fn
+                tracked.append(
+                    _TrackedResult(
+                        fn_key=key,
+                        kind=g.kind,
+                        is_requested=spec_req,
+                        result=_dispatch_single(
+                            fn,
+                            mod,
+                            g,
+                            key,
+                            fn_cfg,
+                            cfgs,
+                            smt_workspace_funcs,
+                            callgraph,
+                            stubs,
+                            effect_summaries,
+                            thread_safe_results,
+                            cfg,
+                            req_res=req_res,
+                            req_missing_err=req_missing_err,
+                        ),
                     )
                 )
+
+    _downgrade_unverified_callee_contracts(tracked, gatekeeper_failures, plan, callgraph)
 
     if missing_stub_names:
         sorted_missing = sorted(missing_stub_names)
@@ -698,7 +1397,8 @@ def _analyze_modules(
             f".guarantees.pyi stubs: {preview}{extra}."
         )
 
-    return AnalysisReport.create(results=results, warnings=warnings)
+    final_results = [entry.result for entry in tracked if entry.is_requested]
+    return AnalysisReport.create(results=final_results, warnings=warnings)
 
 
 def _dispatch_single(
@@ -742,11 +1442,27 @@ def _dispatch_single(
             return check_sanitized(fn, mod, spec, callgraph, stubs, cfg=fn_cfg, cfgs=cfgs)
         if kind is GuaranteeKind.NO_LEAK:
             return check_no_leak(
-                fn, mod, spec, callgraph, stubs, timeout_ms=cfg.timeout_ms, cfg=fn_cfg, cfgs=cfgs
+                fn,
+                mod,
+                spec,
+                callgraph,
+                stubs,
+                timeout_ms=cfg.timeout_ms,
+                bmc_depth=cfg.bmc_depth,
+                cfg=fn_cfg,
+                cfgs=cfgs,
             )
         if kind is GuaranteeKind.CONSTANT_TIME:
             return check_constant_time(
-                fn, mod, spec, callgraph, stubs, timeout_ms=cfg.timeout_ms, cfg=fn_cfg, cfgs=cfgs
+                fn,
+                mod,
+                spec,
+                callgraph,
+                stubs,
+                timeout_ms=cfg.timeout_ms,
+                bmc_depth=cfg.bmc_depth,
+                cfg=fn_cfg,
+                cfgs=cfgs,
             )
         if kind is GuaranteeKind.REQUIRES:
             if req_missing_err is not None:

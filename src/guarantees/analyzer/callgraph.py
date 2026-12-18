@@ -128,6 +128,24 @@ class CallGraph:
                 return k
         return fn.canonical_name
 
+    def resolve_workspace_key(
+        self,
+        ref: ResolvedRef,
+        mod: ParsedModule,
+    ) -> str | None:
+        """Resolve a :class:`ResolvedRef` to a unique call-graph key in ``self.functions``."""
+        if ref.local_func_node_id is not None:
+            local_fn = mod.functions_by_id.get(ref.local_func_node_id)
+            if local_fn is not None:
+                key = self.key_for_function(local_fn)
+                if key in self.functions:
+                    return key
+        if ref.canonical is not None:
+            mapped = self.canonical_to_key.get(ref.canonical, ref.canonical)
+            if mapped in self.functions:
+                return mapped
+        return None
+
     def call_sites(self, key: str, *, include_deferred: bool = False) -> tuple[CallSite, ...]:
         if include_deferred:
             return self.edges.get(key, ()) + self.deferred_edges.get(key, ())

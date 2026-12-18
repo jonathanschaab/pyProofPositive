@@ -100,7 +100,13 @@ MUTATING_CONTAINER_METHODS: frozenset[str] = frozenset(
     }
 )
 
-_BUILTIN_CONTAINER_TYPE_NAMES: frozenset[str] = frozenset({"list", "dict", "set", "bytearray"})
+_BUILTIN_CONTAINER_TYPE_NAMES: frozenset[str] = frozenset(
+    {"list", "dict", "set", "frozenset", "tuple", "bytearray", "str", "bytes"}
+)
+_BUILTIN_CONTAINER_CANONICALS: frozenset[str] = frozenset(
+    f"builtins.{t}" for t in _BUILTIN_CONTAINER_TYPE_NAMES
+)
+_BUILTIN_NON_INSTANCE_METHODS: frozenset[str] = frozenset({"fromkeys", "fromhex", "maketrans"})
 _UNSIZED_ITERATOR_CALLS: frozenset[str] = frozenset(
     {
         "builtins.iter",
@@ -160,22 +166,77 @@ def _add_modified_target(tgt: ast.AST, out: set[str], *, mutated_out: set[str] |
         _add_modified_target(tgt.value, out, mutated_out=mutated_out)
 
 
-def _is_unbound_container_mutator(call: ast.Call) -> bool:
+def is_unbound_container_call(
+    call: ast.Call, mod: ParsedModule | None, scope_id: int | None
+) -> bool:
+    """Return True for unbound builtin container/sequence method calls (e.g. ``str.lower(s)``, ``builtins.list.append(xs, x)``).
+
+    Resolves the receiver expression through :class:`ModuleScope` when available so
+    shadowed local/parameter/global names (e.g. ``str = MyObj()``) are never
+    misclassified as unbound builtin calls. Builtin classmethods and staticmethods
+    (``fromkeys``, ``fromhex``, ``maketrans``) are excluded because their first
+    argument is not an instance receiver.
+    """
     if not isinstance(call.func, ast.Attribute):
         return False
-    if call.func.attr not in MUTATING_CONTAINER_METHODS:
+    if call.func.attr in _BUILTIN_NON_INSTANCE_METHODS:
         return False
     val = call.func.value
+    if (
+        mod is not None
+        and mod.scope is not None
+        and scope_id is not None
+        and scope_id in mod.scope.scopes
+    ):
+        if isinstance(val, ast.Name):
+            vref = mod.scope.resolve_name(val.id, scope_id)
+            return vref.kind == "builtin" and vref.canonical in _BUILTIN_CONTAINER_CANONICALS
+        if (
+            isinstance(val, ast.Attribute)
+            and isinstance(val.value, ast.Name)
+            and val.attr in _BUILTIN_CONTAINER_TYPE_NAMES
+        ):
+            mref = mod.scope.resolve_name(val.value.id, scope_id)
+            return mref.kind == "import" and mref.canonical == "builtins"
+        return False
     if isinstance(val, ast.Name) and val.id in _BUILTIN_CONTAINER_TYPE_NAMES:
         return True
-    if (
+    return (
         isinstance(val, ast.Attribute)
         and isinstance(val.value, ast.Name)
         and val.value.id == "builtins"
         and val.attr in _BUILTIN_CONTAINER_TYPE_NAMES
-    ):
-        return True
-    return False
+    )
+
+
+def collect_walrus_targets(node: ast.AST) -> tuple[ast.NamedExpr, ...]:
+    """Return ``ast.NamedExpr`` nodes executing in the enclosing scope in evaluation order.
+
+    Descends into comprehensions (PEP 572 walrus targets bind in the enclosing
+    function scope) and eager ``lambda`` default values, while skipping deferred
+    ``lambda`` bodies and nested ``def``/``class`` statements.
+    """
+    found: list[ast.NamedExpr] = []
+
+    def _visit(cur: ast.AST) -> None:
+        if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            return
+        if isinstance(cur, ast.Lambda):
+            for d in cur.args.defaults:
+                _visit(d)
+            for d in cur.args.kw_defaults:
+                if d is not None:
+                    _visit(d)
+            return
+        if isinstance(cur, ast.NamedExpr):
+            _visit(cur.value)
+            found.append(cur)
+            return
+        for child in ast.iter_child_nodes(cur):
+            _visit(child)
+
+    _visit(node)
+    return tuple(found)
 
 
 def collect_modified_vars(
@@ -183,6 +244,8 @@ def collect_modified_vars(
     *,
     alias_map: Mapping[str, AbstractSet[str]] | None = None,
     callee_mutates_arg: Callable[[ast.Call], AbstractSet[int] | None] | None = None,
+    mod: ParsedModule | None = None,
+    scope_id: int | None = None,
 ) -> frozenset[str]:
     """Collect every variable assigned, bound, deleted, or mutated inside ``stmts``.
 
@@ -286,7 +349,7 @@ def collect_modified_vars(
                 modified.add(node.name.id)
         elif isinstance(node, ast.Call):
             if isinstance(node.func, ast.Attribute) and node.func.attr in MUTATING_CONTAINER_METHODS:
-                if _is_unbound_container_mutator(node):
+                if is_unbound_container_call(node, mod, scope_id):
                     if node.args:
                         arg_root = _root_name(node.args[0])
                         if arg_root is not None:
@@ -430,6 +493,7 @@ def _replace_ssa_var_in_instr(ins: IRInstr, old_to_new: Mapping[SSAVar, SSAVar])
             is_ann_only=ins.is_ann_only,
             is_synthetic=ins.is_synthetic,
             scope_id=ins.scope_id,
+            walrus_defs=ins.walrus_defs,
         )
     if isinstance(ins, UnpackAssignInstr):
         return UnpackAssignInstr(
@@ -440,6 +504,7 @@ def _replace_ssa_var_in_instr(ins: IRInstr, old_to_new: Mapping[SSAVar, SSAVar])
             defined_vars=ins.defined_vars,
             mutated_roots=ins.mutated_roots,
             scope_id=ins.scope_id,
+            walrus_defs=ins.walrus_defs,
         )
     if isinstance(ins, AugAssignInstr):
         return AugAssignInstr(
@@ -452,6 +517,7 @@ def _replace_ssa_var_in_instr(ins: IRInstr, old_to_new: Mapping[SSAVar, SSAVar])
             prev_var=_sub(ins.prev_var) if ins.prev_var is not None else None,
             reads=_sub_tuple(ins.reads),
             scope_id=ins.scope_id,
+            walrus_defs=ins.walrus_defs,
         )
     if isinstance(ins, IndexSetInstr):
         return IndexSetInstr(
@@ -462,6 +528,7 @@ def _replace_ssa_var_in_instr(ins: IRInstr, old_to_new: Mapping[SSAVar, SSAVar])
             location=ins.location,
             reads=_sub_tuple(ins.reads),
             scope_id=ins.scope_id,
+            walrus_defs=ins.walrus_defs,
         )
     if isinstance(ins, AttrSetInstr):
         return AttrSetInstr(
@@ -472,6 +539,7 @@ def _replace_ssa_var_in_instr(ins: IRInstr, old_to_new: Mapping[SSAVar, SSAVar])
             location=ins.location,
             reads=_sub_tuple(ins.reads),
             scope_id=ins.scope_id,
+            walrus_defs=ins.walrus_defs,
         )
     if isinstance(ins, DeleteInstr):
         return DeleteInstr(
@@ -481,6 +549,7 @@ def _replace_ssa_var_in_instr(ins: IRInstr, old_to_new: Mapping[SSAVar, SSAVar])
             location=ins.location,
             reads=_sub_tuple(ins.reads),
             scope_id=ins.scope_id,
+            walrus_defs=ins.walrus_defs,
         )
     if isinstance(ins, ForIterStepInstr):
         return ForIterStepInstr(
@@ -493,11 +562,16 @@ def _replace_ssa_var_in_instr(ins: IRInstr, old_to_new: Mapping[SSAVar, SSAVar])
             defined_vars=ins.defined_vars,
             mutated_roots=ins.mutated_roots,
             scope_id=ins.scope_id,
+            walrus_defs=ins.walrus_defs,
         )
     if isinstance(ins, ExprInstr):
-        return ExprInstr(ins.expr, ins.location, _sub_tuple(ins.reads), ins.scope_id)
+        return ExprInstr(
+            ins.expr, ins.location, _sub_tuple(ins.reads), ins.scope_id, ins.walrus_defs
+        )
     if isinstance(ins, AssertInstr):
-        return AssertInstr(ins.test, ins.msg, ins.location, _sub_tuple(ins.reads), ins.scope_id)
+        return AssertInstr(
+            ins.test, ins.msg, ins.location, _sub_tuple(ins.reads), ins.scope_id, ins.walrus_defs
+        )
     if isinstance(ins, WithEnterInstr):
         return WithEnterInstr(
             ins.context_expr,
@@ -509,6 +583,7 @@ def _replace_ssa_var_in_instr(ins: IRInstr, old_to_new: Mapping[SSAVar, SSAVar])
             ins.defined_vars,
             ins.mutated_roots,
             ins.scope_id,
+            ins.walrus_defs,
         )
     if isinstance(ins, WithExitInstr):
         return WithExitInstr(
@@ -529,10 +604,16 @@ def _replace_ssa_var_in_instr(ins: IRInstr, old_to_new: Mapping[SSAVar, SSAVar])
             ins.location,
             _sub_tuple(ins.reads),
             ins.scope_id,
+            ins.walrus_defs,
         )
     if isinstance(ins, ReturnInstr):
         return ReturnInstr(
-            ins.value, ins.location, _sub_tuple(ins.reads), ins.is_implicit, ins.scope_id
+            ins.value,
+            ins.location,
+            _sub_tuple(ins.reads),
+            ins.is_implicit,
+            ins.scope_id,
+            ins.walrus_defs,
         )
     if isinstance(ins, RaiseInstr):
         return RaiseInstr(
@@ -542,10 +623,17 @@ def _replace_ssa_var_in_instr(ins: IRInstr, old_to_new: Mapping[SSAVar, SSAVar])
             _sub_tuple(ins.reads),
             ins.is_finally_reraise,
             ins.scope_id,
+            ins.walrus_defs,
         )
     if isinstance(ins, BranchInstr):
         return BranchInstr(
-            ins.cond, ins.true_bb, ins.false_bb, ins.location, _sub_tuple(ins.reads), ins.scope_id
+            ins.cond,
+            ins.true_bb,
+            ins.false_bb,
+            ins.location,
+            _sub_tuple(ins.reads),
+            ins.scope_id,
+            ins.walrus_defs,
         )
     if isinstance(ins, MatchCaseInstr):
         return MatchCaseInstr(
@@ -558,6 +646,7 @@ def _replace_ssa_var_in_instr(ins: IRInstr, old_to_new: Mapping[SSAVar, SSAVar])
             ins.location,
             _sub_tuple(ins.reads),
             ins.scope_id,
+            ins.walrus_defs,
         )
     return ins
 
@@ -682,7 +771,34 @@ class _SSABuilder:
                     out.append(env[name])
         return tuple(out)
 
+    def _define_walrus_vars(
+        self,
+        *nodes: ast.AST | None,
+        env: dict[str, SSAVar],
+        existing: Mapping[str, SSAVar] | None = None,
+    ) -> tuple[SSAVar, ...]:
+        """Allocate SSA definitions for every ``ast.NamedExpr`` target in ``nodes`` and update ``env``."""
+        defs: dict[str, SSAVar] = {}
+        order: list[str] = []
+        for node in nodes:
+            if node is None:
+                continue
+            for ne in collect_walrus_targets(node):
+                name = ne.target.id
+                if name in defs:
+                    continue
+                if existing is not None and name in existing:
+                    sv = existing[name]
+                else:
+                    sv = self._fresh_var(name, self._infer_expr_type(ne.value, env))
+                env[name] = sv
+                defs[name] = sv
+                order.append(name)
+        return tuple(defs[n] for n in order)
+
     def _infer_expr_type(self, expr: ast.expr, env: Mapping[str, SSAVar]) -> StaticType:
+        if isinstance(expr, ast.NamedExpr):
+            return self._infer_expr_type(expr.value, env)
         if isinstance(expr, ast.Name):
             sv = env.get(expr.id)
             if sv is not None and not isinstance(sv.typ, UnknownType):
@@ -1085,7 +1201,9 @@ class _SSABuilder:
         start_kws = [kw.value for kw in node.keywords if kw.arg == "start"]
         if len(start_kws) > 1 or (len(node.args) == 2 and start_kws):
             return False
-        modified_vars = collect_modified_vars(self.fn.node.body)
+        modified_vars = collect_modified_vars(
+            self.fn.node.body, mod=self.mod, scope_id=self._fn_scope_id
+        )
         start_expr = node.args[1] if len(node.args) == 2 else (start_kws[0] if start_kws else None)
         if start_expr is not None and not self._expr_is_numeric(
             start_expr, env, {}, scope_id, modified_vars
@@ -1102,7 +1220,9 @@ class _SSABuilder:
         *,
         is_substring: bool = False,
     ) -> ElemEqCostKind:
-        modified_vars = collect_modified_vars(self.fn.node.body)
+        modified_vars = collect_modified_vars(
+            self.fn.node.body, mod=self.mod, scope_id=self._fn_scope_id
+        )
 
         def _is_scalar(e: ast.expr, sid: int) -> bool:
             if isinstance(e, ast.Name):
@@ -1290,6 +1410,13 @@ class _SSABuilder:
             return
         spec = lookup_primitive_cost_spec(canon)
         loc = self._loc(node)
+        is_unbound = is_unbound_container_call(node, self.mod, scope_id)
+        recv = (
+            (node.args[0] if node.args else None)
+            if is_unbound
+            else (node.func.value if isinstance(node.func, ast.Attribute) else None)
+        )
+        pos_args = node.args[1:] if is_unbound else node.args
         if spec is not None:
             def _emit_tick(
                 cost_expr: str,
@@ -1317,17 +1444,6 @@ class _SSABuilder:
             )
             has_kw_unpack = any(kw.arg is None for kw in node.keywords)
             has_variadic = has_kw_unpack or any(isinstance(a, ast.Starred) for a in node.args)
-            is_unbound = (
-                isinstance(node.func, ast.Attribute)
-                and isinstance(node.func.value, ast.Name)
-                and node.func.value.id in _BUILTIN_CONTAINER_TYPE_NAMES
-            )
-            recv = (
-                (node.args[0] if node.args else None)
-                if is_unbound
-                else (node.func.value if isinstance(node.func, ast.Attribute) else None)
-            )
-            pos_args = node.args[1:] if is_unbound else node.args
             if has_callback or spec.bound is None or spec.size_source == "unknown":
                 _emit_tick("unknown", is_unknown=True)
             elif spec.size_source == "pop_method":
@@ -1446,7 +1562,7 @@ class _SSABuilder:
                 )
             )
         elif short == "list.extend":
-            src = node.args[0] if node.args else None
+            src = pos_args[0] if pos_args else None
             cnt, is_unk = self._emit_len_count(src, scope_id)
             bb.instrs.append(
                 GhostAlloc(
@@ -1513,7 +1629,7 @@ class _SSABuilder:
             has_var = any(isinstance(a, ast.Starred) for a in node.args) or any(
                 kw.arg is None for kw in node.keywords
             )
-            src = node.args[0] if node.args else None
+            src = pos_args[0] if pos_args else None
             cnt, is_unk = (None, True) if has_var else self._emit_len_count(src, scope_id)
             bb.instrs.append(
                 GhostAlloc(
@@ -1554,13 +1670,7 @@ class _SSABuilder:
                 )
             )
         elif short == "set.update":
-            is_unbound = (
-                isinstance(node.func, ast.Attribute)
-                and isinstance(node.func.value, ast.Name)
-                and node.func.value.id in _BUILTIN_CONTAINER_TYPE_NAMES
-            )
-            iter_args = node.args[1:] if is_unbound else node.args
-            for src in iter_args:
+            for src in pos_args:
                 if isinstance(src, ast.Starred):
                     bb.instrs.append(
                         GhostAlloc(
@@ -1633,6 +1743,7 @@ class _SSABuilder:
         annotation: StaticType | None = None,
     ) -> None:
         if isinstance(tgt, ast.Name):
+            walrus_defs = self._define_walrus_vars(value_expr, env=cur_env)
             inferred = annotation if annotation is not None else self._infer_expr_type(value_expr, cur_env)
             sv = self._fresh_var(tgt.id, inferred)
             cur_env[tgt.id] = sv
@@ -1644,12 +1755,14 @@ class _SSABuilder:
                     reads=rhs_reads,
                     annotation=annotation,
                     scope_id=self._fn_scope_id,
+                    walrus_defs=walrus_defs,
                 )
             )
             cur_bb.instrs.append(GhostTaint(target=tgt.id, sources=rhs_srcs, location=loc))
         elif isinstance(tgt, ast.Subscript):
             root, chain = _subscript_chain(tgt)
             reads = self._reads_for(tgt.value, *chain, value_expr, env=cur_env)
+            walrus_defs = self._define_walrus_vars(value_expr, tgt.value, *chain, env=cur_env)
             cur_bb.instrs.append(
                 IndexSetInstr(
                     container=root,
@@ -1659,6 +1772,7 @@ class _SSABuilder:
                     location=loc,
                     reads=reads,
                     scope_id=self._fn_scope_id,
+                    walrus_defs=walrus_defs,
                 )
             )
             if root is not None:
@@ -1676,6 +1790,7 @@ class _SSABuilder:
         elif isinstance(tgt, ast.Attribute):
             root = _root_name(tgt.value)
             reads = self._reads_for(tgt.value, value_expr, env=cur_env)
+            walrus_defs = self._define_walrus_vars(value_expr, tgt.value, env=cur_env)
             cur_bb.instrs.append(
                 AttrSetInstr(
                     obj_root=root,
@@ -1685,6 +1800,7 @@ class _SSABuilder:
                     location=loc,
                     reads=reads,
                     scope_id=self._fn_scope_id,
+                    walrus_defs=walrus_defs,
                 )
             )
             if root is not None:
@@ -1699,6 +1815,7 @@ class _SSABuilder:
         else:
             # Tuple/list/starred destructuring: evaluate any subscript indices before binding.
             tgt_reads = self._reads_for(tgt, value_expr, env=cur_env)
+            walrus_defs = self._define_walrus_vars(value_expr, tgt, env=cur_env)
             defined: list[SSAVar] = []
             mutated: list[str] = []
             utgt = self._build_unpack_target(tgt, cur_env, defined, mutated)
@@ -1711,6 +1828,7 @@ class _SSABuilder:
                     defined_vars=tuple(defined),
                     mutated_roots=tuple(mutated),
                     scope_id=self._fn_scope_id,
+                    walrus_defs=walrus_defs,
                 )
             )
             for sv in defined:
@@ -1864,8 +1982,9 @@ class _SSABuilder:
                 # Chained assignments (a = b = f()) evaluate the RHS strictly once.
                 if len(stmt.targets) > 1 and not isinstance(stmt.value, (ast.Name, ast.Constant)):
                     tmp_name = self._fresh_temp_name("assign")
-                    tmp_var = self._fresh_var(tmp_name, self._infer_expr_type(stmt.value, cur_env))
                     tmp_reads = self._reads_for(stmt.value, env=cur_env)
+                    tmp_walrus = self._define_walrus_vars(stmt.value, env=cur_env)
+                    tmp_var = self._fresh_var(tmp_name, self._infer_expr_type(stmt.value, cur_env))
                     cur_env[tmp_name] = tmp_var
                     cur_bb.instrs.append(
                         AssignInstr(
@@ -1875,6 +1994,7 @@ class _SSABuilder:
                             reads=tmp_reads,
                             is_synthetic=True,
                             scope_id=self._fn_scope_id,
+                            walrus_defs=tmp_walrus,
                         )
                     )
                     cur_bb.instrs.append(
@@ -1929,6 +2049,7 @@ class _SSABuilder:
                 root = _root_name(stmt.target)
                 reads = self._reads_for(stmt.target, stmt.value, env=cur_env)
                 prev_var = cur_env.get(stmt.target.id) if isinstance(stmt.target, ast.Name) else None
+                walrus_defs = self._define_walrus_vars(stmt.value, stmt.target, env=cur_env)
                 if isinstance(stmt.target, ast.Name):
                     new_var: SSAVar | None = self._fresh_var(
                         stmt.target.id,
@@ -1948,6 +2069,7 @@ class _SSABuilder:
                         prev_var=prev_var,
                         reads=reads,
                         scope_id=self._fn_scope_id,
+                        walrus_defs=walrus_defs,
                     )
                 )
                 val_srcs = collect_free_reads(stmt.value)
@@ -1963,6 +2085,7 @@ class _SSABuilder:
 
             elif isinstance(stmt, ast.Delete):
                 reads = self._reads_for(*stmt.targets, env=cur_env)
+                walrus_defs = self._define_walrus_vars(*stmt.targets, env=cur_env)
                 del_names: list[str] = []
                 mut_roots: list[str] = []
                 for tgt in stmt.targets:
@@ -1987,6 +2110,7 @@ class _SSABuilder:
                         location=loc,
                         reads=reads,
                         scope_id=self._fn_scope_id,
+                        walrus_defs=walrus_defs,
                     )
                 )
 
@@ -1998,8 +2122,9 @@ class _SSABuilder:
                     # Python evaluates the return expression before running with.__exit__ / finally.
                     if ret_expr is not None and not isinstance(ret_expr, ast.Constant):
                         tmp_name = self._fresh_temp_name("ret")
-                        tmp_var = self._fresh_var(tmp_name, self._infer_expr_type(ret_expr, cur_env))
                         tmp_reads = self._reads_for(ret_expr, env=cur_env)
+                        tmp_walrus = self._define_walrus_vars(ret_expr, env=cur_env)
+                        tmp_var = self._fresh_var(tmp_name, self._infer_expr_type(ret_expr, cur_env))
                         cur_env[tmp_name] = tmp_var
                         cur_bb.instrs.append(
                             AssignInstr(
@@ -2009,6 +2134,7 @@ class _SSABuilder:
                                 reads=tmp_reads,
                                 is_synthetic=True,
                                 scope_id=self._fn_scope_id,
+                                walrus_defs=tmp_walrus,
                             )
                         )
                         cur_bb.instrs.append(
@@ -2024,12 +2150,15 @@ class _SSABuilder:
                         0, cur_bb, cur_env, loop_ctx, is_exceptional=False, loc=loc
                     )
                 if not cur_bb.is_terminated():
+                    ret_reads = self._reads_for(ret_expr, env=cur_env)
+                    ret_walrus = self._define_walrus_vars(ret_expr, env=cur_env)
                     cur_bb.instrs.append(
                         ReturnInstr(
                             value=ret_expr,
                             location=loc,
-                            reads=self._reads_for(ret_expr, env=cur_env),
+                            reads=ret_reads,
                             scope_id=self._fn_scope_id,
+                            walrus_defs=ret_walrus,
                         )
                     )
 
@@ -2040,13 +2169,16 @@ class _SSABuilder:
                     self._emit_expr_ghosts(exc_expr, cur_bb, cur_env)
                 if cause_expr is not None:
                     self._emit_expr_ghosts(cause_expr, cur_bb, cur_env)
+                raise_reads = self._reads_for(exc_expr, cause_expr, env=cur_env)
+                raise_walrus = self._define_walrus_vars(exc_expr, cause_expr, env=cur_env)
                 cur_bb.instrs.append(
                     RaiseInstr(
                         exc=exc_expr,
                         cause=cause_expr,
                         location=loc,
-                        reads=self._reads_for(exc_expr, cause_expr, env=cur_env),
+                        reads=raise_reads,
                         scope_id=self._fn_scope_id,
+                        walrus_defs=raise_walrus,
                     )
                 )
 
@@ -2104,24 +2236,30 @@ class _SSABuilder:
                     self._walk_expr_ghosts(
                         stmt.msg, cur_bb, cur_env, self._fn_scope_id, conditional=True
                     )
+                assert_reads = self._reads_for(stmt.test, stmt.msg, env=cur_env)
+                assert_walrus = self._define_walrus_vars(stmt.test, stmt.msg, env=cur_env)
                 cur_bb.instrs.append(
                     AssertInstr(
                         test=stmt.test,
                         msg=stmt.msg,
                         location=loc,
-                        reads=self._reads_for(stmt.test, stmt.msg, env=cur_env),
+                        reads=assert_reads,
                         scope_id=self._fn_scope_id,
+                        walrus_defs=assert_walrus,
                     )
                 )
 
             elif isinstance(stmt, ast.Expr):
                 self._emit_expr_ghosts(stmt.value, cur_bb, cur_env)
+                expr_reads = self._reads_for(stmt.value, env=cur_env)
+                expr_walrus = self._define_walrus_vars(stmt.value, env=cur_env)
                 cur_bb.instrs.append(
                     ExprInstr(
                         expr=stmt.value,
                         location=loc,
-                        reads=self._reads_for(stmt.value, env=cur_env),
+                        reads=expr_reads,
                         scope_id=self._fn_scope_id,
+                        walrus_defs=expr_walrus,
                     )
                 )
 
@@ -2205,25 +2343,28 @@ class _SSABuilder:
         loop_ctx: _LoopContext | None,
         loc: SourceLocation,
     ) -> tuple[_MutableBlock, dict[str, SSAVar]]:
-        pre_env = dict(cur_env)
         self._emit_expr_ghosts(stmt.test, cur_bb, cur_env)
         then_bb = self._new_block(f"if_then_L{stmt.lineno}")
         else_bb = self._new_block(f"if_else_L{stmt.lineno}")
+        test_reads = self._reads_for(stmt.test, env=cur_env)
+        test_walrus = self._define_walrus_vars(stmt.test, env=cur_env)
+        post_test_env = dict(cur_env)
         cur_bb.instrs.append(
             BranchInstr(
                 cond=stmt.test,
                 true_bb=then_bb.id,
                 false_bb=else_bb.id,
                 location=loc,
-                reads=self._reads_for(stmt.test, env=cur_env),
+                reads=test_reads,
                 scope_id=self._fn_scope_id,
+                walrus_defs=test_walrus,
             )
         )
         self._connect(cur_bb, then_bb, EdgeKind.TRUE)
         self._connect(cur_bb, else_bb, EdgeKind.FALSE)
 
-        t_end, t_env = self._lower_stmts(stmt.body, then_bb, dict(pre_env), loop_ctx)
-        e_end, e_env = self._lower_stmts(stmt.orelse, else_bb, dict(pre_env), loop_ctx)
+        t_end, t_env = self._lower_stmts(stmt.body, then_bb, dict(post_test_env), loop_ctx)
+        e_end, e_env = self._lower_stmts(stmt.orelse, else_bb, dict(post_test_env), loop_ctx)
 
         live_preds: list[tuple[int, dict[str, SSAVar]]] = []
         live_blocks: list[_MutableBlock] = []
@@ -2236,7 +2377,7 @@ class _SSABuilder:
 
         if not live_preds:
             # Both branches terminated; do not create an orphan join block with synthetic Return(None).
-            return (t_end, pre_env)
+            return (t_end, post_test_env)
 
         join_bb = self._new_block(f"if_join_L{stmt.lineno}")
         for lb in live_blocks:
@@ -2244,7 +2385,7 @@ class _SSABuilder:
                 JumpInstr(target_bb=join_bb.id, location=loc, scope_id=self._fn_scope_id)
             )
             self._connect(lb, join_bb, EdgeKind.NORMAL)
-        merged = self._merge_envs(join_bb, live_preds, pre_env, loc)
+        merged = self._merge_envs(join_bb, live_preds, post_test_env, loc)
         return (join_bb, merged)
 
     def _lower_loop(
@@ -2273,7 +2414,14 @@ class _SSABuilder:
         )
         self._connect(pre_bb, hdr_bb, EdgeKind.NORMAL)
 
-        mod_set = set(collect_modified_vars(stmt.body))
+        mod_stmts: list[ast.stmt] = list(stmt.body)
+        if isinstance(stmt, ast.While):
+            mod_stmts.append(ast.Expr(value=stmt.test))
+        else:
+            mod_stmts.append(ast.Expr(value=stmt.target))
+        mod_set = set(
+            collect_modified_vars(mod_stmts, mod=self.mod, scope_id=self._fn_scope_id)
+        )
         if is_for:
             _add_modified_target(stmt.target, mod_set)
         mod_vars = frozenset(mod_set)
@@ -2292,14 +2440,25 @@ class _SSABuilder:
         else:
             hdr_bb.instrs.append(GhostTick(cost_expr="1", units=1, location=loc))
         false_target = orelse_bb if orelse_bb is not None else exit_bb
+        head_reads = self._reads_for(head_expr, env=hdr_env)
+        if is_for:
+            head_walrus = self._define_walrus_vars(
+                stmt.iter, env=hdr_env, existing=phi_placeholders
+            )
+            phi_vals = set(phi_placeholders.values())
+            for_iter_phi_walrus = {sv for sv in head_walrus if sv in phi_vals}
+        else:
+            head_walrus = self._define_walrus_vars(stmt.test, env=hdr_env)
+            for_iter_phi_walrus = set()
         hdr_bb.instrs.append(
             BranchInstr(
                 cond=head_expr,
                 true_bb=body_bb.id,
                 false_bb=false_target.id,
                 location=loc,
-                reads=self._reads_for(head_expr, env=hdr_env),
+                reads=head_reads,
                 scope_id=self._fn_scope_id,
+                walrus_defs=head_walrus,
             )
         )
         self._connect(hdr_bb, body_bb, EdgeKind.TRUE)
@@ -2310,6 +2469,7 @@ class _SSABuilder:
             defined: list[SSAVar] = []
             mutated: list[str] = []
             iter_reads = self._reads_for(stmt.iter, stmt.target, env=body_env)
+            step_walrus = self._define_walrus_vars(stmt.target, env=body_env)
             utgt = self._build_unpack_target(stmt.target, body_env, defined, mutated)
             body_bb.instrs.append(
                 ForIterStepInstr(
@@ -2322,6 +2482,7 @@ class _SSABuilder:
                     defined_vars=tuple(defined),
                     mutated_roots=tuple(mutated),
                     scope_id=self._fn_scope_id,
+                    walrus_defs=step_walrus,
                 )
             )
             iter_srcs = collect_free_reads(stmt.iter)
@@ -2372,14 +2533,18 @@ class _SSABuilder:
             hdr_bb.instrs = phis + hdr_bb.instrs
         else:
             # Body never loops back: eliminate phantom loop phis by substituting pre-loop vars.
-            remap = {phi_v: pre_env[vname] for vname, phi_v in phi_placeholders.items()}
+            remap = {
+                phi_v: pre_env[vname]
+                for vname, phi_v in phi_placeholders.items()
+                if phi_v not in for_iter_phi_walrus
+            }
             if remap:
                 for bid in (hdr_bb.id, *body_ids):
                     blk = self._blocks[bid]
                     blk.instrs = [_replace_ssa_var_in_instr(ins, remap) for ins in blk.instrs]
-                for vname, pre_v in pre_env.items():
-                    if vname in phi_placeholders:
-                        hdr_env[vname] = pre_v
+                for vname, cur_v in list(hdr_env.items()):
+                    if cur_v in remap:
+                        hdr_env[vname] = remap[cur_v]
                 inner_ctx.break_edges = [
                     (pid, {k: remap.get(v, v) for k, v in penv.items()})
                     for pid, penv in inner_ctx.break_edges
@@ -2455,6 +2620,7 @@ class _SSABuilder:
             self._next_with_id += 1
             self._emit_expr_ghosts(item.context_expr, cur_bb, cur_env)
             reads = self._reads_for(item.context_expr, item.optional_vars, env=cur_env)
+            with_walrus = self._define_walrus_vars(item.context_expr, item.optional_vars, env=cur_env)
             defined: list[SSAVar] = []
             mutated: list[str] = []
             opt_var = (
@@ -2473,6 +2639,7 @@ class _SSABuilder:
                     defined_vars=tuple(defined),
                     mutated_roots=tuple(mutated),
                     scope_id=self._fn_scope_id,
+                    walrus_defs=with_walrus,
                 )
             )
             ctx_srcs = collect_free_reads(item.context_expr)
@@ -2645,7 +2812,9 @@ class _SSABuilder:
                 h_loc = self._loc(h)
                 h_env = dict(pre_env)
                 # Conservative merge with body modifications at exception points.
-                body_mod = collect_modified_vars(stmt.body)
+                body_mod = collect_modified_vars(
+                    stmt.body, mod=self.mod, scope_id=self._fn_scope_id
+                )
                 for mname in sorted(body_mod):
                     if mname in b_env and b_env[mname] != pre_env.get(mname):
                         mv = self._fresh_var(mname)
@@ -2661,6 +2830,8 @@ class _SSABuilder:
                                     scope_id=self._fn_scope_id,
                                 )
                             )
+                exc_reads = self._reads_for(h.type, env=h_env)
+                exc_walrus = self._define_walrus_vars(h.type, env=h_env)
                 alias_var: SSAVar | None = None
                 if h.name is not None:
                     alias_var = self._fresh_var(h.name)
@@ -2672,8 +2843,9 @@ class _SSABuilder:
                         alias_var=alias_var,
                         is_star=is_star,
                         location=h_loc,
-                        reads=self._reads_for(h.type, env=h_env),
+                        reads=exc_reads,
                         scope_id=self._fn_scope_id,
+                        walrus_defs=exc_walrus,
                     )
                 )
                 h_end, h_out_env = self._lower_stmts(h.body, hbb, h_env, loop_ctx)
@@ -2748,6 +2920,8 @@ class _SSABuilder:
         loc: SourceLocation,
     ) -> tuple[_MutableBlock, dict[str, SSAVar]]:
         self._emit_expr_ghosts(stmt.subject, cur_bb, cur_env)
+        subj_reads = self._reads_for(stmt.subject, env=cur_env)
+        subj_walrus = self._define_walrus_vars(stmt.subject, env=cur_env)
         pre_env = dict(cur_env)
         subj_srcs = collect_free_reads(stmt.subject)
         live_blocks: list[_MutableBlock] = []
@@ -2764,12 +2938,22 @@ class _SSABuilder:
             )
             case_bb = self._new_block(f"match_case_{idx}_L{c_loc.line}")
             fall_bb = None if is_wildcard else self._new_block(f"match_next_{idx}_L{c_loc.line}")
+            guard_reads = self._reads_for(case.guard, env=pre_env)
+            if idx == 0:
+                seen_r = {v.name for v in subj_reads}
+                case_reads = (*subj_reads, *(v for v in guard_reads if v.name not in seen_r))
+            else:
+                case_reads = self._reads_for(stmt.subject, case.guard, env=pre_env)
             case_env = dict(pre_env)
             bound_vars: list[SSAVar] = []
             for pname, _ in collect_pattern_names(case.pattern):
                 sv = self._fresh_var(pname)
                 case_env[pname] = sv
                 bound_vars.append(sv)
+            guard_walrus = self._define_walrus_vars(case.guard, env=pre_env)
+            for sv in guard_walrus:
+                case_env[sv.name] = sv
+            case_walrus = (*subj_walrus, *guard_walrus) if idx == 0 else guard_walrus
             if case.guard is not None:
                 self._walk_expr_ghosts(
                     case.guard, test_bb, case_env, self._fn_scope_id, conditional=True
@@ -2783,8 +2967,9 @@ class _SSABuilder:
                     true_bb=case_bb.id,
                     false_bb=case_bb.id if fall_bb is None else fall_bb.id,
                     location=c_loc,
-                    reads=self._reads_for(stmt.subject, case.guard, env=pre_env),
+                    reads=case_reads,
                     scope_id=self._fn_scope_id,
+                    walrus_defs=case_walrus,
                 )
             )
             self._connect(test_bb, case_bb, EdgeKind.MATCH_CASE)

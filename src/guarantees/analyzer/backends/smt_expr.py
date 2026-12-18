@@ -155,6 +155,142 @@ def elem_eq(elem_typ: StaticType, a: Any, b: Any) -> Any:
     return a == b
 
 
+def nan_identity_conflict(a: SymVal, b: SymVal, ctx: EncodeContext) -> Any | None:
+    """Return a Z3 Bool holding when CPython identity-first comparison may see two NaNs.
+
+    CPython's ``PyObject_RichCompareBool`` checks pointer identity (``a is b``)
+    before ``==`` in container equality, membership, and ``list.remove``. For
+    non-NaN floats, identity implies ``fpEQ``, so value semantics agree with
+    CPython. Only when two compared float values (or corresponding float
+    elements inside compared lists/tuples) can both be IEEE-754 ``NaN`` can
+    object identity diverge from ``z3.fpEQ``.
+    """
+    z3 = require_z3()
+    at = flatten_optional_type(a.typ)
+    bt = flatten_optional_type(b.typ)
+
+    if isinstance(at, OptionalType) and isinstance(bt, OptionalType):
+        inner = nan_identity_conflict(unwrap_opt(a), unwrap_opt(b), ctx)
+        if inner is None:
+            return None
+        return z3.And(z3.Not(a.is_none), z3.Not(b.is_none), inner)
+    if isinstance(at, OptionalType):
+        inner = nan_identity_conflict(unwrap_opt(a), b, ctx)
+        if inner is None:
+            return None
+        return z3.And(z3.Not(a.is_none), inner)
+    if isinstance(bt, OptionalType):
+        inner = nan_identity_conflict(a, unwrap_opt(b), ctx)
+        if inner is None:
+            return None
+        return z3.And(z3.Not(b.is_none), inner)
+
+    if isinstance(at, FloatType) and isinstance(bt, FloatType):
+        return z3.And(z3.fpIsNaN(a.val), z3.fpIsNaN(b.val))
+
+    if (
+        isinstance(at, ListType)
+        and isinstance(bt, ListType)
+        and at == bt
+        and isinstance(at.elem, FloatType)
+    ):
+        if a.val is b.val and a.length is b.length:
+            return None
+        if (z3.is_int_value(a.length) and a.length.as_long() == 0) or (
+            z3.is_int_value(b.length) and b.length.as_long() == 0
+        ):
+            return None
+        idx = z3.Int(ctx.fresh_name("nan_eq_i"))
+        return z3.And(
+            a.length == b.length,
+            idx >= 0,
+            idx < a.length,
+            z3.fpIsNaN(z3.Select(a.val, idx)),
+            z3.fpIsNaN(z3.Select(b.val, idx)),
+        )
+
+    if (
+        isinstance(at, TupleType)
+        and isinstance(bt, TupleType)
+        and not at.homogeneous
+        and not bt.homogeneous
+    ):
+        if a is b:
+            return None
+        if len(a.tuple_elems) != len(b.tuple_elems):
+            return None
+        sub = [
+            c
+            for ea, eb in zip(a.tuple_elems, b.tuple_elems)
+            if (c := nan_identity_conflict(ea, eb, ctx)) is not None
+        ]
+        if not sub:
+            return None
+        return sub[0] if len(sub) == 1 else z3.Or(*sub)
+
+    return None
+
+
+def list_probe_nan_conflict(
+    lst: SymVal,
+    probe: SymVal,
+    ctx: EncodeContext,
+    *,
+    probe_node: ast.expr | None = None,
+) -> Any | None:
+    """Return a Z3 Bool holding when ``probe`` and an element of ``lst`` can both be NaN."""
+    lt = flatten_optional_type(lst.typ)
+    pt = flatten_optional_type(probe.typ)
+    if not (isinstance(lt, ListType) and isinstance(lt.elem, FloatType)):
+        return None
+    if probe_node is not None and is_known_non_nan_fp(probe_node):
+        return None
+    z3 = require_z3()
+    if z3.is_int_value(lst.length) and lst.length.as_long() == 0:
+        return None
+    if isinstance(pt, FloatType):
+        probe_is_nan = z3.fpIsNaN(probe.val)
+    elif isinstance(pt, OptionalType) and isinstance(pt.inner, FloatType):
+        probe_is_nan = z3.And(z3.Not(probe.is_none), z3.fpIsNaN(probe.val))
+    else:
+        return None
+    idx = z3.Int(ctx.fresh_name("nan_in_i"))
+    return z3.And(
+        probe_is_nan,
+        idx >= 0,
+        idx < lst.length,
+        z3.fpIsNaN(z3.Select(lst.val, idx)),
+    )
+
+
+def may_trigger_nan_identity(
+    conflict_expr: Any | None,
+    path_cond: Any,
+    ctx: EncodeContext,
+    *,
+    timeout_ms: int = 1_000,
+) -> bool:
+    """Return True if ``conflict_expr`` cannot be proven UNSAT under ``ctx.axioms`` and ``path_cond``.
+
+    Fails closed (returns True) on ``z3.sat``, ``z3.unknown``, timeouts, or solver errors.
+    """
+    if conflict_expr is None:
+        return False
+    z3 = require_z3()
+    if z3.is_false(conflict_expr):
+        return False
+    solver = make_solver(timeout_ms)
+    for ax in ctx.axioms:
+        solver.add(ax)
+    solver.add(path_cond)
+    solver.add(conflict_expr)
+    try:
+        verdict = solver.check()
+    except Exception:
+        return True
+    return verdict != z3.unsat
+
+
 def make_elem_symval(typ: StaticType, val: Any) -> SymVal:
     """Construct a ``SymVal`` for a scalar container element, preserving string ``length``."""
     z3 = require_z3()
@@ -259,6 +395,7 @@ class EncodeContext:
     axioms: list[Any] = field(default_factory=list)
     obligations: list[SafetyObligation] = field(default_factory=list)
     float_obligations: list[FloatObligation] = field(default_factory=list)
+    may_raise_flags: list[Any] = field(default_factory=list)
     unsupported: list[tuple[ReasonCode, str, SourceLocation, str]] = field(default_factory=list)
     inline_depth: int = 0
     inline_limit: int = 6
@@ -2177,6 +2314,19 @@ def single_compare(
             return None
         if isinstance(rt, ListType):
             if lt == rt.elem:
+                if isinstance(rt.elem, FloatType) and may_trigger_nan_identity(
+                    list_probe_nan_conflict(rsv, lsv, ctx, probe_node=left_node),
+                    path_cond,
+                    ctx,
+                ):
+                    ctx.add_unsupported(
+                        ReasonCode.UNSUPPORTED_CONSTRUCT,
+                        f"Float list membership `{ast.unparse(node)}` may compare NaN values "
+                        "where Python identity short-circuiting differs from IEEE-754 `==`.",
+                        node,
+                        "Prove the probe or list elements are non-NaN (e.g. `@requires(lambda x: not math.isnan(x))`).",
+                    )
+                    return None
                 idx = z3.Int(ctx.fresh_name("in_idx"))
                 member = z3.Exists(
                     [idx],
@@ -2190,6 +2340,27 @@ def single_compare(
             if _are_always_unequal_types(lt, rt.elem):
                 return z3.BoolVal(False) if is_in else z3.BoolVal(True)
         if isinstance(rt, TupleType) and not rt.homogeneous:
+            if not (
+                isinstance(lt, FloatType)
+                and left_node is not None
+                and is_known_non_nan_fp(left_node)
+            ):
+                conflicts = [
+                    c
+                    for el in rsv.tuple_elems
+                    if (c := nan_identity_conflict(lsv, el, ctx)) is not None
+                ]
+                if conflicts:
+                    combined = conflicts[0] if len(conflicts) == 1 else z3.Or(*conflicts)
+                    if may_trigger_nan_identity(combined, path_cond, ctx):
+                        ctx.add_unsupported(
+                            ReasonCode.UNSUPPORTED_CONSTRUCT,
+                            f"Tuple membership `{ast.unparse(node)}` may compare NaN values "
+                            "where Python identity short-circuiting differs from IEEE-754 `==`.",
+                            node,
+                            "Prove float operands/elements are non-NaN (e.g. `@requires(lambda x: not math.isnan(x))`).",
+                        )
+                        return None
             checks = []
             for el in rsv.tuple_elems:
                 c = single_compare(
@@ -2292,8 +2463,19 @@ def single_compare(
     # Fixed tuple equality
     if isinstance(lt, TupleType) and isinstance(rt, TupleType):
         if not lt.homogeneous and not rt.homogeneous and isinstance(op, (ast.Eq, ast.NotEq)):
+            if lsv is rsv:
+                return z3.BoolVal(True) if isinstance(op, ast.Eq) else z3.BoolVal(False)
             if len(lsv.tuple_elems) != len(rsv.tuple_elems):
                 return z3.BoolVal(False) if isinstance(op, ast.Eq) else z3.BoolVal(True)
+            if may_trigger_nan_identity(nan_identity_conflict(lsv, rsv, ctx), path_cond, ctx):
+                ctx.add_unsupported(
+                    ReasonCode.UNSUPPORTED_CONSTRUCT,
+                    f"Tuple comparison `{ast.unparse(node)}` may compare NaN elements "
+                    "where Python identity short-circuiting differs from IEEE-754 `==`.",
+                    node,
+                    "Prove float elements are non-NaN (e.g. `@requires(lambda x: not math.isnan(x))`).",
+                )
+                return None
             eqs = [
                 single_compare(
                     ast.Eq(), a, b, node, ctx, path_cond, branch_path, record_checks
@@ -2305,7 +2487,7 @@ def single_compare(
             all_eq = z3.And(*eqs) if eqs else z3.BoolVal(True)
             return all_eq if isinstance(op, ast.Eq) else z3.Not(all_eq)
 
-    # Empty list / list equality (using IEEE-754 `fpEQ` for `list[float]`!)
+    # Empty list / list equality (guarded against NaN identity short-circuiting for `list[float]`)
     if isinstance(op, (ast.Eq, ast.NotEq)):
         is_eq_op = isinstance(op, ast.Eq)
         if isinstance(lt, EmptyListType) and isinstance(rt, EmptyListType):
@@ -2319,6 +2501,17 @@ def single_compare(
         if isinstance(lt, ListType) and isinstance(rt, ListType) and lt == rt:
             if lsv.val is rsv.val and lsv.length is rsv.length:
                 return z3.BoolVal(True) if is_eq_op else z3.BoolVal(False)
+            if isinstance(lt.elem, FloatType) and may_trigger_nan_identity(
+                nan_identity_conflict(lsv, rsv, ctx), path_cond, ctx
+            ):
+                ctx.add_unsupported(
+                    ReasonCode.UNSUPPORTED_CONSTRUCT,
+                    f"Float list comparison `{ast.unparse(node)}` may compare NaN elements "
+                    "where Python identity short-circuiting differs from IEEE-754 `==`.",
+                    node,
+                    "Prove float elements are non-NaN (e.g. `@requires(lambda x: not math.isnan(x))`).",
+                )
+                return None
             i = z3.Int(ctx.fresh_name("eq_i"))
             all_eq = z3.And(
                 lsv.length == rsv.length,

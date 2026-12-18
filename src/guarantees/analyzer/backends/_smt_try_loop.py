@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import ast
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any
+from dataclasses import replace
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from guarantees.analyzer.backends.smt_expr import (
     EncodeContext,
@@ -42,6 +43,7 @@ from guarantees.analyzer.ir import (
     TryIR,
     TupleType,
     UnknownType,
+    collect_free_reads,
 )
 from guarantees.analyzer.lowering import collect_modified_vars
 from guarantees.analyzer.parser import ParsedFunction, ParsedModule
@@ -165,13 +167,22 @@ def _havoc_symval(ctx: EncodeContext, prefix: str, orig: SymVal) -> SymVal | Non
     )
 
 
-def _loop_modified_vars(
+class _ModifiedTargetExit(NamedTuple):
+    """Result of resolving a loop target variable modified inside a ``for`` body."""
+
+    symval: SymVal | None
+    sound: bool
+
+
+def _loop_body_modified_vars(
     runner: _SymRunner,
     cfg: SSACFG,
     loop: LoopIR,
     env: Mapping[str, SymVal],
+    *,
+    extra_local_names: frozenset[str] = frozenset(),
 ) -> frozenset[str]:
-    """Compute modified variable names using alias origins and callee mutation summaries."""
+    """Compute variable names modified inside ``loop.stmt.body`` (excluding the loop header target)."""
     suffix = cfg.rename_suffix
     raw_alias_map: dict[str, set[str]] = {}
     for vname, sv in env.items():
@@ -222,17 +233,153 @@ def _loop_modified_vars(
         alias_map=raw_alias_map,
         callee_mutates_arg=_callee_mutates,
     )
-    out = set(loop.modified_vars)
+    out: set[str] = set()
     for rname in raw_mod:
         if suffix:
             suff = f"{rname}{suffix}"
-            if suff in env or suff in cfg.local_names:
+            if suff in env or suff in cfg.local_names or suff in extra_local_names:
                 out.add(suff)
             else:
                 out.add(rname)
         else:
             out.add(rname)
     return frozenset(out)
+
+
+def _loop_modified_vars(
+    runner: _SymRunner,
+    cfg: SSACFG,
+    loop: LoopIR,
+    env: Mapping[str, SymVal],
+) -> frozenset[str]:
+    """Compute modified variable names using alias origins and callee mutation summaries."""
+    return loop.modified_vars | _loop_body_modified_vars(runner, cfg, loop, env)
+
+
+def _resolve_modified_for_target_exit(
+    runner: _SymRunner,
+    tname: str,
+    default_sv: SymVal,
+    b_out: list[_PathState],
+    loc: SourceLocation,
+) -> _ModifiedTargetExit:
+    """Havoc a ``for`` target modified in the loop body, preserving its static type only when sound."""
+    z3 = require_z3()
+    reachable_back = [
+        bs
+        for bs in b_out
+        if bs.status in ("normal", "continue") and _check_path_sat(runner, bs.path_cond)
+    ]
+    if not reachable_back:
+        fresh = _havoc_symval(runner.ctx, f"for_exit_{tname}", default_sv)
+        if fresh is None:
+            runner.hints.append(
+                Hint(
+                    code=ReasonCode.UNSUPPORTED_CONSTRUCT,
+                    message=f"Cannot havoc modified loop target `{tname}` on line {loc.line}.",
+                    location=loc,
+                    suggestion=f"Avoid reassigning loop variable `{tname}` or keep an SMT-encodable type.",
+                )
+            )
+            return _ModifiedTargetExit(None, False)
+        return _ModifiedTargetExit(fresh, True)
+
+    for bs in reachable_back:
+        if tname not in bs.env:
+            runner.hints.append(
+                Hint(
+                    code=ReasonCode.UNSUPPORTED_CONSTRUCT,
+                    message=f"Loop body on line {loc.line} deletes loop target variable `{tname}`.",
+                    location=loc,
+                    suggestion=f"Avoid deleting `{tname}` inside a `for` loop.",
+                )
+            )
+            return _ModifiedTargetExit(None, False)
+
+    svals = [bs.env[tname] for bs in reachable_back]
+    types = [flatten_optional_type(sv.typ) for sv in svals]
+    merged_origins = frozenset().union(*(collect_symval_origins(sv) for sv in svals))
+    first_t = types[0]
+    if all(t == first_t for t in types[1:]):
+        rep = replace(svals[0], alias_origins=merged_origins)
+        fresh = _havoc_symval(runner.ctx, f"for_exit_{tname}", rep)
+        if fresh is None:
+            runner.hints.append(
+                Hint(
+                    code=ReasonCode.UNSUPPORTED_CONSTRUCT,
+                    message=f"Cannot havoc modified loop target `{tname}` on line {loc.line}.",
+                    location=loc,
+                    suggestion=f"Use an SMT-encodable static type for `{tname}`.",
+                )
+            )
+            return _ModifiedTargetExit(None, False)
+        return _ModifiedTargetExit(fresh, True)
+
+    # Sound widening to Optional[T] when branches assign T and None.
+    non_none = [
+        (sv, t)
+        for sv, t in zip(svals, types, strict=True)
+        if not isinstance(t, NoneType)
+    ]
+    if non_none:
+        inners = [
+            unwrap_opt(sv) if isinstance(t, OptionalType) else sv
+            for sv, t in non_none
+        ]
+        inner_types = [flatten_optional_type(sv.typ) for sv in inners]
+        if all(it == inner_types[0] for it in inner_types[1:]):
+            inner_rep = inners[0]
+            opt_rep = SymVal(
+                typ=OptionalType(inner_types[0]),
+                val=inner_rep.val,
+                length=inner_rep.length,
+                has_key=inner_rep.has_key,
+                is_none=z3.BoolVal(False),
+                tuple_elems=inner_rep.tuple_elems,
+                alias_origins=merged_origins,
+            )
+            fresh = _havoc_symval(runner.ctx, f"for_exit_{tname}", opt_rep)
+            if fresh is not None:
+                return _ModifiedTargetExit(fresh, True)
+
+    runner.hints.append(
+        Hint(
+            code=ReasonCode.UNSUPPORTED_CONSTRUCT,
+            message=f"Loop target variable `{tname}` changes static type inside loop on line {loc.line}.",
+            location=loc,
+            suggestion=f"Keep `{tname}` at a single static type across loop iterations.",
+        )
+    )
+    return _ModifiedTargetExit(None, False)
+
+
+def _check_seq_exit_invariant(
+    runner: _SymRunner,
+    inv_expr: ast.expr,
+    b_out: list[_PathState],
+    idx: Any,
+    seq_len: Any,
+) -> bool:
+    """Return True iff ``inv_expr`` holds on every normal/continue state exiting the final iteration."""
+    z3 = require_z3()
+    for bs in b_out:
+        if bs.status not in ("normal", "continue"):
+            continue
+        last_cond = conjoin(bs.path_cond, idx + 1 == seq_len)
+        sv_last = encode_expr(
+            inv_expr, dict(bs.env), runner.ctx, last_cond, record_checks=False
+        )
+        if sv_last is None or (b_last := truthy_bool(sv_last)) is None:
+            return False
+        s_exit = make_solver(runner.timeout_ms)
+        for ax in runner.ctx.axioms:
+            s_exit.add(ax)
+        s_exit.add(last_cond)
+        s_exit.add(z3.Not(b_last))
+        v_exit, _, _ = safe_solver_check(s_exit, z3)
+        if v_exit != z3.unsat:
+            return False
+    return True
 
 
 def _check_path_sat(runner: _SymRunner, path_cond: Any) -> bool:
@@ -1601,7 +1748,11 @@ def _exec_for_range(
 
     # Inductive verification mode
     runner.used_induction = True
-    mod_vars = _loop_modified_vars(runner, cfg, loop, work_env)
+    body_mod_vars = _loop_body_modified_vars(
+        runner, cfg, loop, work_env, extra_local_names=frozenset({tname})
+    )
+    mod_vars = loop.modified_vars | body_mod_vars
+    target_modified_in_body = tname in body_mod_vars
     anns = runner.fn.loop_annotations.get(loop.node_id)
     inv_meta = anns.invariants if anns is not None else ()
 
@@ -1784,8 +1935,18 @@ def _exec_for_range(
         z3.And(ivar_exit >= hi, ivar_exit < hi + step, ivar_exit >= lo + step),
         z3.And(step < 0, ivar_exit <= hi, ivar_exit > hi + step, ivar_exit <= lo + step),
     )
-    # Create fresh exit havoc symbols independent of body's `havoc_env` when no invariants collide.
-    exit_havoc_env[tname] = SymVal(INT_T, ivar_exit - step)
+    # Bind exit loop target to `ivar_exit - step` only when the loop body never modifies it;
+    # otherwise CPython retains the body's last assignment on exit, so havoc soundly.
+    if target_modified_in_body:
+        exit_target = _resolve_modified_for_target_exit(
+            runner, tname, havoc_env[tname], b_out, loc
+        )
+        if exit_target.sound and exit_target.symval is not None:
+            exit_havoc_env[tname] = exit_target.symval
+        else:
+            exit_havoc_env.pop(tname, None)
+    else:
+        exit_havoc_env[tname] = SymVal(INT_T, ivar_exit - step)
     normal_exits: list[_PathState] = [
         _PathState(
             path_cond=conjoin(cur_path, z3.Not(non_empty)),
@@ -1941,7 +2102,11 @@ def _exec_for_seq(
 
     # Inductive mode for `for x in seq:`
     runner.used_induction = True
-    mod_vars = _loop_modified_vars(runner, cfg, loop, entry_st.env)
+    body_mod_vars = _loop_body_modified_vars(
+        runner, cfg, loop, entry_st.env, extra_local_names=frozenset({tname})
+    )
+    mod_vars = loop.modified_vars | body_mod_vars
+    target_modified_in_body = tname in body_mod_vars
     anns = runner.fn.loop_annotations.get(loop.node_id)
     inv_meta = anns.invariants if anns is not None else ()
 
@@ -1974,6 +2139,7 @@ def _exec_for_seq(
                     seq_mutated = True
                     break
 
+    non_empty = seq_len > 0
     idx = z3.Int(runner.ctx.fresh_name("seq_idx"))
     if seq_mutated:
         assert isinstance(seq_sv.typ, ListType)
@@ -1986,13 +2152,19 @@ def _exec_for_seq(
         iter_guard = z3.And(idx >= 0, idx < seq_len)
 
     havoc_env[tname] = elem_sv
+    inv_refs_target = [
+        tname in collect_free_reads(inv_expr) for inv_expr in loop.invariants
+    ]
+    k_parts: list[Any] = []
     inv_k = z3.BoolVal(True)
     if loop.invariants:
+        init_env = {**entry_st.env, tname: _seq_elem_at(seq_sv, z3.IntVal(0))}
+        init_cond = conjoin(entry_st.path_cond, non_empty)
         for idx_i, inv_expr in enumerate(loop.invariants):
             inv_loc = inv_meta[idx_i].location if idx_i < len(inv_meta) else loc
             inv_raw = inv_meta[idx_i].raw_expr if idx_i < len(inv_meta) else ast.unparse(inv_expr)
             sv_init = encode_expr(
-                inv_expr, dict(entry_st.env), runner.ctx, entry_st.path_cond, record_checks=False
+                inv_expr, dict(init_env), runner.ctx, init_cond, record_checks=False
             )
             if sv_init is None or (bi := truthy_bool(sv_init)) is None:
                 runner.hints.append(
@@ -2007,7 +2179,7 @@ def _exec_for_seq(
             s0 = make_solver(runner.timeout_ms)
             for ax in runner.ctx.axioms:
                 s0.add(ax)
-            s0.add(entry_st.path_cond)
+            s0.add(init_cond)
             s0.add(z3.Not(bi))
             v0, unk_rc0, unk_msg0 = safe_solver_check(s0, z3)
             if v0 == z3.sat:
@@ -2028,7 +2200,6 @@ def _exec_for_seq(
                         suggestion="Simplify the loop invariant.",
                     )
                 )
-        k_parts: list[Any] = []
         for idx_i, inv_expr in enumerate(loop.invariants):
             inv_loc = inv_meta[idx_i].location if idx_i < len(inv_meta) else loc
             inv_raw = inv_meta[idx_i].raw_expr if idx_i < len(inv_meta) else ast.unparse(inv_expr)
@@ -2046,7 +2217,6 @@ def _exec_for_seq(
             k_parts.append(bk)
         inv_k = z3.And(*k_parts) if k_parts else z3.BoolVal(True)
 
-    non_empty = seq_len > 0
     prev_ind = runner.ctx.from_inductive_loop
     runner.ctx.from_inductive_loop = True
     try:
@@ -2080,21 +2250,46 @@ def _exec_for_seq(
                 for idx_i, inv_expr in enumerate(loop.invariants):
                     inv_loc = inv_meta[idx_i].location if idx_i < len(inv_meta) else loc
                     inv_raw = inv_meta[idx_i].raw_expr if idx_i < len(inv_meta) else ast.unparse(inv_expr)
-                    svn = encode_expr(inv_expr, dict(bs.env), runner.ctx, bs.path_cond, record_checks=False)
+                    if inv_refs_target[idx_i]:
+                        if seq_mutated:
+                            assert isinstance(seq_sv.typ, ListType)
+                            next_elem = runner.ctx.fresh_sym(
+                                runner.ctx.fresh_name(f"iter_next_{tname}"),
+                                seq_sv.typ.elem,
+                            )
+                            if next_elem is None:
+                                runner.hints.append(
+                                    Hint(
+                                        code=ReasonCode.UNSUPPORTED_CONSTRUCT,
+                                        message=f"Could not havoc next element for `{inv_raw}` on mutated sequence.",
+                                        location=inv_loc,
+                                        suggestion="Avoid referencing the loop target in invariants of a mutated sequence.",
+                                    )
+                                )
+                                continue
+                            pres_env = {**bs.env, tname: next_elem}
+                            pres_cond = bs.path_cond
+                        else:
+                            pres_env = {**bs.env, tname: _seq_elem_at(seq_sv, idx + 1)}
+                            pres_cond = conjoin(bs.path_cond, idx + 1 < seq_len)
+                    else:
+                        pres_env = dict(bs.env)
+                        pres_cond = bs.path_cond
+                    svn = encode_expr(inv_expr, pres_env, runner.ctx, pres_cond, record_checks=False)
                     if svn is None or (bn := truthy_bool(svn)) is None:
                         runner.hints.append(
                             Hint(
                                 code=ReasonCode.UNSUPPORTED_CONSTRUCT,
                                 message=f"Could not encode post-step invariant `{inv_raw}`.",
                                 location=inv_loc,
-                                suggestion="Simplify the loop invariant.",
+                                suggestion="Ensure loop invariant variables retain encodable types.",
                             )
                         )
                         continue
                     s1 = make_solver(runner.timeout_ms)
                     for ax in runner.ctx.axioms:
                         s1.add(ax)
-                    s1.add(bs.path_cond)
+                    s1.add(pres_cond)
                     s1.add(z3.Not(bn))
                     v1, unk_rc1, unk_msg1 = safe_solver_check(s1, z3)
                     if v1 == z3.sat:
@@ -2117,8 +2312,43 @@ def _exec_for_seq(
                         )
 
     exit_env = dict(havoc_env)
-    if not seq_mutated:
+    if target_modified_in_body:
+        exit_target = _resolve_modified_for_target_exit(
+            runner, tname, elem_sv, b_out, loc
+        )
+        if exit_target.sound and exit_target.symval is not None:
+            exit_env[tname] = exit_target.symval
+        else:
+            exit_env.pop(tname, None)
+    elif not seq_mutated:
         exit_env[tname] = _seq_elem_at(seq_sv, seq_len - 1)
+    else:
+        assert isinstance(seq_sv.typ, ListType)
+        exit_elem = runner.ctx.fresh_sym(
+            runner.ctx.fresh_name(f"for_exit_{tname}"), seq_sv.typ.elem
+        )
+        if exit_elem is None:
+            exit_env.pop(tname, None)
+        else:
+            exit_env[tname] = exit_elem
+
+    exit_inv_parts: list[Any] = []
+    for idx_i, inv_expr in enumerate(loop.invariants):
+        if not inv_refs_target[idx_i]:
+            exit_inv_parts.append(k_parts[idx_i])
+        elif (
+            not seq_mutated
+            and tname in exit_env
+            and not runner.path_limit_exceeded
+            and _check_seq_exit_invariant(runner, inv_expr, b_out, idx, seq_len)
+        ):
+            sv_e = encode_expr(
+                inv_expr, dict(exit_env), runner.ctx, entry_st.path_cond, record_checks=False
+            )
+            if sv_e is not None and (be := truthy_bool(sv_e)) is not None:
+                exit_inv_parts.append(be)
+    inv_exit = z3.And(*exit_inv_parts) if exit_inv_parts else z3.BoolVal(True)
+
     normal_exits: list[_PathState] = [
         _PathState(
             path_cond=conjoin(entry_st.path_cond, seq_len == 0),
@@ -2129,7 +2359,7 @@ def _exec_for_seq(
             from_inductive_loop=entry_st.from_inductive_loop,
         ),
         _PathState(
-            path_cond=conjoin(entry_st.path_cond, z3.And(non_empty, inv_k)),
+            path_cond=conjoin(entry_st.path_cond, z3.And(non_empty, inv_exit)),
             env=exit_env,
             branch_path=(*entry_st.branch_path, f"for@L{loc.line}[exit]"),
             exc_stack=entry_st.exc_stack,

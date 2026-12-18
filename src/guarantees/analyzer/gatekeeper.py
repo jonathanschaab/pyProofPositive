@@ -169,7 +169,7 @@ def _check_header_expressions(
     # Check non-guarantee wrapping decorators (unknown wrappers can arbitrarily change semantics).
     for dec in fn.node.decorator_list:
         if scope.resolve_decorator(dec, parent_scope_id) is not None:
-            _check_expr_for_shadow_or_exec(dec, parent_scope_id, scope, filename, hints, check_calls=False)
+            _check_expr_for_shadow_or_exec(dec, parent_scope_id, scope, filename, hints)
             continue
         target = dec.func if isinstance(dec, ast.Call) else dec
         ref = scope.resolve_call(target, parent_scope_id)
@@ -198,7 +198,7 @@ def _check_header_expressions(
 
     # Check default argument expressions for eval/exec/reflection/shadowing.
     for default in (*fn.node.args.defaults, *(d for d in fn.node.args.kw_defaults if d is not None)):
-        _check_expr_for_shadow_or_exec(default, parent_scope_id, scope, filename, hints, check_calls=True)
+        _check_expr_for_shadow_or_exec(default, parent_scope_id, scope, filename, hints)
 
 
 _MAX_FORWARD_REF_DEPTH = 8
@@ -302,7 +302,7 @@ def _check_annotation_shadowing(
                 )
             for meta in elts[1:]:
                 _check_expr_for_shadow_or_exec(
-                    meta, scope_id, scope, filename, hints, check_calls=True
+                    meta, scope_id, scope, filename, hints
                 )
             return
         _check_annotation_shadowing(
@@ -322,8 +322,6 @@ def _check_expr_for_shadow_or_exec(
     scope: ModuleScope,
     filename: str,
     hints: list[Hint],
-    *,
-    check_calls: bool,
 ) -> None:
     for node in ast.walk(expr):
         if isinstance(node, ast.Attribute) and node.attr in _REFLECTION_DUNDER_ATTRS:
@@ -349,7 +347,7 @@ def _check_expr_for_shadow_or_exec(
                         suggestion=f"Rename the local/module symbol `{node.id}` so builtin semantics stay unambiguous.",
                     )
                 )
-        if check_calls and isinstance(node, ast.Call):
+        if isinstance(node, ast.Call):
             ref = scope.resolve_call(node.func, scope_id)
             _check_dynamic_builtin_call(node, ref, filename, hints)
 
@@ -820,8 +818,7 @@ def _always_raises(stmts: list[ast.stmt]) -> bool:
             if _contains_return(stmt.body) or _contains_return(stmt.orelse):
                 return False
         elif isinstance(stmt, (ast.With, ast.AsyncWith)):
-            if _always_raises(stmt.body):
-                return True
+            # A context manager's __exit__/__aexit__ can suppress exceptions raised inside the body.
             if _contains_early_exit(stmt.body):
                 return False
         elif isinstance(stmt, ast.Try):

@@ -79,6 +79,7 @@ from guarantees.analyzer.ir import (
 from guarantees.analyzer.lowering import (
     MUTATING_CONTAINER_METHODS,
     collect_modified_vars,
+    is_unbound_container_call,
     lower_to_ssa,
 )
 from guarantees.analyzer.parser import (
@@ -100,7 +101,6 @@ from guarantees.analyzer.scope import collect_pattern_names, collect_target_name
 from guarantees.analyzer.stubs import StubRegistry
 from guarantees.specs import GuaranteeKind
 
-_BUILTIN_MUTABLE_TYPE_NAMES: frozenset[str] = frozenset({"list", "dict", "set", "bytearray"})
 _TYPE_ALIAS_NODE: type[ast.AST] | None = getattr(ast, "TypeAlias", None)
 _SNAPSHOT_ITER_BUILTINS: frozenset[str] = frozenset(
     {
@@ -204,37 +204,21 @@ def root_name(node: ast.AST) -> str | None:
     return cur.id if isinstance(cur, ast.Name) else None
 
 
-def is_unbound_container_call(call: ast.Call, mod: ParsedModule | None, scope_id: int | None) -> bool:
-    """Return True for unbound container method calls such as ``list.append(arr, x)``."""
-    if not isinstance(call.func, ast.Attribute):
-        return False
-    val = call.func.value
-    if mod is not None and mod.scope is not None and scope_id is not None and scope_id in mod.scope.scopes:
-        if isinstance(val, ast.Name):
-            vref = mod.scope.resolve_name(val.id, scope_id)
-            if vref.is_shadowed_builtin:
-                return False
-            if vref.kind == "builtin" and vref.canonical in {
-                f"builtins.{t}" for t in _BUILTIN_MUTABLE_TYPE_NAMES
-            }:
-                return True
-        if (
-            isinstance(val, ast.Attribute)
-            and isinstance(val.value, ast.Name)
-            and val.attr in _BUILTIN_MUTABLE_TYPE_NAMES
-        ):
-            mref = mod.scope.resolve_name(val.value.id, scope_id)
-            if mref.kind == "import" and mref.canonical == "builtins":
-                return True
-        return False
-    if isinstance(val, ast.Name) and val.id in _BUILTIN_MUTABLE_TYPE_NAMES:
-        return True
-    return (
-        isinstance(val, ast.Attribute)
-        and isinstance(val.value, ast.Name)
-        and val.value.id == "builtins"
-        and val.attr in _BUILTIN_MUTABLE_TYPE_NAMES
-    )
+def _loop_modified_stmts(
+    stmt: ast.While | ast.For | ast.AsyncFor,
+    *,
+    include_orelse: bool = False,
+) -> list[ast.stmt]:
+    """Return all statements (including header test/iter expressions) that may modify vars in ``stmt``."""
+    out: list[ast.stmt] = list(stmt.body)
+    if isinstance(stmt, ast.While):
+        out.append(ast.Expr(value=stmt.test))
+    else:
+        out.append(ast.Expr(value=stmt.iter))
+        out.append(ast.Expr(value=stmt.target))
+    if include_orelse and stmt.orelse:
+        out.extend(stmt.orelse)
+    return out
 
 
 def iter_body_nodes(stmts: Sequence[ast.stmt]) -> list[ast.AST]:
@@ -697,7 +681,13 @@ def havoc_loop_env(
         include_syntactic=include_syntactic_aliases,
     )
     callee_mut = make_callee_mutates_fn(fn, mod, callgraph, stubs)
-    mod_vars = collect_modified_vars(stmts, alias_map=alias_map, callee_mutates_arg=callee_mut)
+    mod_vars = collect_modified_vars(
+        stmts,
+        alias_map=alias_map,
+        callee_mutates_arg=callee_mut,
+        mod=mod,
+        scope_id=id(fn.node),
+    )
     havoc_env = dict(entry_env)
     for vname in sorted(mod_vars):
         if vname in havoc_env:
@@ -944,7 +934,7 @@ def infer_loop_entry_states(
         if lp is not None and lp.node_id != target_loop.node_id:
             if bb_id in enclosing_loops and lp.node_id not in entered:
                 h_env, _ = havoc_loop_env(
-                    stmts=lp.stmt.body,
+                    stmts=_loop_modified_stmts(lp.stmt),
                     entry_env=env,
                     ctx=ctx,
                     fn=fn,
@@ -989,7 +979,7 @@ def infer_loop_entry_states(
 
             if bb_id in enclosing_orelse and lp.node_id not in entered:
                 h_env, _ = havoc_loop_env(
-                    stmts=lp.stmt.body,
+                    stmts=_loop_modified_stmts(lp.stmt),
                     entry_env=env,
                     ctx=ctx,
                     fn=fn,
@@ -1006,8 +996,8 @@ def infer_loop_entry_states(
                 # Hit back-edge of an already-entered enclosing loop; stop descending.
                 continue
 
-            # Preceding sibling loop: conservatively havoc all vars modified in body + orelse.
-            sib_stmts = [*lp.stmt.body, *lp.stmt.orelse]
+            # Preceding sibling loop: conservatively havoc all vars modified in header + body + orelse.
+            sib_stmts = _loop_modified_stmts(lp.stmt, include_orelse=True)
             h_env, _ = havoc_loop_env(
                 stmts=sib_stmts,
                 entry_env=env,
@@ -2755,9 +2745,11 @@ def verify_while_termination(
                     continue
                 alias_map = build_alias_map(es.env, fn.node.body, include_syntactic=True)
                 mod_vars = collect_modified_vars(
-                    loop.body,
+                    _loop_modified_stmts(loop),
                     alias_map=alias_map,
                     callee_mutates_arg=make_callee_mutates_fn(fn, mod, callgraph, stubs),
+                    mod=mod,
+                    scope_id=id(fn.node),
                 )
                 if test_vars and not (test_vars & mod_vars):
                     tsv, t_err = encode_expr_checked(loop.test, es.env, ctx, es.path_cond)
@@ -2801,7 +2793,7 @@ def verify_while_termination(
 
     for es in entry_states:
         havoc_env, _ = havoc_loop_env(
-            stmts=loop.body,
+            stmts=_loop_modified_stmts(loop),
             entry_env=es.env,
             ctx=ctx,
             fn=fn,

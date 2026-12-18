@@ -1564,6 +1564,22 @@ def _eval_dot(
             )
         )
         return ()
+    if lib_prefix == "" and (len(base) != 1 or len(rs) != 1):
+        ctx.hints.append(
+            Hint(
+                code=ReasonCode.UNSUPPORTED_CONSTRUCT,
+                message=(
+                    f"Ambiguous method `.dot()` on ranks ({len(base)}, {len(rs)}) in "
+                    f"`{ast.unparse(expr)}` (NumPy N-D contraction vs PyTorch 1-D-only `Tensor.dot`)."
+                ),
+                location=loc,
+                suggestion=(
+                    "Use `np.dot(a, b)` for NumPy N-D contraction, `torch.dot(a, b)` for "
+                    "1-D PyTorch inner products, or `a @ b` for matrix multiplication."
+                ),
+            )
+        )
+        return None
     # Exact NumPy `dot` semantics (distinct from batched broadcast `matmul` for rank >= 3!).
     if len(base) == 0 or len(rs) == 0:
         return _broadcast_shapes(base, rs, loc, ctx)

@@ -5,10 +5,23 @@ from __future__ import annotations
 import ast
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, NamedTuple
 
 from guarantees.analyzer.backends._smt_try_loop import safe_solver_check
-from guarantees.analyzer.backends.complexity import _max_same_path_rec_calls
+from guarantees.analyzer.backends.complexity import (
+    _IMMUTABLE_SEQ_KINDS,
+    _NUMERIC_KINDS,
+    _SEQ_KINDS,
+    _bind_target_static_types,
+    _infer_expr_kind,
+    _infer_expr_static_type,
+    _initial_var_static_types,
+    _is_concrete_static_type,
+    _iterable_elem_static_type,
+    _kind_from_raw_str,
+    _kind_from_type,
+    _max_same_path_rec_calls,
+)
 from guarantees.analyzer.backends.smt_expr import (
     EncodeContext,
     SymVal,
@@ -57,6 +70,7 @@ from guarantees.analyzer.cost_model import (
 )
 from guarantees.analyzer.exceptions_hierarchy import BUILTIN_EXCEPTION_NAMES, normalize_exc_name
 from guarantees.analyzer.ir import (
+    FLOAT_T,
     INT_T,
     AssignInstr,
     AugAssignInstr,
@@ -212,8 +226,13 @@ _ZERO_ALLOC_CALLS: frozenset[str] = frozenset(
         "time.perf_counter",
     }
 )
-_SEQ_KINDS: frozenset[str] = frozenset({"list", "tuple", "str", "bytes", "bytearray"})
-_IMMUTABLE_SEQ_KINDS: frozenset[str] = frozenset({"tuple", "str", "bytes"})
+class _SeqAllocUnit(NamedTuple):
+    """Per-sequence header and element byte weights (upper and lower)."""
+
+    up_hdr: int
+    up_item: int
+    lo_hdr: int
+    lo_item: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -339,9 +358,16 @@ class _MemState:
     lengths: dict[str, Any]  # var_name -> Z3 Int length (even when array value isn't encoded)
     types: dict[str, str]  # var_name -> kind string ("int"|"float"|"bool"|"str"|"bytes"|"bytearray"|"list"|"dict"|"set"|"tuple"|...)
     compact_dicts: set[str] = field(default_factory=set)
+    static_types: dict[str, StaticType] = field(default_factory=dict)
 
     def copy(self) -> _MemState:
-        return _MemState(dict(self.env), dict(self.lengths), dict(self.types), set(self.compact_dicts))
+        return _MemState(
+            dict(self.env),
+            dict(self.lengths),
+            dict(self.types),
+            set(self.compact_dicts),
+            dict(self.static_types),
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -705,12 +731,15 @@ def _init_mem_state(
 ) -> _MemState:
     lengths: dict[str, Any] = {}
     types: dict[str, str] = {}
+    static_types = _initial_var_static_types(fn, mod, cfg)
     for pname, sv in param_syms.items():
         if sv.length is not None:
             lengths[pname] = sv.length
         k = _kind_from_static_type(sv.typ)
         if k is not None:
             types[pname] = k
+        if pname not in static_types and _is_concrete_static_type(sv.typ):
+            static_types[pname] = flatten_optional_type(sv.typ)
     for pname, pt in cfg.param_types.items():
         if pname not in types and (k := _kind_from_static_type(pt)) is not None:
             types[pname] = k
@@ -722,59 +751,15 @@ def _init_mem_state(
         for nm, raw in fn_sc.var_types.items():
             if nm not in types and (k := _kind_from_raw(raw)) is not None:
                 types[nm] = k
-    return _MemState(dict(param_syms), lengths, types)
+    return _MemState(dict(param_syms), lengths, types, static_types=static_types)
 
 
 def _kind_from_static_type(typ: StaticType) -> str | None:
-    flat = flatten_optional_type(typ)
-    if isinstance(flat, (ListType, EmptyListType)):
-        return "list"
-    if isinstance(flat, (DictType, EmptyDictType)):
-        return "dict"
-    if isinstance(flat, SetType):
-        return "set"
-    if isinstance(flat, FrozenSetType):
-        return "frozenset"
-    if isinstance(flat, TupleType):
-        return "tuple"
-    if isinstance(flat, StrType):
-        return "str"
-    if isinstance(flat, BytesType):
-        return "bytes"
-    if isinstance(flat, IntType):
-        return "int"
-    if isinstance(flat, FloatType):
-        return "float"
-    if isinstance(flat, BoolType):
-        return "bool"
-    if isinstance(flat, NoneType):
-        return "none"
-    return None
+    return _kind_from_type(typ)
 
 
 def _kind_from_raw(raw: str | None) -> str | None:
-    if not raw or raw == "<ambiguous>":
-        return None
-    base = raw.split("[", 1)[0].strip().split(".")[-1]
-    return {
-        "list": "list",
-        "List": "list",
-        "bytearray": "bytearray",
-        "dict": "dict",
-        "Dict": "dict",
-        "set": "set",
-        "Set": "set",
-        "frozenset": "frozenset",
-        "FrozenSet": "frozenset",
-        "tuple": "tuple",
-        "Tuple": "tuple",
-        "str": "str",
-        "bytes": "bytes",
-        "int": "int",
-        "float": "float",
-        "bool": "bool",
-        "None": "none",
-    }.get(base)
+    return _kind_from_raw_str(raw)
 
 
 def _compute_function_total_alloc(
@@ -1396,11 +1381,16 @@ def _stmts_alloc_impl(
                 cur.compact_dicts.add(tgt.id)
             else:
                 cur.compact_dicts.discard(tgt.id)
-            rk = _infer_kind(rhs, cur, mod, fn_sid)
+            rk = _infer_kind(rhs, cur, mod, fn_sid, callgraph=callgraph, stubs=stubs)
+            rst = _infer_static_type(rhs, cur, mod, fn_sid, callgraph=callgraph, stubs=stubs)
             if rk is not None:
                 cur.types[tgt.id] = rk
             else:
                 cur.types.pop(tgt.id, None)
+            if rst is not None:
+                cur.static_types[tgt.id] = rst
+            else:
+                cur.static_types.pop(tgt.id, None)
             rlen = _expr_result_len_z3(rhs, cur, cur_pc, ctx, mod, fn_sid)
             unsup_b = len(ctx.unsupported)
             sv = encode_expr(rhs, cur.env, ctx, cur_pc, record_checks=False)
@@ -1436,9 +1426,16 @@ def _stmts_alloc_impl(
                         cur.compact_dicts.add(te.id)
                     else:
                         cur.compact_dicts.discard(te.id)
-                    rk = _infer_kind(re, snap, mod, fn_sid)
+                    rk = _infer_kind(re, snap, mod, fn_sid, callgraph=callgraph, stubs=stubs)
+                    rst = _infer_static_type(re, snap, mod, fn_sid, callgraph=callgraph, stubs=stubs)
                     if rk is not None:
                         cur.types[te.id] = rk
+                    else:
+                        cur.types.pop(te.id, None)
+                    if rst is not None:
+                        cur.static_types[te.id] = rst
+                    else:
+                        cur.static_types.pop(te.id, None)
                     rlen = _expr_result_len_z3(re, snap, cur_pc, ctx, mod, fn_sid)
                     unsup_b = len(ctx.unsupported)
                     sv = encode_expr(re, snap.env, ctx, cur_pc, record_checks=False)
@@ -1535,11 +1532,12 @@ def _stmts_alloc_impl(
                 up, lo = up + eb.upper, lo + eb.lower
                 _update_binding(stmt.target, stmt.value)
             if isinstance(stmt.target, ast.Name):
-                ak = _kind_from_static_type(
-                    parse_type_annotation(stmt.annotation, scope=mod.scope, scope_id=fn_sid)
-                )
+                ann_st = parse_type_annotation(stmt.annotation, scope=mod.scope, scope_id=fn_sid)
+                ak = _kind_from_static_type(ann_st)
                 if ak is not None:
                     cur.types[stmt.target.id] = ak
+                if _is_concrete_static_type(ann_st):
+                    cur.static_types[stmt.target.id] = flatten_optional_type(ann_st)
         elif isinstance(stmt, ast.AugAssign):
             tb = _target_alloc(stmt.target)
             eb = _ea(stmt.value)
@@ -1548,55 +1546,130 @@ def _stmts_alloc_impl(
             up, lo = up + tb.upper + eb.upper, lo + tb.lower + eb.lower
             if isinstance(stmt.target, ast.Name):
                 nm = stmt.target.id
-                tk = cur.types.get(nm) or _infer_kind(stmt.value, cur, mod, fn_sid)
-                if isinstance(stmt.op, ast.Add) and tk in _IMMUTABLE_SEQ_KINDS:
-                    ll = _var_len_z3(nm, cur)
-                    rl = _expr_result_len_z3(stmt.value, cur, cur_pc, ctx, mod, fn_sid)
-                    if ll is None or rl is None:
+                lk = cur.types.get(nm) or (
+                    _kind_from_static_type(cur.env[nm].typ) if nm in cur.env else None
+                )
+                rk = _infer_kind(stmt.value, cur, mod, fn_sid, callgraph=callgraph, stubs=stubs)
+                if isinstance(stmt.op, ast.Add):
+                    if lk in _NUMERIC_KINDS and rk in _NUMERIC_KINDS:
+                        synth = ast.BinOp(
+                            left=ast.Name(id=nm, ctx=ast.Load()), op=stmt.op, right=stmt.value
+                        )
+                        _update_binding(stmt.target, synth)
+                        if lk == "float" or rk == "float":
+                            cur.types[nm] = "float"
+                            cur.static_types[nm] = FLOAT_T
+                        else:
+                            cur.types[nm] = "int"
+                            cur.static_types[nm] = INT_T
+                    elif lk in _IMMUTABLE_SEQ_KINDS and rk in _SEQ_KINDS:
+                        ll = _var_len_z3(nm, cur)
+                        rl = _expr_result_len_z3(stmt.value, cur, cur_pc, ctx, mod, fn_sid)
+                        if ll is None or rl is None:
+                            hints.append(
+                                Hint(
+                                    code=ReasonCode.MEMORY_UNPROVEN,
+                                    message=f"Cannot bound `{nm} += ...` allocation on line {stmt.lineno}.",
+                                    location=SourceLocation.from_node(fn.filename, stmt),
+                                    suggestion="Ensure both concatenated sequences have statically known lengths.",
+                                )
+                            )
+                            return None
+                        unit = _seq_alloc_unit(lk, mem)
+                        new_len = ll + rl
+                        alloc_u = z3.IntVal(unit.up_hdr) + new_len * unit.up_item
+                        alloc_l = (
+                            rl * unit.lo_item
+                            if lk == "sequence"
+                            else z3.IntVal(unit.lo_hdr) + new_len * unit.lo_item
+                        )
+                        up, lo = up + alloc_u, lo + alloc_l
+                        cur.lengths[nm] = new_len
+                        cur.env.pop(nm, None)
+                    elif lk in ("list", "bytearray"):
+                        rl = _iter_len_z3(stmt.value, cur, cur_pc, ctx, mod, fn_sid)
+                        if rl is None:
+                            hints.append(
+                                Hint(
+                                    code=ReasonCode.MEMORY_UNPROVEN,
+                                    message=f"Cannot bound `{nm} += ...` extension on line {stmt.lineno}.",
+                                    location=SourceLocation.from_node(fn.filename, stmt),
+                                    suggestion="Extend lists only with statically sized iterables.",
+                                )
+                            )
+                            return None
+                        item_b = 1 if lk == "bytearray" else mem.list_append_slot_bytes
+                        up = up + rl * item_b + mem.list_append_overhead_bytes
+                        lo = lo + rl * (1 if lk == "bytearray" else mem.list_slot_bytes)
+                        ll = _var_len_z3(nm, cur)
+                        if ll is not None:
+                            cur.lengths[nm] = ll + rl
+                        else:
+                            cur.lengths.pop(nm, None)
+                        cur.env.pop(nm, None)
+                    else:
                         hints.append(
                             Hint(
                                 code=ReasonCode.MEMORY_UNPROVEN,
-                                message=f"Cannot bound `{nm} += ...` allocation on line {stmt.lineno}.",
+                                message=(
+                                    f"Cannot bound `{nm} += ...` allocation on line {stmt.lineno} "
+                                    f"with operand types `{lk or 'unknown'}` and `{rk or 'unknown'}`."
+                                ),
                                 location=SourceLocation.from_node(fn.filename, stmt),
-                                suggestion="Ensure both concatenated sequences have statically known lengths.",
+                                suggestion="Annotate operands as numeric scalars (`int`/`float`/`bool`) or sized sequences.",
                             )
                         )
                         return None
-                    hdr, item_b = _seq_alloc_unit(tk, mem)
-                    new_len = ll + rl
-                    alloc = z3.IntVal(hdr) + new_len * item_b
-                    up, lo = up + alloc, lo + alloc
-                    cur.lengths[nm] = new_len
-                    cur.env.pop(nm, None)
-                elif isinstance(stmt.op, ast.Add) and tk in ("list", "bytearray"):
-                    rl = _iter_len_z3(stmt.value, cur, cur_pc, ctx, mod, fn_sid)
-                    if rl is None:
-                        return None
-                    item_b = 1 if tk == "bytearray" else mem.list_append_slot_bytes
-                    up = up + rl * item_b + mem.list_append_overhead_bytes
-                    lo = lo + rl * (1 if tk == "bytearray" else mem.list_slot_bytes)
-                    ll = _var_len_z3(nm, cur)
-                    if ll is not None:
-                        cur.lengths[nm] = ll + rl
+                elif isinstance(stmt.op, ast.Mult):
+                    if lk in _NUMERIC_KINDS and rk in _NUMERIC_KINDS:
+                        synth = ast.BinOp(
+                            left=ast.Name(id=nm, ctx=ast.Load()), op=stmt.op, right=stmt.value
+                        )
+                        _update_binding(stmt.target, synth)
+                        if lk == "float" or rk == "float":
+                            cur.types[nm] = "float"
+                            cur.static_types[nm] = FLOAT_T
+                        else:
+                            cur.types[nm] = "int"
+                            cur.static_types[nm] = INT_T
+                    elif lk in _SEQ_KINDS and rk in ("int", "bool"):
+                        ll = _var_len_z3(nm, cur)
+                        rsv, r_err = encode_expr_checked(stmt.value, cur.env, ctx, cur_pc)
+                        if ll is None or rsv is None or r_err or not isinstance(rsv.typ, IntType):
+                            hints.append(
+                                Hint(
+                                    code=ReasonCode.MEMORY_UNPROVEN,
+                                    message=f"Cannot bound `{nm} *= ...` sequence repetition on line {stmt.lineno}.",
+                                    location=SourceLocation.from_node(fn.filename, stmt),
+                                    suggestion="Ensure both the sequence and repeat count have statically known sizes.",
+                                )
+                            )
+                            return None
+                        unit = _seq_alloc_unit(lk, mem)
+                        new_len = _nonneg(rsv.val) * ll
+                        alloc_u = z3.IntVal(unit.up_hdr) + new_len * unit.up_item
+                        alloc_l = z3.IntVal(unit.lo_hdr) + new_len * unit.lo_item
+                        up, lo = up + alloc_u, lo + alloc_l
+                        cur.lengths[nm] = new_len
+                        cur.env.pop(nm, None)
                     else:
-                        cur.lengths.pop(nm, None)
-                    cur.env.pop(nm, None)
-                elif isinstance(stmt.op, ast.Mult) and tk in _SEQ_KINDS:
-                    ll = _var_len_z3(nm, cur)
-                    rsv, r_err = encode_expr_checked(stmt.value, cur.env, ctx, cur_pc)
-                    if ll is None or rsv is None or r_err or not isinstance(rsv.typ, IntType):
+                        hints.append(
+                            Hint(
+                                code=ReasonCode.MEMORY_UNPROVEN,
+                                message=(
+                                    f"Cannot bound `{nm} *= ...` allocation on line {stmt.lineno} "
+                                    f"with operand types `{lk or 'unknown'}` and `{rk or 'unknown'}`."
+                                ),
+                                location=SourceLocation.from_node(fn.filename, stmt),
+                                suggestion="Annotate operands as numeric scalars (`int`/`float`/`bool`) or a sized sequence and integer.",
+                            )
+                        )
                         return None
-                    hdr, item_b = _seq_alloc_unit(tk, mem)
-                    new_len = _nonneg(rsv.val) * ll
-                    alloc = z3.IntVal(hdr) + new_len * item_b
-                    up, lo = up + alloc, lo + alloc
-                    cur.lengths[nm] = new_len
-                    cur.env.pop(nm, None)
-                elif isinstance(stmt.op, ast.BitOr) and tk in ("set", "dict"):
+                elif isinstance(stmt.op, ast.BitOr) and lk in ("set", "dict"):
                     rl = _iter_len_z3(stmt.value, cur, cur_pc, ctx, mod, fn_sid)
                     if rl is None:
                         return None
-                    eb_u = mem.set_entry_bytes if tk == "set" else mem.dict_entry_bytes
+                    eb_u = mem.set_entry_bytes if lk == "set" else mem.dict_entry_bytes
                     up = up + rl * eb_u
                     ll = _var_len_z3(nm, cur)
                     if ll is not None:
@@ -1608,6 +1681,23 @@ def _stmts_alloc_impl(
                     )
                     _update_binding(stmt.target, synth)
             else:
+                if isinstance(stmt.op, (ast.Add, ast.Mult)):
+                    lk = _infer_kind(stmt.target, cur, mod, fn_sid, callgraph=callgraph, stubs=stubs)
+                    rk = _infer_kind(stmt.value, cur, mod, fn_sid, callgraph=callgraph, stubs=stubs)
+                    if not (lk in _NUMERIC_KINDS and rk in _NUMERIC_KINDS):
+                        op_sym = "+=" if isinstance(stmt.op, ast.Add) else "*="
+                        hints.append(
+                            Hint(
+                                code=ReasonCode.MEMORY_UNPROVEN,
+                                message=(
+                                    f"Cannot bound `{ast.unparse(stmt.target)} {op_sym} ...` allocation on line {stmt.lineno} "
+                                    f"with operand types `{lk or 'unknown'}` and `{rk or 'unknown'}`."
+                                ),
+                                location=SourceLocation.from_node(fn.filename, stmt),
+                                suggestion="Restrict non-name `+=`/`*=` updates to provably numeric scalar elements.",
+                            )
+                        )
+                        return None
                 rn = root_name(stmt.target)
                 if rn is not None:
                     _havoc_mem_state(cur, {rn})
@@ -1676,6 +1766,7 @@ def _stmts_alloc_impl(
                     cur.env.pop(tgt.id, None)
                     cur.lengths.pop(tgt.id, None)
                     cur.types.pop(tgt.id, None)
+                    cur.static_types.pop(tgt.id, None)
                     cur.compact_dicts.discard(tgt.id)
         elif isinstance(stmt, ast.If):
             tb_alloc = _ea(stmt.test)
@@ -1779,19 +1870,35 @@ def _stmts_alloc_impl(
                     )
                 )
                 return None
-            # Constrain simple `for i in range(...)` target if helpful inside body.
+            # Constrain simple `for i in range(...)` target and bind element types inside body.
             body_pc = cur_pc
-            if isinstance(stmt.target, ast.Name):
-                loop_st.env.pop(stmt.target.id, None)
-                loop_st.lengths.pop(stmt.target.id, None)
-                if _is_range_node(stmt.iter, mod, fn_sid):
-                    loop_st.types[stmt.target.id] = "int"
-                    idx_v = z3.Int(ctx.fresh_name(f"fi_{stmt.target.id}"))
-                    loop_st.env[stmt.target.id] = SymVal(INT_T, idx_v)
-                    if len(stmt.iter.args) == 1:  # type: ignore[attr-defined]
-                        hv = _encode_int_z3(stmt.iter.args[0], cur.env, ctx, cur_pc)  # type: ignore[attr-defined]
-                        if hv is not None:
-                            body_pc = conjoin(body_pc, z3.And(idx_v >= 0, idx_v < hv))
+            is_rng = _is_range_node(stmt.iter, mod, fn_sid)
+            elem_st = (
+                INT_T
+                if is_rng
+                else _iterable_elem_static_type(
+                    stmt.iter,
+                    _effective_types(cur),
+                    _effective_static_types(cur),
+                    mod,
+                    fn_sid,
+                    callgraph=callgraph,
+                    stubs=stubs,
+                )
+            )
+            _bind_target_static_types(stmt.target, elem_st, loop_st.types, loop_st.static_types)
+            for tname, _ in collect_target_names(stmt.target):
+                loop_st.env.pop(tname, None)
+                loop_st.lengths.pop(tname, None)
+            if isinstance(stmt.target, ast.Name) and is_rng:
+                loop_st.types[stmt.target.id] = "int"
+                loop_st.static_types[stmt.target.id] = INT_T
+                idx_v = z3.Int(ctx.fresh_name(f"fi_{stmt.target.id}"))
+                loop_st.env[stmt.target.id] = SymVal(INT_T, idx_v)
+                if len(stmt.iter.args) == 1:  # type: ignore[attr-defined]
+                    hv = _encode_int_z3(stmt.iter.args[0], cur.env, ctx, cur_pc)  # type: ignore[attr-defined]
+                    if hv is not None:
+                        body_pc = conjoin(body_pc, z3.And(idx_v >= 0, idx_v < hv))
 
             tgt_b = _target_alloc(stmt.target)
             br = _sub(stmt.body, loop_st.copy(), body_pc)
@@ -2186,7 +2293,8 @@ def _merge_mem_states(
         lengths[k] = tl if tl is el else z3.If(cond, tl, el)
     types = {k: v for k, v in t_st.types.items() if e_st.types.get(k) == v}
     compact_dicts = t_st.compact_dicts & e_st.compact_dicts
-    return _MemState(env, lengths, types, compact_dicts)
+    static_types = {k: v for k, v in t_st.static_types.items() if e_st.static_types.get(k) == v}
+    return _MemState(env, lengths, types, compact_dicts, static_types)
 
 
 def _prepare_loop_mem_state(
@@ -2201,7 +2309,14 @@ def _prepare_loop_mem_state(
     stubs: StubRegistry,
     mem: MemoryModel,
 ) -> tuple[_MemState | None, Any]:
-    """Build worst-case container lengths inside a loop to account for quadratic concat growth."""
+    """Build worst-case container lengths inside a loop to account for nested/quadratic growth.
+
+    Walks ``body`` structurally so mutations inside nested ``for`` loops are multiplied by
+    every enclosing inner loop's iteration bound, failing closed (clearing length) whenever
+    an inner loop bound is unknown (e.g. nested ``while`` or unsized ``for``), a chunk
+    depends on loop-modified state, or a container is reassigned arbitrarily; rejects
+    multiplicative/self-doubling growth at any nesting depth.
+    """
     z3 = require_z3()
     fn_sid = id(fn.node)
     out = base.copy()
@@ -2211,77 +2326,221 @@ def _prepare_loop_mem_state(
         alias_map=build_alias_map(base.env, fn.node.body, include_syntactic=True),
         callee_mutates_arg=callee_mut,
     )
+    invariant_st = base.copy()
+    for nm in mv:
+        invariant_st.env.pop(nm, None)
+        invariant_st.lengths.pop(nm, None)
+
     chunk_lens: dict[str, Any | None] = {}
     bad_vars: set[str] = set()
+    reassigned_vars: set[str] = set()
 
-    def _add_chunk(nm: str, c: Any | None) -> None:
+    def _add_chunk(nm: str, c: Any | None, mult: Any | None) -> None:
         if nm in bad_vars:
             return
-        if c is None:
+        if c is None or mult is None:
             chunk_lens[nm] = None
             return
+        scaled = mult * c
         prev = chunk_lens.get(nm)
         if nm in chunk_lens and prev is None:
             return
-        chunk_lens[nm] = c if prev is None else prev + c
+        chunk_lens[nm] = scaled if prev is None else prev + scaled
 
-    for node in iter_body_nodes(body):
-        if isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
-            nm = node.target.id
-            kind = base.types.get(nm) or _infer_kind(node.value, base, mod, fn_sid)
-            if kind in _SEQ_KINDS or kind in ("set", "dict"):
-                if isinstance(node.op, ast.Mult) or nm in load_names(node.value):
-                    bad_vars.add(nm)
-                elif isinstance(node.op, (ast.Add, ast.BitOr)):
-                    cl = _expr_result_len_z3(node.value, base, path_cond, ctx, mod, fn_sid)
-                    _add_chunk(nm, cl)
-                    if kind:
-                        out.types[nm] = kind
-        elif isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-            nm = node.targets[0].id
-            v = node.value
-            kind = base.types.get(nm) or _infer_kind(v, base, mod, fn_sid)
-            if kind in _SEQ_KINDS and isinstance(v, ast.BinOp) and isinstance(v.op, ast.Add):
-                in_l = nm in load_names(v.left)
-                in_r = nm in load_names(v.right)
-                if in_l and in_r:
-                    bad_vars.add(nm)
-                elif isinstance(v.left, ast.Name) and v.left.id == nm and not in_r:
-                    _add_chunk(nm, _expr_result_len_z3(v.right, base, path_cond, ctx, mod, fn_sid))
-                    out.types[nm] = kind
-                elif isinstance(v.right, ast.Name) and v.right.id == nm and not in_l:
-                    _add_chunk(nm, _expr_result_len_z3(v.left, base, path_cond, ctx, mod, fn_sid))
-                    out.types[nm] = kind
-                elif in_l or in_r:
-                    bad_vars.add(nm)
-            elif kind in _SEQ_KINDS and isinstance(v, ast.BinOp) and isinstance(v.op, ast.Mult):
-                if nm in load_names(v):
-                    bad_vars.add(nm)
-        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-            attr = node.func.attr
-            unbound = is_unbound_container_call(node, mod, fn_sid)
-            recv = (node.args[0] if node.args else None) if unbound else node.func.value
-            args = node.args[1:] if unbound else node.args
+    def _walk_expr(expr: ast.AST | None, mult: Any | None, cur_inv: _MemState) -> None:
+        if expr is None or isinstance(
+            expr, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
+        ):
+            return
+        if isinstance(expr, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            comp_cnt = (
+                _comp_count_z3(expr, cur_inv, path_cond, ctx, mod, fn_sid)
+                if not isinstance(expr, ast.GeneratorExp)
+                else None
+            )
+            comp_mult = (mult * comp_cnt) if (mult is not None and comp_cnt is not None) else None
+            inner_inv = cur_inv.copy()
+            for gi, gen in enumerate(expr.generators):
+                _walk_expr(gen.iter, mult if gi == 0 else comp_mult, cur_inv if gi == 0 else inner_inv)
+                for tnm, _ in collect_target_names(gen.target):
+                    inner_inv.env.pop(tnm, None)
+                    inner_inv.lengths.pop(tnm, None)
+                for cond in gen.ifs:
+                    _walk_expr(cond, comp_mult, inner_inv)
+            if isinstance(expr, ast.DictComp):
+                _walk_expr(expr.key, comp_mult, inner_inv)
+                _walk_expr(expr.value, comp_mult, inner_inv)
+            else:
+                _walk_expr(expr.elt, comp_mult, inner_inv)
+            return
+        if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute):
+            attr = expr.func.attr
+            unbound = is_unbound_container_call(expr, mod, fn_sid)
+            recv = (expr.args[0] if expr.args else None) if unbound else expr.func.value
+            args = expr.args[1:] if unbound else expr.args
             rn = root_name(recv) if recv is not None else None
-            if rn is None:
+            if rn is not None:
+                if attr in ("append", "insert", "add", "setdefault"):
+                    _add_chunk(rn, z3.IntVal(1), mult)
+                elif attr in ("extend", "update", "symmetric_difference_update"):
+                    if any(rn in load_names(a) for a in args):
+                        bad_vars.add(rn)
+                    elif args:
+                        total_al: Any = z3.IntVal(0)
+                        for a in args:
+                            al = _iter_len_z3(a, cur_inv, path_cond, ctx, mod, fn_sid)
+                            if al is None:
+                                total_al = None
+                                break
+                            total_al = total_al + al
+                        _add_chunk(rn, total_al, mult)
+        for ch in ast.iter_child_nodes(expr):
+            _walk_expr(ch, mult, cur_inv)
+
+    def _walk_stmts(stmts: Sequence[ast.stmt], mult: Any | None, cur_inv: _MemState) -> None:
+        for stmt in stmts:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 continue
-            if attr in ("append", "insert", "add", "setdefault"):
-                _add_chunk(rn, z3.IntVal(1))
-            elif attr in ("extend", "update", "symmetric_difference_update"):
-                if any(rn in load_names(a) for a in args):
-                    bad_vars.add(rn)
-                elif args:
-                    total_al: Any = z3.IntVal(0)
-                    for a in args:
-                        al = _iter_len_z3(a, base, path_cond, ctx, mod, fn_sid)
-                        if al is None:
-                            total_al = None
-                            break
-                        total_al = total_al + al
-                    _add_chunk(rn, total_al)
+            if isinstance(stmt, ast.For):
+                _walk_expr(stmt.iter, mult, cur_inv)
+                inner_iters = _iter_len_z3(stmt.iter, cur_inv, path_cond, ctx, mod, fn_sid)
+                nested_mult = (
+                    (mult * inner_iters) if (mult is not None and inner_iters is not None) else None
+                )
+                inner_inv = cur_inv.copy()
+                for tnm, _ in collect_target_names(stmt.target):
+                    inner_inv.env.pop(tnm, None)
+                    inner_inv.lengths.pop(tnm, None)
+                _walk_stmts(stmt.body, nested_mult, inner_inv)
+                _walk_stmts(stmt.orelse, mult, cur_inv)
+                continue
+            if isinstance(stmt, ast.While):
+                _walk_expr(stmt.test, None, cur_inv)
+                _walk_stmts(stmt.body, None, cur_inv)
+                _walk_stmts(stmt.orelse, mult, cur_inv)
+                continue
+            if isinstance(stmt, ast.AsyncFor):
+                _walk_expr(stmt.iter, mult, cur_inv)
+                _walk_stmts(stmt.body, None, cur_inv)
+                _walk_stmts(stmt.orelse, mult, cur_inv)
+                continue
+            if isinstance(stmt, ast.If):
+                _walk_expr(stmt.test, mult, cur_inv)
+                _walk_stmts(stmt.body, mult, cur_inv)
+                _walk_stmts(stmt.orelse, mult, cur_inv)
+                continue
+            if isinstance(stmt, (ast.With, ast.AsyncWith)):
+                for item in stmt.items:
+                    _walk_expr(item.context_expr, mult, cur_inv)
+                _walk_stmts(stmt.body, mult, cur_inv)
+                continue
+            if isinstance(stmt, (ast.Try, ast.TryStar)):
+                _walk_stmts(stmt.body, mult, cur_inv)
+                for h in stmt.handlers:
+                    _walk_expr(h.type, mult, cur_inv)
+                    _walk_stmts(h.body, mult, cur_inv)
+                _walk_stmts(stmt.orelse, mult, cur_inv)
+                _walk_stmts(stmt.finalbody, mult, cur_inv)
+                continue
+            if isinstance(stmt, ast.Match):
+                _walk_expr(stmt.subject, mult, cur_inv)
+                for case in stmt.cases:
+                    _walk_expr(case.guard, mult, cur_inv)
+                    _walk_stmts(case.body, mult, cur_inv)
+                continue
+
+            if isinstance(stmt, ast.AugAssign):
+                _walk_expr(stmt.target, mult, cur_inv)
+                _walk_expr(stmt.value, mult, cur_inv)
+                if isinstance(stmt.target, ast.Name):
+                    nm = stmt.target.id
+                    kind = base.types.get(nm)
+                    if kind is None and isinstance(stmt.op, (ast.Add, ast.BitOr)):
+                        vk = _infer_kind(stmt.value, base, mod, fn_sid, callgraph=callgraph, stubs=stubs)
+                        if vk in _SEQ_KINDS or vk in ("set", "dict"):
+                            kind = vk
+                    if kind in _SEQ_KINDS or kind in ("set", "dict"):
+                        if isinstance(stmt.op, ast.Mult) or nm in load_names(stmt.value):
+                            bad_vars.add(nm)
+                        elif isinstance(stmt.op, (ast.Add, ast.BitOr)):
+                            cl = (
+                                _iter_len_z3(stmt.value, cur_inv, path_cond, ctx, mod, fn_sid)
+                                if (isinstance(stmt.op, ast.Add) and kind in ("list", "bytearray"))
+                                else _expr_result_len_z3(stmt.value, cur_inv, path_cond, ctx, mod, fn_sid)
+                            )
+                            _add_chunk(nm, cl, mult)
+                            if kind:
+                                out.types[nm] = kind
+            elif isinstance(stmt, ast.Assign):
+                _walk_expr(stmt.value, mult, cur_inv)
+                for tgt in stmt.targets:
+                    _walk_expr(tgt, mult, cur_inv)
+                if len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+                    nm = stmt.targets[0].id
+                    v = stmt.value
+                    kind = base.types.get(nm) or _infer_kind(v, base, mod, fn_sid, callgraph=callgraph, stubs=stubs)
+                    is_self_add = False
+                    if kind in _SEQ_KINDS and isinstance(v, ast.BinOp) and isinstance(v.op, ast.Add):
+                        in_l = nm in load_names(v.left)
+                        in_r = nm in load_names(v.right)
+                        if in_l and in_r:
+                            bad_vars.add(nm)
+                            is_self_add = True
+                        elif isinstance(v.left, ast.Name) and v.left.id == nm and not in_r:
+                            _add_chunk(
+                                nm,
+                                _expr_result_len_z3(v.right, cur_inv, path_cond, ctx, mod, fn_sid),
+                                mult,
+                            )
+                            out.types[nm] = kind
+                            is_self_add = True
+                        elif isinstance(v.right, ast.Name) and v.right.id == nm and not in_l:
+                            _add_chunk(
+                                nm,
+                                _expr_result_len_z3(v.left, cur_inv, path_cond, ctx, mod, fn_sid),
+                                mult,
+                            )
+                            out.types[nm] = kind
+                            is_self_add = True
+                        elif in_l or in_r:
+                            bad_vars.add(nm)
+                            is_self_add = True
+                    elif kind in _SEQ_KINDS and isinstance(v, ast.BinOp) and isinstance(v.op, ast.Mult):
+                        if nm in load_names(v):
+                            bad_vars.add(nm)
+                    if not is_self_add:
+                        reassigned_vars.add(nm)
+                else:
+                    for tgt in stmt.targets:
+                        if isinstance(tgt, ast.Subscript) and (rn := root_name(tgt.value)) is not None:
+                            if isinstance(tgt.slice, ast.Slice):
+                                _add_chunk(
+                                    rn,
+                                    _iter_len_z3(stmt.value, cur_inv, path_cond, ctx, mod, fn_sid),
+                                    mult,
+                                )
+                            else:
+                                reassigned_vars.add(rn)
+                        else:
+                            for nm, _ in collect_target_names(tgt):
+                                reassigned_vars.add(nm)
+            elif isinstance(stmt, ast.AnnAssign):
+                _walk_expr(stmt.target, mult, cur_inv)
+                _walk_expr(stmt.value, mult, cur_inv)
+                if isinstance(stmt.target, ast.Name) and stmt.value is not None:
+                    reassigned_vars.add(stmt.target.id)
+            else:
+                for ch in ast.iter_child_nodes(stmt):
+                    _walk_expr(ch, mult, cur_inv)
+
+    _walk_stmts(body, z3.IntVal(1), invariant_st)
 
     if bad_vars:
         return (None, z3.IntVal(0))
+
+    for nm in reassigned_vars:
+        if nm in chunk_lens:
+            chunk_lens[nm] = None
 
     for nm in sorted(mv):
         out.compact_dicts.discard(nm)
@@ -2359,16 +2618,30 @@ def _apply_expr_length_mutation(
 # ---------------------------------------------------------------------------
 
 
-def _seq_alloc_unit(kind: str, mem: MemoryModel) -> tuple[int, int]:
+def _seq_alloc_unit(kind: str, mem: MemoryModel) -> _SeqAllocUnit:
     if kind == "str":
-        return (mem.str_header_bytes, mem.str_char_bytes)
+        return _SeqAllocUnit(mem.str_header_bytes, mem.str_char_bytes, mem.str_header_bytes, mem.str_char_bytes)
     if kind == "bytes":
-        return (mem.bytes_header_bytes, 1)
+        return _SeqAllocUnit(mem.bytes_header_bytes, 1, mem.bytes_header_bytes, 1)
     if kind == "bytearray":
-        return (_BYTEARRAY_HEADER_BYTES, 1)
+        return _SeqAllocUnit(_BYTEARRAY_HEADER_BYTES, 1, _BYTEARRAY_HEADER_BYTES, 1)
     if kind == "tuple":
-        return (mem.tuple_header_bytes, mem.tuple_slot_bytes)
-    return (mem.list_header_bytes, mem.list_slot_bytes)
+        return _SeqAllocUnit(
+            mem.tuple_header_bytes, mem.tuple_slot_bytes, mem.tuple_header_bytes, mem.tuple_slot_bytes
+        )
+    if kind == "sequence":
+        hdrs = (
+            mem.list_header_bytes,
+            mem.tuple_header_bytes,
+            mem.str_header_bytes,
+            mem.bytes_header_bytes,
+            _BYTEARRAY_HEADER_BYTES,
+        )
+        items = (mem.list_slot_bytes, mem.tuple_slot_bytes, mem.str_char_bytes, 1)
+        return _SeqAllocUnit(max(hdrs), max(items), min(hdrs), min(items))
+    return _SeqAllocUnit(
+        mem.list_header_bytes, mem.list_slot_bytes, mem.list_header_bytes, mem.list_slot_bytes
+    )
 
 
 def _var_len_z3(name: str, state: _MemState) -> Any | None:
@@ -2402,98 +2675,60 @@ def _is_range_node(expr: ast.expr, mod: ParsedModule, scope_id: int) -> bool:
     return (not ref.is_shadowed_builtin) and ref.canonical == "builtins.range"
 
 
+def _effective_types(state: _MemState) -> dict[str, str]:
+    eff = dict(state.types)
+    for nm, sv in state.env.items():
+        if nm not in eff and (k := _kind_from_static_type(sv.typ)) is not None:
+            eff[nm] = k
+    return eff
+
+
+def _effective_static_types(state: _MemState) -> dict[str, StaticType]:
+    eff = dict(state.static_types)
+    for nm, sv in state.env.items():
+        if nm not in eff and _is_concrete_static_type(sv.typ):
+            eff[nm] = flatten_optional_type(sv.typ)
+    return eff
+
+
+def _infer_static_type(
+    expr: ast.expr,
+    state: _MemState,
+    mod: ParsedModule,
+    scope_id: int,
+    *,
+    callgraph: CallGraph | None = None,
+    stubs: StubRegistry | None = None,
+) -> StaticType | None:
+    return _infer_expr_static_type(
+        expr,
+        _effective_types(state),
+        _effective_static_types(state),
+        mod,
+        scope_id,
+        callgraph=callgraph,
+        stubs=stubs,
+    )
+
+
 def _infer_kind(
-    expr: ast.expr, state: _MemState, mod: ParsedModule, scope_id: int
+    expr: ast.expr,
+    state: _MemState,
+    mod: ParsedModule,
+    scope_id: int,
+    *,
+    callgraph: CallGraph | None = None,
+    stubs: StubRegistry | None = None,
 ) -> str | None:
-    if isinstance(expr, ast.Name):
-        return state.types.get(expr.id) or (
-            _kind_from_static_type(state.env[expr.id].typ) if expr.id in state.env else None
-        )
-    if isinstance(expr, ast.Constant):
-        if type(expr.value) is bool:
-            return "bool"
-        if type(expr.value) is int:
-            return "int"
-        if type(expr.value) is float:
-            return "float"
-        if isinstance(expr.value, str):
-            return "str"
-        if isinstance(expr.value, bytes):
-            return "bytes"
-        if expr.value is None:
-            return "none"
-    if isinstance(expr, (ast.List, ast.ListComp)):
-        return "list"
-    if isinstance(expr, ast.Tuple):
-        return "tuple"
-    if isinstance(expr, (ast.Set, ast.SetComp)):
-        return "set"
-    if isinstance(expr, (ast.Dict, ast.DictComp)):
-        return "dict"
-    if isinstance(expr, ast.JoinedStr):
-        return "str"
-    if isinstance(expr, ast.Subscript) and isinstance(expr.slice, ast.Slice):
-        return _infer_kind(expr.value, state, mod, scope_id)
-    if isinstance(expr, ast.BinOp):
-        lk = _infer_kind(expr.left, state, mod, scope_id)
-        rk = _infer_kind(expr.right, state, mod, scope_id)
-        if isinstance(expr.op, ast.Add):
-            if lk in _SEQ_KINDS:
-                return lk
-            if rk in _SEQ_KINDS:
-                return rk
-            if lk == "int" and rk == "int":
-                return "int"
-            if lk == "float" or rk == "float":
-                return "float"
-        elif isinstance(expr.op, ast.Mult):
-            if lk in _SEQ_KINDS:
-                return lk
-            if rk in _SEQ_KINDS:
-                return rk
-            if lk == "int" and rk == "int":
-                return "int"
-        elif isinstance(expr.op, (ast.Sub, ast.FloorDiv, ast.Mod, ast.LShift, ast.RShift)):
-            if lk == "int" and rk == "int":
-                return "int"
-        elif isinstance(expr.op, ast.Div):
-            return "float"
-    if isinstance(expr, ast.Call) and mod.scope is not None and scope_id in mod.scope.scopes:
-        ref = mod.scope.resolve_call(expr.func, scope_id)
-        if not ref.is_shadowed_builtin and ref.canonical:
-            c = ref.canonical
-            return {
-                "builtins.list": "list",
-                "builtins.sorted": "list",
-                "list.copy": "list",
-                "str.split": "list",
-                "builtins.tuple": "tuple",
-                "builtins.dict": "dict",
-                "dict.copy": "dict",
-                "builtins.set": "set",
-                "set.copy": "set",
-                "builtins.frozenset": "frozenset",
-                "builtins.str": "str",
-                "builtins.repr": "str",
-                "builtins.chr": "str",
-                "str.lower": "str",
-                "str.upper": "str",
-                "str.strip": "str",
-                "str.lstrip": "str",
-                "str.rstrip": "str",
-                "str.replace": "str",
-                "str.join": "str",
-                "str.format": "str",
-                "builtins.bytes": "bytes",
-                "str.encode": "bytes",
-                "builtins.bytearray": "bytearray",
-                "builtins.int": "int",
-                "builtins.len": "int",
-                "builtins.ord": "int",
-                "builtins.float": "float",
-                "builtins.bool": "bool",
-            }.get(c)
-    return None
+    return _infer_expr_kind(
+        expr,
+        _effective_types(state),
+        mod,
+        scope_id,
+        var_static_types=_effective_static_types(state),
+        callgraph=callgraph,
+        stubs=stubs,
+    )
 
 
 def _expr_result_len_z3(
@@ -2590,12 +2825,19 @@ def _expr_result_len_z3(
                 al = _iter_len_z3(expr.args[0], state, path_cond, ctx, mod, scope_id)
                 if al is not None:
                     return al * 4 if ak == "str" else al
-        if isinstance(expr.func, ast.Attribute) and not expr.args and not expr.keywords:
-            if expr.func.attr in ("copy", "keys", "values", "items", "lower", "strip", "lstrip", "rstrip"):
-                return _expr_result_len_z3(expr.func.value, state, path_cond, ctx, mod, scope_id)
-            if expr.func.attr == "upper":
-                rl = _expr_result_len_z3(expr.func.value, state, path_cond, ctx, mod, scope_id)
-                return rl * 3 if rl is not None else None
+        if isinstance(expr.func, ast.Attribute) and not expr.keywords:
+            unbound = is_unbound_container_call(expr, mod, scope_id)
+            recv = (
+                expr.args[0]
+                if (unbound and len(expr.args) == 1 and not isinstance(expr.args[0], ast.Starred))
+                else (expr.func.value if (not unbound and not expr.args) else None)
+            )
+            if recv is not None:
+                if expr.func.attr in ("copy", "keys", "values", "items", "lower", "strip", "lstrip", "rstrip"):
+                    return _expr_result_len_z3(recv, state, path_cond, ctx, mod, scope_id)
+                if expr.func.attr == "upper":
+                    rl = _expr_result_len_z3(recv, state, path_cond, ctx, mod, scope_id)
+                    return rl * 3 if rl is not None else None
     unsup_b = len(ctx.unsupported)
     sv = encode_expr(expr, state.env, ctx, path_cond, record_checks=False)
     ok = sv is not None and len(ctx.unsupported) == unsup_b
@@ -2832,70 +3074,100 @@ def _expr_alloc_bytes(
             return _AllocBound(tu, tl)
 
         if isinstance(node, ast.BinOp):
-            lk = _infer_kind(node.left, st, mod, sid)
-            rk = _infer_kind(node.right, st, mod, sid)
-            if isinstance(node.op, ast.Mult) and (lk in _SEQ_KINDS or rk in _SEQ_KINDS):
-                seq_node, rep_node, sk = (
-                    (node.left, node.right, lk)
-                    if lk in _SEQ_KINDS
-                    else (node.right, node.left, rk)
-                )
-                assert sk is not None
-                rb = _rec(rep_node, st, pc, sid)
-                if rb is None:
-                    return None
-                # Avoid double-counting the small outer literal header of `[0] * n` while still billing its elements.
-                if isinstance(seq_node, (ast.List, ast.Tuple)) and not any(
-                    isinstance(e, ast.Starred) for e in seq_node.elts
-                ):
-                    su, sl = zero, zero
-                    for elt in seq_node.elts:
-                        eb = _rec(elt, st, pc, sid)
-                        if eb is None:
-                            return None
-                        su, sl = su + eb.upper, sl + eb.lower
-                    seq_len: Any = z3.IntVal(len(seq_node.elts))
-                else:
-                    sb = _rec(seq_node, st, pc, sid)
-                    if sb is None:
+            lk = _infer_kind(node.left, st, mod, sid, callgraph=callgraph, stubs=stubs)
+            rk = _infer_kind(node.right, st, mod, sid, callgraph=callgraph, stubs=stubs)
+            if isinstance(node.op, ast.Mult):
+                if lk in _NUMERIC_KINDS and rk in _NUMERIC_KINDS:
+                    lb = _rec(node.left, st, pc, sid)
+                    rb = _rec(node.right, st, pc, sid)
+                    if lb is None or rb is None:
                         return None
-                    su, sl = sb.upper, sb.lower
-                    seq_len = _expr_result_len_z3(seq_node, st, pc, ctx, mod, sid)
-                rep_v = _encode_int_z3(rep_node, st.env, ctx, pc)
-                if seq_len is None or rep_v is None:
-                    _note(
-                        ReasonCode.MEMORY_UNPROVEN,
-                        f"Cannot bound sequence repetition `{ast.unparse(node)}` on line {node.lineno}.",
-                        node,
-                        "Use statically bounded lengths and integer repeat counts.",
+                    return _AllocBound(lb.upper + rb.upper, lb.lower + rb.lower)
+                if (lk in _SEQ_KINDS and rk in ("int", "bool")) or (
+                    rk in _SEQ_KINDS and lk in ("int", "bool")
+                ):
+                    seq_node, rep_node, sk = (
+                        (node.left, node.right, lk)
+                        if lk in _SEQ_KINDS
+                        else (node.right, node.left, rk)
                     )
-                    return None
-                hdr, item_b = _seq_alloc_unit(sk, mem)
-                rep_alloc = z3.IntVal(hdr) + _nonneg(rep_v) * seq_len * item_b
-                return _AllocBound(su + rb.upper + rep_alloc, sl + rb.lower + rep_alloc)
+                    assert sk is not None
+                    rb = _rec(rep_node, st, pc, sid)
+                    if rb is None:
+                        return None
+                    # Avoid double-counting the small outer literal header of `[0] * n` while still billing its elements.
+                    if isinstance(seq_node, (ast.List, ast.Tuple)) and not any(
+                        isinstance(e, ast.Starred) for e in seq_node.elts
+                    ):
+                        su, sl = zero, zero
+                        for elt in seq_node.elts:
+                            eb = _rec(elt, st, pc, sid)
+                            if eb is None:
+                                return None
+                            su, sl = su + eb.upper, sl + eb.lower
+                        seq_len: Any = z3.IntVal(len(seq_node.elts))
+                    else:
+                        sb = _rec(seq_node, st, pc, sid)
+                        if sb is None:
+                            return None
+                        su, sl = sb.upper, sb.lower
+                        seq_len = _expr_result_len_z3(seq_node, st, pc, ctx, mod, sid)
+                    rep_v = _encode_int_z3(rep_node, st.env, ctx, pc)
+                    if seq_len is None or rep_v is None:
+                        _note(
+                            ReasonCode.MEMORY_UNPROVEN,
+                            f"Cannot bound sequence repetition `{ast.unparse(node)}` on line {node.lineno}.",
+                            node,
+                            "Use statically bounded lengths and integer repeat counts.",
+                        )
+                        return None
+                    unit = _seq_alloc_unit(sk, mem)
+                    rep_cnt = _nonneg(rep_v) * seq_len
+                    rep_u = z3.IntVal(unit.up_hdr) + rep_cnt * unit.up_item
+                    rep_l = z3.IntVal(unit.lo_hdr) + rep_cnt * unit.lo_item
+                    return _AllocBound(su + rb.upper + rep_u, sl + rb.lower + rep_l)
+                _note(
+                    ReasonCode.MEMORY_UNPROVEN,
+                    f"Cannot bound `*` allocation `{ast.unparse(node)}` on line {node.lineno} "
+                    f"with operand types `{lk or 'unknown'}` and `{rk or 'unknown'}`.",
+                    node,
+                    "Annotate operands as numeric scalars (`int`/`float`/`bool`) or a sized sequence and integer.",
+                )
+                return None
 
             lb = _rec(node.left, st, pc, sid)
             rb = _rec(node.right, st, pc, sid)
             if lb is None or rb is None:
                 return None
             tu, tl = lb.upper + rb.upper, lb.lower + rb.lower
-            if isinstance(node.op, ast.Add) and (lk in _SEQ_KINDS or rk in _SEQ_KINDS):
-                sk = lk if lk in _SEQ_KINDS else rk
-                assert sk is not None
-                ll = _expr_result_len_z3(node.left, st, pc, ctx, mod, sid)
-                rl = _expr_result_len_z3(node.right, st, pc, ctx, mod, sid)
-                if ll is None or rl is None:
-                    _note(
-                        ReasonCode.MEMORY_UNPROVEN,
-                        f"Cannot bound sequence concatenation `{ast.unparse(node)}` on line {node.lineno}.",
-                        node,
-                        "Concatenate only sequences with statically known lengths.",
-                    )
-                    return None
-                hdr, item_b = _seq_alloc_unit(sk, mem)
-                cat = z3.IntVal(hdr) + (ll + rl) * item_b
-                tu, tl = tu + cat, tl + cat
-            elif isinstance(node.op, (ast.BitOr, ast.BitAnd, ast.Sub, ast.BitXor)) and lk in ("set", "frozenset", "dict"):
+            if isinstance(node.op, ast.Add):
+                if lk in _NUMERIC_KINDS and rk in _NUMERIC_KINDS:
+                    return _AllocBound(tu, tl)
+                if lk in _SEQ_KINDS and rk in _SEQ_KINDS:
+                    sk = "sequence" if "sequence" in (lk, rk) else lk
+                    ll = _expr_result_len_z3(node.left, st, pc, ctx, mod, sid)
+                    rl = _expr_result_len_z3(node.right, st, pc, ctx, mod, sid)
+                    if ll is None or rl is None:
+                        _note(
+                            ReasonCode.MEMORY_UNPROVEN,
+                            f"Cannot bound sequence concatenation `{ast.unparse(node)}` on line {node.lineno}.",
+                            node,
+                            "Concatenate only sequences with statically known lengths.",
+                        )
+                        return None
+                    unit = _seq_alloc_unit(sk, mem)
+                    cat_u = z3.IntVal(unit.up_hdr) + (ll + rl) * unit.up_item
+                    cat_l = z3.IntVal(unit.lo_hdr) + (ll + rl) * unit.lo_item
+                    return _AllocBound(tu + cat_u, tl + cat_l)
+                _note(
+                    ReasonCode.MEMORY_UNPROVEN,
+                    f"Cannot bound `+` allocation `{ast.unparse(node)}` on line {node.lineno} "
+                    f"with operand types `{lk or 'unknown'}` and `{rk or 'unknown'}`.",
+                    node,
+                    "Annotate operands as numeric scalars (`int`/`float`/`bool`) or sized sequences.",
+                )
+                return None
+            if isinstance(node.op, (ast.BitOr, ast.BitAnd, ast.Sub, ast.BitXor)) and lk in ("set", "frozenset", "dict"):
                 ll = _expr_result_len_z3(node.left, st, pc, ctx, mod, sid)
                 rl = _expr_result_len_z3(node.right, st, pc, ctx, mod, sid)
                 if ll is None or rl is None:
@@ -3051,7 +3323,7 @@ def _expr_alloc_bytes(
                             return None
                         su, sl = su + pb.upper, sl + pb.lower
                 vlen = _expr_result_len_z3(node.value, st, pc, ctx, mod, sid)
-                vk = _infer_kind(node.value, st, mod, sid)
+                vk = _infer_kind(node.value, st, mod, sid, callgraph=callgraph, stubs=stubs)
                 if vlen is None or vk not in _SEQ_KINDS:
                     _note(
                         ReasonCode.MEMORY_UNPROVEN,
@@ -3060,9 +3332,9 @@ def _expr_alloc_bytes(
                         "Slice only typed sequences with statically known lengths.",
                     )
                     return None
-                hdr, item_b = _seq_alloc_unit(vk, mem)
+                unit = _seq_alloc_unit(vk, mem)
                 return _AllocBound(
-                    vb.upper + su + hdr + vlen * item_b,
+                    vb.upper + su + unit.up_hdr + vlen * unit.up_item,
                     vb.lower + sl,
                 )
             sb = _rec(node.slice, st, pc, sid)
@@ -3122,11 +3394,27 @@ def _expr_alloc_bytes(
             if gi == 0:
                 iter_alloc_lo = iter_alloc_lo + ib.lower
             mult = mult * cnt
+            is_rng = _is_range_node(gen.iter, mod, use_sid)
+            elem_st = (
+                INT_T
+                if is_rng
+                else _iterable_elem_static_type(
+                    gen.iter,
+                    _effective_types(use_st),
+                    _effective_static_types(use_st),
+                    mod,
+                    use_sid,
+                    callgraph=callgraph,
+                    stubs=stubs,
+                )
+            )
+            _bind_target_static_types(gen.target, elem_st, inner.types, inner.static_types)
             for tname, _ in collect_target_names(gen.target):
                 inner.env.pop(tname, None)
                 inner.lengths.pop(tname, None)
-                if _is_range_node(gen.iter, mod, use_sid) and isinstance(gen.target, ast.Name):
+                if is_rng and isinstance(gen.target, ast.Name):
                     inner.types[tname] = "int"
+                    inner.static_types[tname] = INT_T
                     inner.lengths[tname] = cnt
             for cond in gen.ifs:
                 all_unfiltered = False
@@ -3197,8 +3485,9 @@ def _expr_alloc_bytes(
             )
             return None
         canon = ref.canonical
+        short_canon = canon.removeprefix("builtins.") if canon else None
 
-        if canon in _ZERO_ALLOC_CALLS:
+        if canon in _ZERO_ALLOC_CALLS or short_canon in _ZERO_ALLOC_CALLS:
             if any(kw.arg == "key" for kw in node.keywords):
                 _note(
                     ReasonCode.MEMORY_UNPROVEN,
@@ -3356,36 +3645,39 @@ def _expr_alloc_bytes(
             unbound = is_unbound_container_call(node, mod, sid)
             recv = (node.args[0] if node.args else None) if unbound else node.func.value
             margs = node.args[1:] if unbound else node.args
-            rkind = _infer_kind(recv, st, mod, sid) if recv is not None else None
-            if rkind is None and unbound and isinstance(node.func.value, ast.Name):
-                rkind = node.func.value.id
+            rkind = _infer_kind(recv, st, mod, sid, callgraph=callgraph, stubs=stubs) if recv is not None else None
+            if rkind is None and unbound:
+                if isinstance(node.func.value, ast.Name):
+                    rkind = node.func.value.id
+                elif isinstance(node.func.value, ast.Attribute):
+                    rkind = node.func.value.attr
 
-            if attr in ("append", "insert") and (rkind in ("list", "bytearray") or canon in ("list.append", "list.insert")):
+            if attr in ("append", "insert") and (rkind in ("list", "bytearray") or short_canon in ("list.append", "list.insert")):
                 slot = 1 if rkind == "bytearray" else mem.list_append_slot_bytes
                 elem = 0 if rkind == "bytearray" else mem.int_bytes
                 return _AllocBound(tu + slot + elem + mem.list_append_overhead_bytes, tl + (1 if rkind == "bytearray" else mem.list_slot_bytes))
-            if attr == "extend" and (rkind in ("list", "bytearray") or canon == "list.extend"):
+            if attr == "extend" and (rkind in ("list", "bytearray") or short_canon == "list.extend"):
                 if len(margs) == 1:
                     cnt = _iter_len_z3(margs[0], st, pc, ctx, mod, sid)
                     if cnt is not None:
                         slot = 1 if rkind == "bytearray" else mem.list_append_slot_bytes
                         return _AllocBound(tu + cnt * slot + mem.list_append_overhead_bytes, tl + cnt * (1 if rkind == "bytearray" else mem.list_slot_bytes))
                 return None
-            if attr == "sort" and (rkind == "list" or canon == "list.sort"):
+            if attr == "sort" and (rkind == "list" or short_canon == "list.sort"):
                 if any(kw.arg == "key" for kw in node.keywords) or recv is None:
                     return None
                 rlen = _expr_result_len_z3(recv, st, pc, ctx, mod, sid)
                 if rlen is None:
                     return None
                 return _AllocBound(tu + ((rlen + 1) / 2) * mem.list_slot_bytes, tl)
-            if attr == "add" and (rkind == "set" or canon == "set.add"):
+            if attr == "add" and (rkind == "set" or short_canon == "set.add"):
                 return _AllocBound(tu + mem.set_entry_bytes + mem.int_bytes, tl)
-            if attr == "setdefault" and (rkind == "dict" or canon == "dict.setdefault"):
+            if attr == "setdefault" and (rkind == "dict" or short_canon == "dict.setdefault"):
                 return _AllocBound(tu + mem.dict_entry_bytes + mem.int_bytes, tl)
-            if attr == "update" and (rkind in ("dict", "set") or canon in ("dict.update", "set.update")):
+            if attr == "update" and (rkind in ("dict", "set") or short_canon in ("dict.update", "set.update")):
                 if any(isinstance(a, ast.Starred) for a in margs) or any(kw.arg is None for kw in node.keywords):
                     return None
-                is_dict_u = rkind == "dict" or canon == "dict.update"
+                is_dict_u = rkind == "dict" or short_canon == "dict.update"
                 if (is_dict_u and len(margs) > 1) or (not is_dict_u and node.keywords):
                     return None
                 entry_b = mem.dict_entry_bytes if is_dict_u else mem.set_entry_bytes
@@ -3396,7 +3688,7 @@ def _expr_alloc_bytes(
                         return None
                     cnt = cnt + al
                 return _AllocBound(tu + cnt * entry_b, tl)
-            if attr == "symmetric_difference_update" and (rkind == "set" or canon == "set.symmetric_difference_update"):
+            if attr == "symmetric_difference_update" and (rkind == "set" or short_canon == "set.symmetric_difference_update"):
                 if len(margs) == 1:
                     al = _iter_len_z3(margs[0], st, pc, ctx, mod, sid)
                     if al is not None:
@@ -3412,7 +3704,7 @@ def _expr_alloc_bytes(
                         "Copy only containers with statically known lengths.",
                     )
                     return None
-                if rkind == "dict" or canon == "dict.copy":
+                if rkind == "dict" or short_canon == "dict.copy":
                     base_up, base_lo = _dict_table_z3_bounds(rlen, mem, z3)
                     if _is_compact_dict_expr(recv, st, mod, sid):
                         return _AllocBound(tu + base_up, tl + base_lo)
@@ -3420,32 +3712,32 @@ def _expr_alloc_bytes(
                     ctx.axioms.append(retained >= 0)
                     up_add = z3.If(rlen <= 0, z3.IntVal(mem.dict_empty_bytes), base_up + retained)
                     return _AllocBound(tu + up_add, tl + base_lo)
-                if rkind == "set" or canon == "set.copy":
+                if rkind == "set" or short_canon == "set.copy":
                     add = mem.set_header_bytes + rlen * mem.set_entry_bytes
                     return _AllocBound(tu + add, tl + add)
-                if rkind == "list" or canon == "list.copy":
+                if rkind == "list" or short_canon == "list.copy":
                     add = mem.list_header_bytes + rlen * mem.list_slot_bytes
                     return _AllocBound(tu + add, tl + add)
                 if rkind == "bytearray":
                     add = _BYTEARRAY_HEADER_BYTES + rlen
                     return _AllocBound(tu + add, tl + add)
                 return None
-            if canon in ("str.lower", "str.strip", "str.lstrip", "str.rstrip") and recv is not None:
+            if short_canon in ("str.lower", "str.strip", "str.lstrip", "str.rstrip") and recv is not None:
                 rlen = _expr_result_len_z3(recv, st, pc, ctx, mod, sid)
                 if rlen is None:
                     return None
                 return _AllocBound(tu + mem.str_header_bytes + rlen * mem.str_char_bytes, tl)
-            if canon == "str.upper" and recv is not None:
+            if short_canon == "str.upper" and recv is not None:
                 rlen = _expr_result_len_z3(recv, st, pc, ctx, mod, sid)
                 if rlen is None:
                     return None
                 return _AllocBound(tu + mem.str_header_bytes + 3 * rlen * mem.str_char_bytes, tl)
-            if canon == "str.encode" and recv is not None:
+            if short_canon == "str.encode" and recv is not None:
                 rlen = _expr_result_len_z3(recv, st, pc, ctx, mod, sid)
                 if rlen is None:
                     return None
                 return _AllocBound(tu + mem.bytes_header_bytes + 4 * rlen, tl + mem.bytes_header_bytes + rlen)
-            if canon == "str.split" and recv is not None:
+            if short_canon == "str.split" and recv is not None:
                 rlen = _expr_result_len_z3(recv, st, pc, ctx, mod, sid)
                 if rlen is None:
                     return None
@@ -3456,7 +3748,7 @@ def _expr_alloc_bytes(
                     + rlen * mem.str_char_bytes
                 )
                 return _AllocBound(tu + add_u, tl + mem.list_header_bytes)
-            if canon == "str.replace" and recv is not None and len(margs) >= 2:
+            if short_canon == "str.replace" and recv is not None and len(margs) >= 2:
                 rlen = _expr_result_len_z3(recv, st, pc, ctx, mod, sid)
                 new_len = _expr_result_len_z3(margs[1], st, pc, ctx, mod, sid)
                 if rlen is None or new_len is None:
@@ -3464,7 +3756,7 @@ def _expr_alloc_bytes(
                 # Worst case: replacing empty string inserts `new` at every gap (rlen + 1 times).
                 worst_chars = rlen + (rlen + 1) * new_len
                 return _AllocBound(tu + mem.str_header_bytes + worst_chars * mem.str_char_bytes, tl)
-            if canon in ("str.join", "str.format"):
+            if short_canon in ("str.join", "str.format"):
                 _note(
                     ReasonCode.MEMORY_UNPROVEN,
                     f"`{canon}` on line {node.lineno} has data-dependent output size across nested elements.",

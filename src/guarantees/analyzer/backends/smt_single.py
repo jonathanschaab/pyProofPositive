@@ -8,7 +8,7 @@ and ``@no_nan_or_inf`` directly against :class:`guarantees.analyzer.ir.SSACFG`
 from __future__ import annotations
 
 import ast
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from types import MappingProxyType
@@ -178,6 +178,7 @@ class ExecutionSummary:
     loop_used_induction: bool = False
     bmc_truncated: bool = False
     raises: list[SafetyObligation] = field(default_factory=list)
+    may_raise_flags: list[Any] = field(default_factory=list)
     unsupported: list[tuple[ReasonCode, str, SourceLocation, str]] = field(default_factory=list)
 
     @property
@@ -289,6 +290,7 @@ def execute_function_symbolic(
 
     obs_start = len(ctx.obligations)
     fp_start = len(ctx.float_obligations)
+    flags_start = len(ctx.may_raise_flags)
     unsup_start = len(ctx.unsupported)
     hints: list[Hint] = []
 
@@ -370,6 +372,7 @@ def execute_function_symbolic(
     try:
         # Encode all @requires preconditions using unsuffixed lambda parameter names.
         req_clauses: list[Any] = []
+        cur_req_path: Any = z3.BoolVal(True)
         for req in fn.get_guarantees(GuaranteeKind.REQUIRES):
             if req.predicate_ast is None:
                 hints.append(
@@ -381,9 +384,10 @@ def execute_function_symbolic(
                     )
                 )
                 continue
-            pb = encode_lambda_predicate(req.predicate_ast, req_env, ctx, z3.BoolVal(True))
+            pb = encode_lambda_predicate(req.predicate_ast, req_env, ctx, cur_req_path)
             if pb is not None:
                 req_clauses.append(pb)
+                cur_req_path = conjoin(cur_req_path, pb)
 
         pre = z3.And(*req_clauses) if req_clauses else z3.BoolVal(True)
         runner = _SymRunner(
@@ -414,6 +418,7 @@ def execute_function_symbolic(
 
     run_obs = list(ctx.obligations[obs_start:])
     run_fps = list(ctx.float_obligations[fp_start:])
+    run_flags = list(ctx.may_raise_flags[flags_start:])
     run_unsup = list(ctx.unsupported[unsup_start:])
     for code, msg, loc, sugg in run_unsup:
         hints.append(Hint(code=code, message=msg, location=loc, suggestion=sugg))
@@ -431,6 +436,7 @@ def execute_function_symbolic(
         loop_used_induction=runner.used_induction,
         bmc_truncated=runner.bmc_truncated,
         raises=run_raises,
+        may_raise_flags=run_flags,
         unsupported=run_unsup,
     )
 
@@ -511,9 +517,10 @@ def check_requires_consistency(
         params[raw_name] = sv
 
     clauses: list[Any] = []
+    cur_req_path: Any = z3.BoolVal(True)
     for req in req_specs:
         assert req.predicate_ast is not None
-        pb = encode_lambda_predicate(req.predicate_ast, params, ctx, z3.BoolVal(True))
+        pb = encode_lambda_predicate(req.predicate_ast, params, ctx, cur_req_path)
         if pb is None:
             hint_objs = tuple(Hint(c, m, l, s) for c, m, l, s in ctx.unsupported)
             rc = hint_objs[0].code if hint_objs else ReasonCode.UNSUPPORTED_CONSTRUCT
@@ -525,6 +532,7 @@ def check_requires_consistency(
                 hints=hint_objs,
             )
         clauses.append(pb)
+        cur_req_path = conjoin(cur_req_path, pb)
 
     solver = make_solver(timeout_ms)
     for ax in ctx.axioms:
@@ -640,7 +648,13 @@ def _check_ensures_with_bmc_fallback(
     base_env = _eval_ensures_param_map(summary, active_cfg.rename_suffix)
 
     for ret in summary.returns:
-        ctx = EncodeContext(filename=fn.filename, module=mod, stubs=stubs, caller=fn)
+        ctx = EncodeContext(
+            filename=fn.filename,
+            module=mod,
+            stubs=stubs,
+            caller=fn,
+            axioms=list(summary.axioms),
+        )
         pred = encode_lambda_predicate(
             spec.predicate_ast, {**base_env, "result": ret.val}, ctx, ret.path_cond
         )
@@ -658,7 +672,7 @@ def _check_ensures_with_bmc_fallback(
                 hints=h,
             )
         solver = make_solver(timeout_ms)
-        for ax in (*summary.axioms, *ctx.axioms):
+        for ax in ctx.axioms:
             solver.add(ax)
         solver.add(ret.path_cond)
         solver.add(z3.Not(pred))
@@ -704,14 +718,20 @@ def _check_ensures_with_bmc_fallback(
         )
         bmc_env = _eval_ensures_param_map(bmc, active_cfg.rename_suffix)
         for ret in bmc.returns:
-            ctx = EncodeContext(filename=fn.filename, module=mod, stubs=stubs, caller=fn)
+            ctx = EncodeContext(
+                filename=fn.filename,
+                module=mod,
+                stubs=stubs,
+                caller=fn,
+                axioms=list(bmc.axioms),
+            )
             pred = encode_lambda_predicate(
                 spec.predicate_ast, {**bmc_env, "result": ret.val}, ctx, ret.path_cond
             )
             if pred is None:
                 continue
             solver = make_solver(timeout_ms)
-            for ax in (*bmc.axioms, *ctx.axioms):
+            for ax in ctx.axioms:
                 solver.add(ax)
             solver.add(ret.path_cond)
             solver.add(z3.Not(pred))
@@ -1167,6 +1187,88 @@ def check_returns(
     )
 
 
+class _ObligationVerdictKind(str, Enum):
+    SAFE = "safe"
+    DEFINITE_REFUTED = "definite_refuted"
+    MAY_RAISE = "may_raise"
+    INDUCTIVE_DEFER = "inductive_defer"
+    UNKNOWN = "unknown"
+
+
+@dataclass(frozen=True, slots=True)
+class _ObligationVerdict:
+    kind: _ObligationVerdictKind
+    model: Any = None
+    unknown_reason: tuple[ReasonCode, str] | None = None
+
+
+def _may_raise_hint(ob: SafetyObligation) -> Hint:
+    return Hint(
+        code=ob.reason_code,
+        message=(
+            f"{ob.message}; cannot prove absence of `{ob.exc_type}` without "
+            "allowing or catching it"
+        ),
+        location=ob.location,
+        suggestion=(
+            f"Catch `{ob.exc_type}` with `try`/`except {ob.exc_type}` or "
+            f"declare `@no_raise(allowed=({ob.exc_type},))`."
+        ),
+    )
+
+
+def _check_no_raise_obligation(
+    ob: SafetyObligation,
+    axioms: Sequence[Any],
+    may_raise_flags: Sequence[Any],
+    timeout_ms: int,
+    *,
+    defer_inductive: bool,
+) -> _ObligationVerdict:
+    z3 = require_z3()
+    solver = make_solver(timeout_ms)
+    for ax in axioms:
+        solver.add(ax)
+    solver.add(ob.path_cond)
+    solver.add(ob.trigger_cond)
+    verdict, unk_rc, unk_msg = safe_solver_check(solver, z3)
+    if verdict == z3.unsat:
+        return _ObligationVerdict(_ObligationVerdictKind.SAFE)
+    if verdict == z3.unknown:
+        return _ObligationVerdict(
+            _ObligationVerdictKind.UNKNOWN,
+            unknown_reason=(unk_rc or ReasonCode.SOLVER_UNKNOWN, unk_msg),
+        )
+    if defer_inductive and ob.from_inductive_loop:
+        return _ObligationVerdict(_ObligationVerdictKind.INDUCTIVE_DEFER)
+    if ob.is_may_raise:
+        return _ObligationVerdict(_ObligationVerdictKind.MAY_RAISE)
+    if may_raise_flags:
+        def_solver = make_solver(timeout_ms)
+        for ax in axioms:
+            def_solver.add(ax)
+        def_solver.add(ob.path_cond)
+        def_solver.add(ob.trigger_cond)
+        for flag in may_raise_flags:
+            def_solver.add(z3.Not(flag))
+        def_verdict, def_rc, def_msg = safe_solver_check(def_solver, z3)
+        if def_verdict == z3.sat:
+            return _ObligationVerdict(
+                _ObligationVerdictKind.DEFINITE_REFUTED,
+                model=def_solver.model(),
+            )
+        if def_verdict == z3.unsat:
+            return _ObligationVerdict(_ObligationVerdictKind.MAY_RAISE)
+        return _ObligationVerdict(
+            _ObligationVerdictKind.UNKNOWN,
+            unknown_reason=(def_rc or ReasonCode.SOLVER_UNKNOWN, def_msg),
+        )
+    return _ObligationVerdict(
+        _ObligationVerdictKind.DEFINITE_REFUTED,
+        model=solver.model(),
+    )
+
+
 def check_no_raise(
     fn: ParsedFunction,
     mod: ParsedModule,
@@ -1180,7 +1282,7 @@ def check_no_raise(
     workspace_funcs: Mapping[str, ParsedFunction | tuple[ParsedFunction, ParsedModule]] | None = None,
     max_paths: int = DEFAULT_MAX_PATHS,
 ) -> CheckResult:
-    z3 = require_z3()
+    require_z3()
     allowed = spec.allowed_exceptions
     class_bases = mod.scope.class_bases if mod.scope is not None else None
     active_cfg = cfg if cfg is not None else lower_to_ssa(fn, mod)
@@ -1200,41 +1302,44 @@ def check_no_raise(
 
     need_bmc = False
     unknown_reason: tuple[ReasonCode, str] | None = None
+    may_raise_hints: list[Hint] = []
 
     for ob in summary.obligations:
         if exception_is_covered(ob.exc_type, allowed, class_bases=class_bases):
             continue
-        solver = make_solver(timeout_ms)
-        for ax in summary.axioms:
-            solver.add(ax)
-        solver.add(ob.path_cond)
-        solver.add(ob.trigger_cond)
-        verdict, unk_rc, unk_msg = safe_solver_check(solver, z3)
-        if verdict == z3.sat:
-            if ob.from_inductive_loop:
-                need_bmc = True
-            else:
-                inputs = extract_inputs(solver.model(), param_map)
-                return CheckResult(
-                    function=fn.name,
-                    qualname=fn.qualname,
-                    guarantee="no_raise",
-                    outcome=Outcome.REFUTED,
-                    proof_basis=ProofBasis.COUNTEREXAMPLE_SMT,
-                    reason_code=ob.reason_code,
-                    message=(
-                        f"Refuted @no_raise: {ob.exc_type} on line {ob.location.line} "
-                        f"when {_fmt_inputs(inputs)}."
-                    ),
-                    location=ob.location,
-                    counterexample=Counterexample(
-                        inputs=inputs,
-                        exception_type=ob.exc_type,
-                        branch_path=ob.branch_path,
-                    ),
-                )
-        elif verdict == z3.unknown:
-            unknown_reason = (unk_rc or ReasonCode.SOLVER_UNKNOWN, unk_msg)
+        res_v = _check_no_raise_obligation(
+            ob,
+            summary.axioms,
+            summary.may_raise_flags,
+            timeout_ms,
+            defer_inductive=True,
+        )
+        if res_v.kind is _ObligationVerdictKind.DEFINITE_REFUTED:
+            inputs = extract_inputs(res_v.model, param_map)
+            return CheckResult(
+                function=fn.name,
+                qualname=fn.qualname,
+                guarantee="no_raise",
+                outcome=Outcome.REFUTED,
+                proof_basis=ProofBasis.COUNTEREXAMPLE_SMT,
+                reason_code=ob.reason_code,
+                message=(
+                    f"Refuted @no_raise: {ob.exc_type} on line {ob.location.line} "
+                    f"when {_fmt_inputs(inputs)}."
+                ),
+                location=ob.location,
+                counterexample=Counterexample(
+                    inputs=inputs,
+                    exception_type=ob.exc_type,
+                    branch_path=ob.branch_path,
+                ),
+            )
+        if res_v.kind is _ObligationVerdictKind.INDUCTIVE_DEFER:
+            need_bmc = True
+        elif res_v.kind is _ObligationVerdictKind.MAY_RAISE:
+            may_raise_hints.append(_may_raise_hint(ob))
+        elif res_v.kind is _ObligationVerdictKind.UNKNOWN:
+            unknown_reason = res_v.unknown_reason
 
     if need_bmc or _should_run_bmc(summary):
         bmc = execute_function_symbolic(
@@ -1250,17 +1355,19 @@ def check_no_raise(
             max_paths=max_paths,
         )
         bmc_map = _eval_ensures_param_map(bmc, active_cfg.rename_suffix)
+        bmc_may_raise_hints: list[Hint] = []
         for ob in bmc.obligations:
             if exception_is_covered(ob.exc_type, allowed, class_bases=class_bases):
                 continue
-            solver = make_solver(timeout_ms)
-            for ax in bmc.axioms:
-                solver.add(ax)
-            solver.add(ob.path_cond)
-            solver.add(ob.trigger_cond)
-            verdict, _, _ = safe_solver_check(solver, z3)
-            if verdict == z3.sat:
-                inputs = extract_inputs(solver.model(), bmc_map)
+            res_v = _check_no_raise_obligation(
+                ob,
+                bmc.axioms,
+                bmc.may_raise_flags,
+                timeout_ms,
+                defer_inductive=False,
+            )
+            if res_v.kind is _ObligationVerdictKind.DEFINITE_REFUTED:
+                inputs = extract_inputs(res_v.model, bmc_map)
                 return CheckResult(
                     function=fn.name,
                     qualname=fn.qualname,
@@ -1279,12 +1386,17 @@ def check_no_raise(
                         branch_path=ob.branch_path,
                     ),
                 )
+            if res_v.kind is _ObligationVerdictKind.MAY_RAISE:
+                bmc_may_raise_hints.append(_may_raise_hint(ob))
+        if bmc_may_raise_hints:
+            may_raise_hints.extend(bmc_may_raise_hints)
         if need_bmc:
+            combined_hints = _dedupe_hints([*may_raise_hints, *summary.hints])
             return _inconclusive_from_hints(
                 fn,
                 "no_raise",
                 spec.location,
-                summary.hints
+                combined_hints
                 or [
                     Hint(
                         code=ReasonCode.WEAK_INVARIANT,
@@ -1295,6 +1407,13 @@ def check_no_raise(
                 ],
             )
 
+    if may_raise_hints:
+        return _inconclusive_from_hints(
+            fn,
+            "no_raise",
+            spec.location,
+            _dedupe_hints([*may_raise_hints, *summary.hints]),
+        )
     if summary.hints:
         return _inconclusive_from_hints(fn, "no_raise", spec.location, summary.hints)
     if unknown_reason is not None:

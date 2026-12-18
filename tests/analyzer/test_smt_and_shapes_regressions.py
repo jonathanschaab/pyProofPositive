@@ -1952,6 +1952,7 @@ def swapaxes_changes_shape(x: Annotated[Any, Shape(2, 3)]) -> Any:
             "broadcast_safe",
             """
 from typing import Annotated, Any
+import numpy as np
 from guarantees import Shape, broadcast_safe
 
 @broadcast_safe
@@ -1960,7 +1961,7 @@ def dot_2d_matmul_shape(
     w: Annotated[Any, Shape(3, 5)],
     bias: Annotated[Any, Shape(5)],
 ) -> Any:
-    return x.dot(w) + bias
+    return np.dot(x, w) + bias
 """,
             Outcome.VERIFIED,
             ProofBasis.DEDUCTIVE_SMT,

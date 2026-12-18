@@ -568,6 +568,7 @@ def check_no_leak(
     stubs: StubRegistry,
     *,
     timeout_ms: int = 5_000,
+    bmc_depth: int = 16,
     cfg: SSACFG | None = None,
     cfgs: Mapping[str, SSACFG] | None = None,
 ) -> CheckResult:
@@ -598,7 +599,15 @@ def check_no_leak(
         from guarantees.analyzer.backends.smt_relational import refine_no_leak_smt
 
         refined = refine_no_leak_smt(
-            fn, mod, spec, stubs, timeout_ms=timeout_ms, cfg=cfg, cfgs=cfgs
+            fn,
+            mod,
+            spec,
+            stubs,
+            timeout_ms=timeout_ms,
+            bmc_depth=bmc_depth,
+            cfg=cfg,
+            cfgs=cfgs,
+            workspace_funcs=callgraph.functions,
         )
         if refined is not None:
             return refined
@@ -641,6 +650,7 @@ def check_constant_time(
     stubs: StubRegistry,
     *,
     timeout_ms: int = 5_000,
+    bmc_depth: int = 16,
     cfg: SSACFG | None = None,
     cfgs: Mapping[str, SSACFG] | None = None,
 ) -> CheckResult:
@@ -669,7 +679,16 @@ def check_constant_time(
         from guarantees.analyzer.backends.smt_relational import refine_constant_time_smt
 
         refined = refine_constant_time_smt(
-            fn, mod, spec, findings, stubs, timeout_ms=timeout_ms, cfg=cfg, cfgs=cfgs
+            fn,
+            mod,
+            spec,
+            findings,
+            stubs,
+            timeout_ms=timeout_ms,
+            bmc_depth=bmc_depth,
+            cfg=cfg,
+            cfgs=cfgs,
+            workspace_funcs=callgraph.functions,
         )
         if refined is not None:
             return refined
@@ -1199,6 +1218,83 @@ def _run_taint_cfg(
             return _TaintVal(t, frozenset({cid}), mod_t)
         return _TaintVal(frozenset(), frozenset(), None)
 
+    def _check_ct_aug_op(
+        aug_op: ast.operator,
+        lhs_taint: frozenset[str],
+        lhs_type: str | None,
+        rhs_taint: frozenset[str],
+        rhs_type: str | None,
+        loc: SourceLocation,
+    ) -> None:
+        if ctx.mode != "constant_time":
+            return
+        sec = lhs_taint | rhs_taint
+        if not sec:
+            return
+        both_scalar = (
+            lhs_type in _SCALAR_TYPE_NAMES
+            and rhs_type in _SCALAR_TYPE_NAMES
+            and not isinstance(aug_op, ast.MatMult)
+        )
+        if isinstance(aug_op, (ast.Div, ast.FloorDiv, ast.Mod, ast.LShift, ast.RShift)):
+            if rhs_taint:
+                ctx.add_finding(
+                    TaintFinding(
+                        code=ReasonCode.SECRET_DIVISOR,
+                        message=(
+                            f"augmented `{type(aug_op).__name__}` operand depends on "
+                            f"secret {sorted(rhs_taint)}"
+                        ),
+                        location=loc,
+                        kind="divisor",
+                        secret_sources=rhs_taint,
+                        expr=None,
+                    )
+                )
+            elif not both_scalar:
+                ctx.add_finding(
+                    TaintFinding(
+                        code=ReasonCode.SECRET_BRANCH,
+                        message=(
+                            f"non-scalar augmented `{type(aug_op).__name__}` depends on "
+                            f"secret {sorted(sec)}"
+                        ),
+                        location=loc,
+                        kind="branch",
+                        secret_sources=sec,
+                        expr=None,
+                    )
+                )
+        elif isinstance(aug_op, ast.Pow):
+            ctx.add_finding(
+                TaintFinding(
+                    code=ReasonCode.SECRET_DIVISOR,
+                    message=(
+                        f"augmented `{type(aug_op).__name__}` operand depends on "
+                        f"secret {sorted(sec)}"
+                    ),
+                    location=loc,
+                    kind="divisor",
+                    secret_sources=sec,
+                    expr=None,
+                )
+            )
+        elif isinstance(aug_op, (ast.Mult, ast.Add, ast.Sub, ast.BitAnd, ast.BitOr, ast.BitXor, ast.MatMult)):
+            if not both_scalar:
+                ctx.add_finding(
+                    TaintFinding(
+                        code=ReasonCode.SECRET_BRANCH,
+                        message=(
+                            f"variable-time non-scalar augmented `{type(aug_op).__name__}` "
+                            f"depends on secret {sorted(sec)}"
+                        ),
+                        location=loc,
+                        kind="branch",
+                        secret_sources=sec,
+                        expr=None,
+                    )
+                )
+
     def _assign_target_ast(
         tgt: ast.AST,
         rhs: _TaintVal,
@@ -1218,34 +1314,7 @@ def _run_taint_cfg(
         if isinstance(tgt, ast.Name):
             if aug_op is not None:
                 prev = _lookup_name(tgt.id, vt, vc, vty, ct, gt, scope_id)
-                if ctx.mode == "constant_time" and rhs.taint:
-                    if isinstance(aug_op, (ast.Div, ast.FloorDiv, ast.Mod, ast.Pow, ast.LShift, ast.RShift)):
-                        ctx.add_finding(
-                            TaintFinding(
-                                code=ReasonCode.SECRET_DIVISOR,
-                                message=(
-                                    f"augmented `{type(aug_op).__name__}` operand depends on "
-                                    f"secret {sorted(rhs.taint)}"
-                                ),
-                                location=loc,
-                                kind="divisor",
-                                secret_sources=rhs.taint,
-                                expr=None,
-                            )
-                        )
-                    elif isinstance(aug_op, ast.Mult) and prev.type_name in _SEQUENCE_TYPE_NAMES:
-                        ctx.add_finding(
-                            TaintFinding(
-                                code=ReasonCode.SECRET_BRANCH,
-                                message=(
-                                    f"sequence repetition `*=` count depends on secret {sorted(rhs.taint)}"
-                                ),
-                                location=loc,
-                                kind="branch",
-                                secret_sources=rhs.taint,
-                                expr=None,
-                            )
-                        )
+                _check_ct_aug_op(aug_op, prev.taint, prev.type_name, rhs.taint, rhs.type_name, loc)
                 if isinstance(aug_op, (ast.Div, ast.FloorDiv, ast.Mod)) and (rhs.taint or pc):
                     _record_fault_channel(
                         bb, rhs.taint, pc, ("ZeroDivisionError",), loc, f"`{ast.unparse(tgt)} ...=`", cur_exc_acc, scope_id
@@ -1253,9 +1322,16 @@ def _run_taint_cfg(
                 combined_t = prev.taint | rhs.taint
                 if prev.type_name not in _SCALAR_TYPE_NAMES and prev.type_name not in ("str", "bytes", "tuple", "frozenset", "None"):
                     _mutate_cells(prev.cells, combined_t, pc, ct, gt, loc, f"`{ast.unparse(tgt)} ...=`")
+                res_t: str | None = None
+                if prev.type_name in _SCALAR_TYPE_NAMES and rhs.type_name in _SCALAR_TYPE_NAMES:
+                    res_t = "float" if ("float" in (prev.type_name, rhs.type_name) or isinstance(aug_op, ast.Div)) else "int"
+                elif prev.type_name in _SEQUENCE_TYPE_NAMES:
+                    res_t = prev.type_name
+                elif rhs.type_name in _SEQUENCE_TYPE_NAMES:
+                    res_t = rhs.type_name
                 _bind_name(
                     tgt.id,
-                    _TaintVal(combined_t, prev.cells | rhs.cells, prev.type_name or rhs.type_name),
+                    _TaintVal(combined_t, prev.cells | rhs.cells, res_t),
                     pc, vt, vc, vty, ct, gt, loc,
                 )
             else:
@@ -1280,18 +1356,8 @@ def _run_taint_cfg(
                 _record_fault_channel(
                     bb, sl_val.taint, pc, ("IndexError", "KeyError", "TypeError"), loc, f"`{ast.unparse(tgt)}`", cur_exc_acc, scope_id
                 )
-            if aug_op is not None and ctx.mode == "constant_time" and rhs.taint:
-                if isinstance(aug_op, (ast.Div, ast.FloorDiv, ast.Mod, ast.Pow, ast.LShift, ast.RShift)):
-                    ctx.add_finding(
-                        TaintFinding(
-                            code=ReasonCode.SECRET_DIVISOR,
-                            message=f"augmented `{type(aug_op).__name__}` operand depends on secret {sorted(rhs.taint)}",
-                            location=loc,
-                            kind="divisor",
-                            secret_sources=rhs.taint,
-                            expr=None,
-                        )
-                    )
+            if aug_op is not None:
+                _check_ct_aug_op(aug_op, base_val.taint | sl_val.taint, None, rhs.taint, rhs.type_name, loc)
             if aug_op is not None and isinstance(aug_op, (ast.Div, ast.FloorDiv, ast.Mod)) and (rhs.taint or pc):
                 _record_fault_channel(
                     bb, rhs.taint, pc, ("ZeroDivisionError",), loc, f"`{ast.unparse(tgt)}`", cur_exc_acc, scope_id
@@ -1309,18 +1375,8 @@ def _run_taint_cfg(
 
         if isinstance(tgt, ast.Attribute):
             base_val = _eval_expr(tgt.value, pc, bb, vt, vc, vty, ct, gt, cur_exc_acc, scope_id)
-            if aug_op is not None and ctx.mode == "constant_time" and rhs.taint:
-                if isinstance(aug_op, (ast.Div, ast.FloorDiv, ast.Mod, ast.Pow, ast.LShift, ast.RShift)):
-                    ctx.add_finding(
-                        TaintFinding(
-                            code=ReasonCode.SECRET_DIVISOR,
-                            message=f"augmented `{type(aug_op).__name__}` operand depends on secret {sorted(rhs.taint)}",
-                            location=loc,
-                            kind="divisor",
-                            secret_sources=rhs.taint,
-                            expr=None,
-                        )
-                    )
+            if aug_op is not None:
+                _check_ct_aug_op(aug_op, base_val.taint, None, rhs.taint, rhs.type_name, loc)
             _mutate_cells(base_val.cells, rhs.taint, pc, ct, gt, loc, f"`{ast.unparse(tgt)}`")
             if isinstance(tgt.value, ast.Name):
                 eff = rhs.taint | pc
@@ -1592,18 +1648,35 @@ def _run_taint_cfg(
         if isinstance(expr, ast.BinOp):
             lv = _eval_expr(expr.left, pc, bb, vt, vc, vty, ct, gt, cur_exc_acc, scope_id)
             rv = _eval_expr(expr.right, pc, bb, vt, vc, vty, ct, gt, cur_exc_acc, scope_id)
+            both_scalar = (
+                lv.type_name in _SCALAR_TYPE_NAMES
+                and rv.type_name in _SCALAR_TYPE_NAMES
+                and not isinstance(expr.op, ast.MatMult)
+            )
             if isinstance(expr.op, (ast.Div, ast.FloorDiv, ast.Mod)):
-                if ctx.mode == "constant_time" and rv.taint:
-                    ctx.add_finding(
-                        TaintFinding(
-                            code=ReasonCode.SECRET_DIVISOR,
-                            message=f"division/modulo divisor `{ast.unparse(expr.right)}` depends on secret {sorted(rv.taint)}",
-                            location=SourceLocation.from_node(fn.filename, expr.right),
-                            kind="divisor",
-                            secret_sources=rv.taint,
-                            expr=expr.right if is_top_level else None,
+                if ctx.mode == "constant_time":
+                    if rv.taint:
+                        ctx.add_finding(
+                            TaintFinding(
+                                code=ReasonCode.SECRET_DIVISOR,
+                                message=f"division/modulo divisor `{ast.unparse(expr.right)}` depends on secret {sorted(rv.taint)}",
+                                location=SourceLocation.from_node(fn.filename, expr.right),
+                                kind="divisor",
+                                secret_sources=rv.taint,
+                                expr=expr.right if is_top_level else None,
+                            )
                         )
-                    )
+                    elif lv.taint and not both_scalar:
+                        ctx.add_finding(
+                            TaintFinding(
+                                code=ReasonCode.SECRET_BRANCH,
+                                message=f"non-scalar `{type(expr.op).__name__}` `{ast.unparse(expr)}` depends on secret {sorted(lv.taint)}",
+                                location=loc,
+                                kind="branch",
+                                secret_sources=lv.taint,
+                                expr=None,
+                            )
+                        )
                 if (rv.taint or pc) and not (isinstance(expr.right, ast.Constant) and expr.right.value not in (0, 0.0, False)):
                     _record_fault_channel(
                         bb, rv.taint, pc, ("ZeroDivisionError", "OverflowError"), loc, f"`{ast.unparse(expr)}`", cur_exc_acc, scope_id
@@ -1631,17 +1704,29 @@ def _run_taint_cfg(
                         bb, rv.taint | lv.taint, pc, ("ZeroDivisionError", "OverflowError", "ValueError"), loc, f"`{ast.unparse(expr)}`", cur_exc_acc, scope_id
                     )
             elif isinstance(expr.op, (ast.LShift, ast.RShift)):
-                if ctx.mode == "constant_time" and rv.taint:
-                    ctx.add_finding(
-                        TaintFinding(
-                            code=ReasonCode.SECRET_DIVISOR,
-                            message=f"bit-shift count `{ast.unparse(expr.right)}` depends on secret {sorted(rv.taint)}",
-                            location=SourceLocation.from_node(fn.filename, expr.right),
-                            kind="divisor",
-                            secret_sources=rv.taint,
-                            expr=None,
+                if ctx.mode == "constant_time":
+                    if rv.taint:
+                        ctx.add_finding(
+                            TaintFinding(
+                                code=ReasonCode.SECRET_DIVISOR,
+                                message=f"bit-shift count `{ast.unparse(expr.right)}` depends on secret {sorted(rv.taint)}",
+                                location=SourceLocation.from_node(fn.filename, expr.right),
+                                kind="divisor",
+                                secret_sources=rv.taint,
+                                expr=None,
+                            )
                         )
-                    )
+                    elif lv.taint and not both_scalar:
+                        ctx.add_finding(
+                            TaintFinding(
+                                code=ReasonCode.SECRET_BRANCH,
+                                message=f"non-scalar `{type(expr.op).__name__}` `{ast.unparse(expr)}` depends on secret {sorted(lv.taint)}",
+                                location=loc,
+                                kind="branch",
+                                secret_sources=lv.taint,
+                                expr=None,
+                            )
+                        )
                 safe_rshift = (
                     isinstance(expr.op, ast.RShift)
                     and isinstance(expr.right, ast.Constant)
@@ -1652,15 +1737,16 @@ def _run_taint_cfg(
                     _record_fault_channel(
                         bb, rv.taint, pc, ("ValueError", "OverflowError"), loc, f"`{ast.unparse(expr)}`", cur_exc_acc, scope_id
                     )
-            elif isinstance(expr.op, ast.Mult):
-                left_seq = lv.type_name in _SEQUENCE_TYPE_NAMES
-                right_seq = rv.type_name in _SEQUENCE_TYPE_NAMES
-                if ctx.mode == "constant_time" and ((left_seq and rv.taint) or (right_seq and lv.taint)):
-                    sec = rv.taint if left_seq else lv.taint
+            elif isinstance(expr.op, (ast.Mult, ast.Add, ast.Sub, ast.BitAnd, ast.BitOr, ast.BitXor, ast.MatMult)):
+                sec = lv.taint | rv.taint
+                if ctx.mode == "constant_time" and sec and not both_scalar:
                     ctx.add_finding(
                         TaintFinding(
                             code=ReasonCode.SECRET_BRANCH,
-                            message=f"variable-time sequence repetition `{ast.unparse(expr)}` depends on secret {sorted(sec)}",
+                            message=(
+                                f"variable-time non-scalar `{type(expr.op).__name__}` "
+                                f"`{ast.unparse(expr)}` depends on secret {sorted(sec)}"
+                            ),
                             location=loc,
                             kind="branch",
                             secret_sources=sec,

@@ -108,6 +108,20 @@ def _demote_sanitized(st: _SanState) -> _SanState:
     return _SanState.UNSANITIZED if st is _SanState.SANITIZED else st
 
 
+def _is_identity_format_spec(spec: ast.expr) -> bool:
+    """Return True only when ``spec`` is a constant empty or ``'s'`` format specification."""
+    if isinstance(spec, ast.Constant) and isinstance(spec.value, str):
+        return spec.value in ("", "s")
+    if isinstance(spec, ast.JoinedStr):
+        parts: list[str] = []
+        for part in spec.values:
+            if not (isinstance(part, ast.Constant) and isinstance(part.value, str)):
+                return False
+            parts.append(part.value)
+        return "".join(parts) in ("", "s")
+    return False
+
+
 @dataclass(frozen=True, slots=True)
 class _SanVal:
     state: _SanState
@@ -880,8 +894,15 @@ def _run_san_cfg(
 
         if isinstance(expr, ast.FormattedValue):
             st = _eval_expr(expr.value, vs, vc, cs, gs, scope_id).state
+            # `!r` and `!a` wrap values in unescaped quotes/escapes that alter sanitized text.
+            if expr.conversion not in (-1, ord("s")):
+                st = _demote_sanitized(st)
             if expr.format_spec is not None:
                 fs = _eval_expr(expr.format_spec, vs, vc, cs, gs, scope_id).state
+                # Non-identity format specs (e.g. precision `.3`, fill chars, dynamic specs)
+                # can truncate escaped entities or inject raw metacharacters.
+                if not _is_identity_format_spec(expr.format_spec):
+                    st = _demote_sanitized(st)
                 st = _join_san(st, _demote_sanitized(fs))
             return _SanVal(st, is_text=True)
 

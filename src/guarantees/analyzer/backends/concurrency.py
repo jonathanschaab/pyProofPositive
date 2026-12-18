@@ -1299,7 +1299,9 @@ def _analyze_fn_concurrency(
                     effective.add(f"{cls_fq}@<inst>.{parts[2]}")
             eff_held = frozenset(effective)
         else:
-            eff_held = must_held
+            # Module globals, class attributes, and nonlocals are shared across all instances,
+            # so per-instance mutexes (`mod.Cls@recv.attr`) cannot synchronize them.
+            eff_held = frozenset(lk for lk in must_held if _instance_lock_parts(lk) is None)
         k = (var_name, eff_held, loc.line, loc.col, is_write, under_dyn)
         if k in seen_accesses:
             return

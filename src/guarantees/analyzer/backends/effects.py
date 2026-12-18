@@ -14,7 +14,6 @@ from guarantees.analyzer.ir import (
     AssignInstr,
     AttrSetInstr,
     AugAssignInstr,
-    BasicBlock,
     BranchInstr,
     DeleteInstr,
     ExceptMatchInstr,
@@ -240,6 +239,14 @@ _STDLIB_IMMUTABLE_CONSTANTS: frozenset[str] = frozenset(
 
 from guarantees.analyzer.cost_model import CALLBACK_KWARGS as _CALLBACK_KWARGS
 
+_YIELDING_ASYNC_STUBS: frozenset[str] = frozenset(
+    {
+        "asyncio.sleep",
+        "asyncio.gather",
+        "asyncio.wait_for",
+    }
+)
+
 _NON_BLOCKING_CONST_FOR_LIMIT = 1024
 _MAX_SCC_ITERATIONS_CAP = 256
 _MAX_WORKLIST_FACTOR = 24
@@ -339,6 +346,7 @@ class EffectSummary:
     unknown_no_io: list[EffectWitness] = field(default_factory=list)
     unknown_non_blocking: list[EffectWitness] = field(default_factory=list)
     unknown_deterministic: list[EffectWitness] = field(default_factory=list)
+    always_yields: bool = False
     return_origins: ValueOrigins = field(
         default_factory=lambda: ValueOrigins(shallow=frozenset(), deep=frozenset())
     )
@@ -401,6 +409,7 @@ class EffectSummary:
             _keys(self.unknown_no_io),
             _keys(self.unknown_non_blocking),
             _keys(self.unknown_deterministic),
+            self.always_yields,
             tuple(sorted((o.kind, o.name) for o in self.return_origins.shallow)),
             tuple(sorted((o.kind, o.name) for o in self.return_origins.deep)),
             self.return_origins.is_set,
@@ -888,24 +897,48 @@ def _is_small_constant_iterable(
     return False
 
 
-def _expr_has_unconditional_await(node: ast.AST | None) -> bool:
-    """Return True if evaluating ``node`` strictly executes at least one ``await``."""
-    if node is None:
+def _is_yielding_stub(stub: StubEntry) -> bool:
+    """Return True iff awaiting ``stub`` is trusted to yield control to the event loop."""
+    if not stub.has(GuaranteeKind.NON_BLOCKING) or stub.has(GuaranteeKind.BLOCKING):
+        return False
+    return stub.function.is_async or stub.canonical_name in _YIELDING_ASYNC_STUBS
+
+
+def _expr_contains_any_call(node: ast.AST | None, call_ids: frozenset[int]) -> bool:
+    if node is None or not call_ids:
+        return False
+    return any(isinstance(n, ast.Call) and id(n) in call_ids for n in ast.walk(node))
+
+
+def _expr_has_unconditional_yielding_await(
+    node: ast.AST | None, yield_call_ids: frozenset[int]
+) -> bool:
+    """Return True iff evaluating ``node`` unconditionally executes a yielding ``await``."""
+    if node is None or not yield_call_ids:
         return False
     if isinstance(node, ast.Await):
-        return True
+        if isinstance(node.value, ast.Call) and id(node.value) in yield_call_ids:
+            return True
+        return _expr_has_unconditional_yielding_await(node.value, yield_call_ids)
     if isinstance(node, (ast.Lambda, ast.GeneratorExp)):
         return False
     if isinstance(node, ast.IfExp):
-        return _expr_has_unconditional_await(node.test) or (
-            _expr_has_unconditional_await(node.body)
-            and _expr_has_unconditional_await(node.orelse)
+        return _expr_has_unconditional_yielding_await(node.test, yield_call_ids) or (
+            _expr_has_unconditional_yielding_await(node.body, yield_call_ids)
+            and _expr_has_unconditional_yielding_await(node.orelse, yield_call_ids)
         )
     if isinstance(node, ast.BoolOp):
-        return bool(node.values) and _expr_has_unconditional_await(node.values[0])
+        return bool(node.values) and _expr_has_unconditional_yielding_await(
+            node.values[0], yield_call_ids
+        )
     if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp)):
-        return bool(node.generators) and _expr_has_unconditional_await(node.generators[0].iter)
-    return any(_expr_has_unconditional_await(c) for c in ast.iter_child_nodes(node))
+        return bool(node.generators) and _expr_has_unconditional_yielding_await(
+            node.generators[0].iter, yield_call_ids
+        )
+    return any(
+        _expr_has_unconditional_yielding_await(c, yield_call_ids)
+        for c in ast.iter_child_nodes(node)
+    )
 
 
 def _instr_exprs(ins: object) -> tuple[ast.expr, ...]:
@@ -942,41 +975,78 @@ def _instr_exprs(ins: object) -> tuple[ast.expr, ...]:
     return ()
 
 
-def _block_has_unconditional_await(bb: BasicBlock) -> bool:
-    for ins in bb.instrs:
-        if isinstance(ins, ForIterStepInstr) and ins.is_async:
-            return True
-        if isinstance(ins, (WithEnterInstr, WithExitInstr)) and ins.is_async:
-            return True
-        if any(_expr_has_unconditional_await(e) for e in _instr_exprs(ins)):
-            return True
-    return False
+def _all_paths_hit_yielding_await(
+    cfg: SSACFG,
+    *,
+    start_ids: tuple[int, ...],
+    yield_call_ids: frozenset[int],
+    allowed_blocks: frozenset[int] | None = None,
+    target_block_id: int | None = None,
+    forbidden_call_ids: frozenset[int] = frozenset(),
+    stop_on_exit: bool = False,
+) -> bool:
+    """Return True iff every unyielded CFG path from ``start_ids`` hits a yielding ``await``.
 
-
-def _loop_always_awaits_per_cycle(cfg: SSACFG, loop: LoopIR) -> bool:
-    """Return True iff every CFG cycle through ``loop.header_id`` hits an unconditional ``await``."""
-    if loop.is_async:
-        return True
-    hdr_bb = cfg.blocks.get(loop.header_id)
-    if hdr_bb is not None and _block_has_unconditional_await(hdr_bb):
-        return True
-    body_set = set(loop.body_ids)
+    Shared by loop-cycle, recursion, and whole-function yield checks so all three
+    enforce identical rules for known yielding primitives, proven yielding workspace
+    coroutines, and exception edges.
+    """
+    if not yield_call_ids:
+        return False
+    loop_headers = frozenset(lp.header_id for lp in cfg.loops) if stop_on_exit else frozenset()
     queue: deque[int] = deque()
     visited: set[int] = set()
-    if loop.body_entry_id in cfg.blocks:
-        queue.append(loop.body_entry_id)
-        visited.add(loop.body_entry_id)
+    for sid in start_ids:
+        if sid in cfg.blocks and sid not in visited:
+            visited.add(sid)
+            queue.append(sid)
+
+    def _enqueue_or_reject(nxt: int) -> bool:
+        if target_block_id is not None and nxt == target_block_id:
+            return False
+        if stop_on_exit and nxt in loop_headers and nxt in visited:
+            return False
+        if allowed_blocks is not None and nxt not in allowed_blocks:
+            return True
+        if nxt in cfg.blocks and nxt not in visited:
+            visited.add(nxt)
+            queue.append(nxt)
+        return True
+
     while queue:
         bid = queue.popleft()
         bb = cfg.blocks[bid]
-        if _block_has_unconditional_await(bb):
-            continue
-        for nxt in bb.normal_succs:
-            if nxt == loop.header_id:
+        yielded = False
+        for ins in bb.instrs:
+            exprs = _instr_exprs(ins)
+            if forbidden_call_ids and any(
+                _expr_contains_any_call(e, forbidden_call_ids) for e in exprs
+            ):
                 return False
-            if nxt in body_set and nxt not in visited:
-                visited.add(nxt)
-                queue.append(nxt)
+            if stop_on_exit and isinstance(
+                ins, (RaiseInstr, AssertInstr, UnsupportedStmtInstr)
+            ):
+                return False
+            # Exceptions raised before or during an instruction may transfer control
+            # to an exception handler without completing a yielding await.
+            if bb.exception_succs and not isinstance(
+                ins, (PhiInstr, JumpInstr, ScopeDeclInstr, TryPushInstr, TryPopInstr)
+            ):
+                for exc_nxt in bb.exception_succs:
+                    if not _enqueue_or_reject(exc_nxt):
+                        return False
+            if any(_expr_has_unconditional_yielding_await(e, yield_call_ids) for e in exprs):
+                yielded = True
+                break
+            if stop_on_exit and isinstance(ins, ReturnInstr):
+                return False
+        if yielded:
+            continue
+        if stop_on_exit and not bb.normal_succs:
+            return False
+        for nxt in bb.normal_succs:
+            if not _enqueue_or_reject(nxt):
+                return False
     return True
 
 
@@ -2967,6 +3037,10 @@ class _FnEffectAnalyzer:
     def _merge_summary_effects_only(
         self, callee_fn: ParsedFunction, callee_sum: EffectSummary, loc: SourceLocation
     ) -> None:
+        if callee_fn.node is self.fn.node:
+            # Direct self-recursion: every witness in `callee_sum` already belongs to `self.fn`.
+            return
+
         def _wrap(w: EffectWitness) -> EffectWitness:
             return EffectWitness(
                 code=w.code,
@@ -2996,6 +3070,8 @@ class _FnEffectAnalyzer:
         )
         for dst, src in pairs:
             for w in src:
+                if self.fn.qualname in w.call_chain:
+                    continue
                 _add_once(dst, _wrap(w))
 
     def _merge_callee_call(
@@ -3495,76 +3571,76 @@ class _FnEffectAnalyzer:
             ),
         )
 
-    def _scc_has_yielding_await_on_recursion(self) -> bool:
-        """Return True only if every path from entry to an in-SCC call hits an unconditional ``await``."""
-        scc = set(self.callgraph.scc_of(self.fn_key))
+    def _yielding_await_call_ids(self) -> frozenset[int]:
+        """Return AST node IDs of awaited calls proven to yield control to the event loop."""
         if not self.fn.is_async:
+            return frozenset()
+        scc = set(self.callgraph.scc_of(self.fn_key))
+        out: set[int] = set()
+        for site in self.callgraph.call_sites(self.fn_key):
+            if not site.is_awaited or site.callee_key is None or site.callee_key in scc:
+                continue
+            if site.callee_key in self.callgraph.functions:
+                callee_fn, callee_mod = self.callgraph.functions[site.callee_key]
+                same_mod = callee_mod.filename == self.fn.filename
+                if callee_fn.has_guarantees or (
+                    self.infer_private_helpers and same_mod and callee_fn.is_private
+                ):
+                    if callee_fn.is_async and self.summaries[site.callee_key].always_yields:
+                        out.add(id(site.call_node))
+                    continue
+            stub = self.stubs.lookup(site.callee_key)
+            if stub is not None and _is_yielding_stub(stub):
+                out.add(id(site.call_node))
+        return frozenset(out)
+
+    def _loop_always_yields_per_cycle(
+        self, loop: LoopIR, yield_call_ids: frozenset[int]
+    ) -> bool:
+        """Return True iff every CFG cycle through ``loop.header_id`` hits a yielding ``await``."""
+        return _all_paths_hit_yielding_await(
+            self.cfg,
+            start_ids=(loop.header_id,),
+            yield_call_ids=yield_call_ids,
+            allowed_blocks=frozenset(loop.body_ids) | {loop.header_id},
+            target_block_id=loop.header_id,
+        )
+
+    def _scc_has_yielding_await_on_recursion(
+        self, yield_call_ids: frozenset[int]
+    ) -> bool:
+        """Return True iff every path from entry to an in-SCC call hits a yielding ``await``."""
+        if not self.fn.is_async or not yield_call_ids:
             return False
-        rec_call_ids = {
+        scc = set(self.callgraph.scc_of(self.fn_key))
+        rec_call_ids = frozenset(
             id(site.call_node)
             for site in self.callgraph.call_sites(self.fn_key)
             if site.callee_key in scc
-        }
-        yield_call_ids = {
-            id(site.call_node)
-            for site in self.callgraph.call_sites(self.fn_key)
-            if site.is_awaited
-            and site.callee_key is not None
-            and site.callee_key not in scc
-            and (
-                (st := self.stubs.lookup(site.callee_key)) is not None
-                and st.has(GuaranteeKind.NON_BLOCKING)
-            )
-        }
-        if not yield_call_ids:
-            return False
-
-        def _expr_contains_any_call(node: ast.AST | None, ids: set[int]) -> bool:
-            if node is None:
-                return False
-            return any(isinstance(n, ast.Call) and id(n) in ids for n in ast.walk(node))
-
-        def _expr_unconditionally_yields(node: ast.AST | None) -> bool:
-            if node is None:
-                return False
-            if isinstance(node, ast.Await) and isinstance(node.value, ast.Call):
-                return id(node.value) in yield_call_ids
-            if isinstance(node, (ast.Lambda, ast.GeneratorExp)):
-                return False
-            if isinstance(node, ast.IfExp):
-                return _expr_unconditionally_yields(node.test) or (
-                    _expr_unconditionally_yields(node.body)
-                    and _expr_unconditionally_yields(node.orelse)
-                )
-            if isinstance(node, ast.BoolOp):
-                return bool(node.values) and _expr_unconditionally_yields(node.values[0])
-            return any(_expr_unconditionally_yields(c) for c in ast.iter_child_nodes(node))
-
-        queue: deque[int] = deque([self.cfg.entry_id])
-        visited: set[int] = {self.cfg.entry_id}
-        while queue:
-            bid = queue.popleft()
-            bb = self.cfg.blocks[bid]
-            yielded = False
-            for ins in bb.instrs:
-                exprs = _instr_exprs(ins)
-                if any(_expr_contains_any_call(e, rec_call_ids) for e in exprs) and not yielded:
-                    return False
-                if any(_expr_unconditionally_yields(e) for e in exprs):
-                    yielded = True
-                    break
-            if yielded:
-                continue
-            for nxt in bb.normal_succs:
-                if nxt in self.cfg.blocks and nxt not in visited:
-                    visited.add(nxt)
-                    queue.append(nxt)
-        return True
+        )
+        return _all_paths_hit_yielding_await(
+            self.cfg,
+            start_ids=(self.cfg.entry_id,),
+            yield_call_ids=yield_call_ids,
+            forbidden_call_ids=rec_call_ids,
+        )
 
     def _check_non_blocking_loops_and_recursion(self) -> None:
-        # Loops without unconditional `await` per cycle.
+        yield_call_ids = self._yielding_await_call_ids()
+        self.summary.always_yields = (
+            self.fn.is_async
+            and not self.cfg.unsupported_stmts()
+            and _all_paths_hit_yielding_await(
+                self.cfg,
+                start_ids=(self.cfg.entry_id,),
+                yield_call_ids=yield_call_ids,
+                stop_on_exit=True,
+            )
+        )
+
+        # Loops without an unconditional yielding `await` per cycle.
         for loop in self.cfg.loops:
-            if _loop_always_awaits_per_cycle(self.cfg, loop):
+            if self._loop_always_yields_per_cycle(loop, yield_call_ids):
                 continue
             if loop.kind == "while":
                 if _is_unconditional_infinite_while(loop):
@@ -3573,7 +3649,7 @@ class _FnEffectAnalyzer:
                         EffectWitness(
                             code=ReasonCode.UNBOUNDED_CPU_LOOP,
                             message=(
-                                "unbounded `while True` loop without unconditional `await`, "
+                                "unbounded `while True` loop without an unconditional yielding `await`, "
                                 "`break`, or `return` blocks the event loop"
                             ),
                             location=loop.location,
@@ -3586,7 +3662,7 @@ class _FnEffectAnalyzer:
                         EffectWitness(
                             code=ReasonCode.UNBOUNDED_CPU_LOOP,
                             message=(
-                                "`while` loop lacks an unconditional `await` per iteration "
+                                "`while` loop lacks an unconditional yielding `await` per iteration "
                                 "and has no `# decreases: <expr>` bound"
                             ),
                             location=loop.location,
@@ -3598,7 +3674,7 @@ class _FnEffectAnalyzer:
                         loop.location, f"`while` loop at line {loop.location.line}"
                     )
             else:
-                # Synchronous `for` loop without unconditional `await`.
+                # Synchronous `for` loop without an unconditional yielding `await`.
                 iter_expr = loop.iter_expr
                 if iter_expr is not None and _is_small_constant_iterable(
                     iter_expr, self.scope, self.fn_scope_id
@@ -3615,7 +3691,7 @@ class _FnEffectAnalyzer:
                             code=ReasonCode.UNBOUNDED_CPU_LOOP,
                             message=(
                                 f"`for` loop over `{ast.unparse(iter_expr) if iter_expr else '...'}` "
-                                "without unconditional `await` may starve the event loop"
+                                "without an unconditional yielding `await` may starve the event loop"
                             ),
                             location=loop.location,
                             suggestion="Yield periodically with `await asyncio.sleep(0)` or bound the loop.",
@@ -3624,7 +3700,7 @@ class _FnEffectAnalyzer:
 
         # Direct or mutual recursion without a yielding `await` on the cycle.
         if self.callgraph.is_recursive(self.fn_key):
-            if not self._scc_has_yielding_await_on_recursion():
+            if not self._scc_has_yielding_await_on_recursion(yield_call_ids):
                 if not self.fn.fn_decreases:
                     _add_once(
                         self.summary.unbounded_cpu_loop,

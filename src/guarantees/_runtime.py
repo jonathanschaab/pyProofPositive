@@ -298,6 +298,14 @@ def _strict_in_set(value: Any, allowed: tuple[Any, ...]) -> bool:
     return any(_strict_value_equal(value, item) for item in allowed)
 
 
+def _is_empty_tuple_args(raw_args: Any) -> bool:
+    """Return True for empty-tuple annotation ``__args__`` across Python versions (``()`` or ``((),)``)."""
+    return isinstance(raw_args, tuple) and (
+        len(raw_args) == 0
+        or (len(raw_args) == 1 and type(raw_args[0]) is tuple and len(raw_args[0]) == 0)
+    )
+
+
 def _matches_strict_type(value: Any, expected: Any) -> bool:
     if expected is UNSET or expected is Any:
         return True
@@ -317,7 +325,7 @@ def _matches_strict_type(value: Any, expected: Any) -> bool:
         if not isinstance(value, origin):
             return False
         targs = get_args(expected)
-        if origin is tuple and getattr(expected, "__args__", None) == ():
+        if origin is tuple and _is_empty_tuple_args(getattr(expected, "__args__", None)):
             return len(value) == 0
         if not targs:
             return True
@@ -589,9 +597,13 @@ def _build_wrapper(
         async def asyncgen_wrapper(*args: Any, **kwargs: Any) -> Any:
             arg_map, _ = _run_pre(args, kwargs)
             pending: GuaranteeViolationError | None = None
+            agen = orig(*args, **kwargs)
             try:
-                async for item in orig(*args, **kwargs):
+                async for item in agen:
                     yield item
+            except GeneratorExit:
+                await agen.aclose()
+                raise
             except BaseException as exc:  # noqa: BLE001
                 pending = _check_exc(exc, arg_map)
                 if pending is None:
@@ -608,7 +620,9 @@ def _build_wrapper(
             arg_map, _ = _run_pre(args, kwargs)
             pending: GuaranteeViolationError | None = None
             try:
-                yield from orig(*args, **kwargs)
+                return (yield from orig(*args, **kwargs))
+            except GeneratorExit:
+                raise
             except BaseException as exc:  # noqa: BLE001
                 pending = _check_exc(exc, arg_map)
                 if pending is None:

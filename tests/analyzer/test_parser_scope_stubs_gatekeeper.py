@@ -1054,23 +1054,25 @@ def test_malformed_stub_override_shadows_lower_precedence_stub(tmp_path: Path) -
 
 
 @pytest.mark.parametrize(
-    ("allowed", "outcome", "reason"),
+    ("allowed", "outcome", "reason", "expected_exc"),
     [
         (
             "re.PatternError, TypeError, ValueError, OverflowError, RecursionError",
-            Outcome.REFUTED,
+            Outcome.INCONCLUSIVE,
             ReasonCode.UNHANDLED_RAISE,
+            "IndexError",
         ),
         (
             "re.PatternError, TypeError, ValueError, IndexError, OverflowError, RecursionError",
             Outcome.VERIFIED,
+            None,
             None,
         ),
     ],
     ids=["unknown_group_index_error_escapes", "all_declared_exceptions_allowed"],
 )
 def test_re_sub_stub_declares_unknown_group_index_error(
-    allowed: str, outcome: Outcome, reason: ReasonCode | None
+    allowed: str, outcome: Outcome, reason: ReasonCode | None, expected_exc: str | None
 ) -> None:
     src = (
         "import re\n"
@@ -1082,6 +1084,9 @@ def test_re_sub_stub_declares_unknown_group_index_error(
     res = find_check(analyze_source(src), "no_raise", function="f")
     assert res.outcome is outcome
     assert res.reason_code is reason
+    assert res.counterexample is None
+    if expected_exc is not None:
+        assert any(f"`{expected_exc}`" in h.message for h in res.hints)
 
 
 @pytest.mark.parametrize(
@@ -1134,11 +1139,11 @@ def test_re_stubs_declare_overflow_error_for_large_quantifiers(
         f"def f(pat: str, s: str) -> {ret_type}:\n"
         f"    {call_stmt}\n"
     )
-    refuted = find_check(analyze_source(src_missing), "no_raise", function="f")
-    assert refuted.outcome is Outcome.REFUTED
-    assert refuted.reason_code is ReasonCode.UNHANDLED_RAISE
-    assert refuted.counterexample is not None
-    assert refuted.counterexample.exception_type == "OverflowError"
+    unproven = find_check(analyze_source(src_missing), "no_raise", function="f")
+    assert unproven.outcome is Outcome.INCONCLUSIVE
+    assert unproven.reason_code is ReasonCode.UNHANDLED_RAISE
+    assert unproven.counterexample is None
+    assert any("`OverflowError`" in h.message for h in unproven.hints)
 
     src_allowed = (
         "import re\n"
@@ -1202,11 +1207,11 @@ def test_re_stubs_declare_recursion_error_for_nested_patterns(
         f"def f(pat: str, s: str) -> {ret_type}:\n"
         f"    {call_stmt}\n"
     )
-    refuted = find_check(analyze_source(src_missing), "no_raise", function="f")
-    assert refuted.outcome is Outcome.REFUTED
-    assert refuted.reason_code is ReasonCode.UNHANDLED_RAISE
-    assert refuted.counterexample is not None
-    assert refuted.counterexample.exception_type == "RecursionError"
+    unproven = find_check(analyze_source(src_missing), "no_raise", function="f")
+    assert unproven.outcome is Outcome.INCONCLUSIVE
+    assert unproven.reason_code is ReasonCode.UNHANDLED_RAISE
+    assert unproven.counterexample is None
+    assert any("`RecursionError`" in h.message for h in unproven.hints)
 
     src_allowed = (
         "import re\n"
@@ -1225,12 +1230,12 @@ def test_re_stubs_declare_recursion_error_for_nested_patterns(
     [
         (
             "EOFError, OSError, UnicodeDecodeError, RuntimeError, KeyboardInterrupt",
-            Outcome.REFUTED,
+            Outcome.INCONCLUSIVE,
             "UnicodeEncodeError",
         ),
         (
             "EOFError, OSError, UnicodeDecodeError, UnicodeEncodeError, RuntimeError, KeyboardInterrupt",
-            Outcome.REFUTED,
+            Outcome.INCONCLUSIVE,
             "ValueError",
         ),
         (
@@ -1252,10 +1257,10 @@ def test_input_stub_declares_unicode_encode_error_and_value_error(
     )
     res = find_check(analyze_source(src), "no_raise", function="f")
     assert res.outcome is expected_outcome
+    assert res.counterexample is None
     if expected_exc is not None:
         assert res.reason_code is ReasonCode.UNHANDLED_RAISE
-        assert res.counterexample is not None
-        assert res.counterexample.exception_type == expected_exc
+        assert any(f"`{expected_exc}`" in h.message for h in res.hints)
     else:
         assert res.reason_code is None
 
@@ -1976,9 +1981,13 @@ def f() -> None:
     pow(2, 3, 5)
 """
     three_arg = find_check(analyze_source(three_arg_src), "no_raise", function="f")
-    assert three_arg.outcome is Outcome.REFUTED
-    assert three_arg.counterexample is not None
-    assert three_arg.counterexample.exception_type in {"ZeroDivisionError", "OverflowError", "ValueError"}
+    assert three_arg.outcome is Outcome.INCONCLUSIVE
+    assert three_arg.reason_code is ReasonCode.UNHANDLED_RAISE
+    assert three_arg.counterexample is None
+    assert any(
+        any(f"`{exc}`" in h.message for exc in ("ZeroDivisionError", "OverflowError", "ValueError"))
+        for h in three_arg.hints
+    )
 
     four_arg_src = """
 from guarantees import no_raise
@@ -2006,10 +2015,10 @@ def f() -> None:
 @pytest.mark.parametrize(
     ("allowed", "expected_outcome", "expected_exc"),
     [
-        ("TypeError,", Outcome.REFUTED, "ValueError"),
+        ("TypeError,", Outcome.INCONCLUSIVE, "ValueError"),
         ("TypeError, ValueError", Outcome.VERIFIED, None),
     ],
-    ids=["missing_value_error_refuted", "value_error_allowed_verified"],
+    ids=["missing_value_error_inconclusive", "value_error_allowed_verified"],
 )
 def test_html_unescape_stub_declares_value_error_for_int_digit_limit(
     allowed: str, expected_outcome: Outcome, expected_exc: str | None
@@ -2024,10 +2033,10 @@ def f(s: str) -> str:
 """
     res = find_check(analyze_source(src), "no_raise", function="f")
     assert res.outcome is expected_outcome
+    assert res.counterexample is None
     if expected_exc is not None:
         assert res.reason_code is ReasonCode.UNHANDLED_RAISE
-        assert res.counterexample is not None
-        assert res.counterexample.exception_type == expected_exc
+        assert any(f"`{expected_exc}`" in h.message for h in res.hints)
 
 
 @pytest.mark.parametrize(
@@ -2079,11 +2088,11 @@ def test_re_stubs_declare_value_error_for_int_digit_limit(
         f"def f(pat: str, s: str) -> {ret_type}:\n"
         f"    {call_stmt}\n"
     )
-    refuted = find_check(analyze_source(src_missing), "no_raise", function="f")
-    assert refuted.outcome is Outcome.REFUTED
-    assert refuted.reason_code is ReasonCode.UNHANDLED_RAISE
-    assert refuted.counterexample is not None
-    assert refuted.counterexample.exception_type == "ValueError"
+    unproven = find_check(analyze_source(src_missing), "no_raise", function="f")
+    assert unproven.outcome is Outcome.INCONCLUSIVE
+    assert unproven.reason_code is ReasonCode.UNHANDLED_RAISE
+    assert unproven.counterexample is None
+    assert any("`ValueError`" in h.message for h in unproven.hints)
 
     src_allowed = (
         "import re\n"
@@ -2108,7 +2117,7 @@ def _no_raise_src(imports: str, allowed: str, body: str) -> str:
             "",
             "TypeError,",
             "def f(x: int) -> int:\n    r = range(1, 3)\n    return 1 // x\n",
-            Outcome.REFUTED,
+            Outcome.INCONCLUSIVE,
             ReasonCode.UNHANDLED_RAISE,
             "ValueError",
         ),
@@ -2116,7 +2125,7 @@ def _no_raise_src(imports: str, allowed: str, body: str) -> str:
             "",
             "TypeError,",
             "def f(x: int) -> int:\n    r = range(0, 10, 2)\n    return 1 // x\n",
-            Outcome.REFUTED,
+            Outcome.INCONCLUSIVE,
             ReasonCode.UNHANDLED_RAISE,
             "ValueError",
         ),
@@ -2132,7 +2141,7 @@ def _no_raise_src(imports: str, allowed: str, body: str) -> str:
             "import json\n",
             "TypeError,",
             "def f(v: float) -> str:\n    return json.dumps(v, allow_nan=False)\n",
-            Outcome.REFUTED,
+            Outcome.INCONCLUSIVE,
             ReasonCode.UNHANDLED_RAISE,
             "ValueError",
         ),
@@ -2156,7 +2165,7 @@ def _no_raise_src(imports: str, allowed: str, body: str) -> str:
             "import json\n",
             "TypeError,",
             "def f(s: str) -> object:\n    return json.loads(s, strict=False)\n",
-            Outcome.REFUTED,
+            Outcome.INCONCLUSIVE,
             ReasonCode.UNHANDLED_RAISE,
             "ValueError",
         ),
@@ -2200,11 +2209,9 @@ def test_stub_calls_do_not_collapse_valid_forms_into_unconditional_type_error(
     res = find_check(analyze_source(_no_raise_src(imports, allowed, body)), "no_raise", function="f")
     assert res.outcome is expected_outcome
     assert res.reason_code is expected_reason
-    if expected_exc is None:
-        assert res.counterexample is None or res.counterexample.exception_type != "TypeError"
-    else:
-        assert res.counterexample is not None
-        assert res.counterexample.exception_type == expected_exc
+    assert res.counterexample is None
+    if expected_exc is not None:
+        assert any(f"`{expected_exc}`" in h.message for h in res.hints)
 
 
 def test_workspace_function_arity_mismatch_still_raises_type_error() -> None:

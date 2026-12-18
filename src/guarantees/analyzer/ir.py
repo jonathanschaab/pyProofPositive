@@ -461,6 +461,7 @@ class AssignInstr:
     is_ann_only: bool = False
     is_synthetic: bool = False
     scope_id: int = 0
+    walrus_defs: tuple[SSAVar, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -472,6 +473,7 @@ class UnpackAssignInstr:
     defined_vars: tuple[SSAVar, ...] = ()
     mutated_roots: tuple[str, ...] = ()
     scope_id: int = 0
+    walrus_defs: tuple[SSAVar, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -485,6 +487,7 @@ class AugAssignInstr:
     prev_var: SSAVar | None = None
     reads: tuple[SSAVar, ...] = ()
     scope_id: int = 0
+    walrus_defs: tuple[SSAVar, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -496,6 +499,7 @@ class IndexSetInstr:
     location: SourceLocation
     reads: tuple[SSAVar, ...] = ()
     scope_id: int = 0
+    walrus_defs: tuple[SSAVar, ...] = ()
 
     @property
     def index(self) -> ast.expr:
@@ -511,6 +515,7 @@ class AttrSetInstr:
     location: SourceLocation
     reads: tuple[SSAVar, ...] = ()
     scope_id: int = 0
+    walrus_defs: tuple[SSAVar, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -521,6 +526,7 @@ class DeleteInstr:
     location: SourceLocation
     reads: tuple[SSAVar, ...] = ()
     scope_id: int = 0
+    walrus_defs: tuple[SSAVar, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -534,6 +540,7 @@ class ForIterStepInstr:
     defined_vars: tuple[SSAVar, ...] = ()
     mutated_roots: tuple[str, ...] = ()
     scope_id: int = 0
+    walrus_defs: tuple[SSAVar, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -542,6 +549,7 @@ class ExprInstr:
     location: SourceLocation
     reads: tuple[SSAVar, ...] = ()
     scope_id: int = 0
+    walrus_defs: tuple[SSAVar, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -551,6 +559,7 @@ class AssertInstr:
     location: SourceLocation
     reads: tuple[SSAVar, ...] = ()
     scope_id: int = 0
+    walrus_defs: tuple[SSAVar, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -564,6 +573,7 @@ class WithEnterInstr:
     defined_vars: tuple[SSAVar, ...] = ()
     mutated_roots: tuple[str, ...] = ()
     scope_id: int = 0
+    walrus_defs: tuple[SSAVar, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -603,6 +613,7 @@ class ExceptMatchInstr:
     location: SourceLocation
     reads: tuple[SSAVar, ...] = ()
     scope_id: int = 0
+    walrus_defs: tuple[SSAVar, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -686,6 +697,7 @@ class ReturnInstr:
     reads: tuple[SSAVar, ...] = ()
     is_implicit: bool = False
     scope_id: int = 0
+    walrus_defs: tuple[SSAVar, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -696,6 +708,7 @@ class RaiseInstr:
     reads: tuple[SSAVar, ...] = ()
     is_finally_reraise: bool = False
     scope_id: int = 0
+    walrus_defs: tuple[SSAVar, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -706,6 +719,7 @@ class BranchInstr:
     location: SourceLocation
     reads: tuple[SSAVar, ...] = ()
     scope_id: int = 0
+    walrus_defs: tuple[SSAVar, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -719,6 +733,7 @@ class MatchCaseInstr:
     location: SourceLocation
     reads: tuple[SSAVar, ...] = ()
     scope_id: int = 0
+    walrus_defs: tuple[SSAVar, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -884,6 +899,7 @@ def _rename_instr(ins: IRInstr, suffix: str, name_map: Mapping[str, str]) -> IRI
             is_ann_only=ins.is_ann_only,
             is_synthetic=ins.is_synthetic,
             scope_id=ins.scope_id,
+            walrus_defs=tuple(v.renamed(suffix) for v in ins.walrus_defs),
         )
     if isinstance(ins, UnpackAssignInstr):
         return UnpackAssignInstr(
@@ -894,6 +910,7 @@ def _rename_instr(ins: IRInstr, suffix: str, name_map: Mapping[str, str]) -> IRI
             defined_vars=tuple(v.renamed(suffix) for v in ins.defined_vars),
             mutated_roots=tuple(name_map.get(r, r) for r in ins.mutated_roots),
             scope_id=ins.scope_id,
+            walrus_defs=tuple(v.renamed(suffix) for v in ins.walrus_defs),
         )
     if isinstance(ins, AugAssignInstr):
         return AugAssignInstr(
@@ -908,6 +925,7 @@ def _rename_instr(ins: IRInstr, suffix: str, name_map: Mapping[str, str]) -> IRI
             prev_var=ins.prev_var.renamed(suffix) if ins.prev_var is not None else None,
             reads=tuple(v.renamed(suffix) for v in ins.reads),
             scope_id=ins.scope_id,
+            walrus_defs=tuple(v.renamed(suffix) for v in ins.walrus_defs),
         )
     if isinstance(ins, IndexSetInstr):
         return IndexSetInstr(
@@ -920,6 +938,7 @@ def _rename_instr(ins: IRInstr, suffix: str, name_map: Mapping[str, str]) -> IRI
             location=ins.location,
             reads=tuple(v.renamed(suffix) for v in ins.reads),
             scope_id=ins.scope_id,
+            walrus_defs=tuple(v.renamed(suffix) for v in ins.walrus_defs),
         )
     if isinstance(ins, AttrSetInstr):
         return AttrSetInstr(
@@ -932,6 +951,7 @@ def _rename_instr(ins: IRInstr, suffix: str, name_map: Mapping[str, str]) -> IRI
             location=ins.location,
             reads=tuple(v.renamed(suffix) for v in ins.reads),
             scope_id=ins.scope_id,
+            walrus_defs=tuple(v.renamed(suffix) for v in ins.walrus_defs),
         )
     if isinstance(ins, DeleteInstr):
         return DeleteInstr(
@@ -941,6 +961,7 @@ def _rename_instr(ins: IRInstr, suffix: str, name_map: Mapping[str, str]) -> IRI
             location=ins.location,
             reads=tuple(v.renamed(suffix) for v in ins.reads),
             scope_id=ins.scope_id,
+            walrus_defs=tuple(v.renamed(suffix) for v in ins.walrus_defs),
         )
     if isinstance(ins, ForIterStepInstr):
         return ForIterStepInstr(
@@ -953,6 +974,7 @@ def _rename_instr(ins: IRInstr, suffix: str, name_map: Mapping[str, str]) -> IRI
             defined_vars=tuple(v.renamed(suffix) for v in ins.defined_vars),
             mutated_roots=tuple(name_map.get(r, r) for r in ins.mutated_roots),
             scope_id=ins.scope_id,
+            walrus_defs=tuple(v.renamed(suffix) for v in ins.walrus_defs),
         )
     if isinstance(ins, ExprInstr):
         return ExprInstr(
@@ -960,6 +982,7 @@ def _rename_instr(ins: IRInstr, suffix: str, name_map: Mapping[str, str]) -> IRI
             location=ins.location,
             reads=tuple(v.renamed(suffix) for v in ins.reads),
             scope_id=ins.scope_id,
+            walrus_defs=tuple(v.renamed(suffix) for v in ins.walrus_defs),
         )
     if isinstance(ins, AssertInstr):
         return AssertInstr(
@@ -968,6 +991,7 @@ def _rename_instr(ins: IRInstr, suffix: str, name_map: Mapping[str, str]) -> IRI
             location=ins.location,
             reads=tuple(v.renamed(suffix) for v in ins.reads),
             scope_id=ins.scope_id,
+            walrus_defs=tuple(v.renamed(suffix) for v in ins.walrus_defs),
         )
     if isinstance(ins, WithEnterInstr):
         return WithEnterInstr(
@@ -982,6 +1006,7 @@ def _rename_instr(ins: IRInstr, suffix: str, name_map: Mapping[str, str]) -> IRI
             defined_vars=tuple(v.renamed(suffix) for v in ins.defined_vars),
             mutated_roots=tuple(name_map.get(r, r) for r in ins.mutated_roots),
             scope_id=ins.scope_id,
+            walrus_defs=tuple(v.renamed(suffix) for v in ins.walrus_defs),
         )
     if isinstance(ins, WithExitInstr):
         return WithExitInstr(
@@ -1004,6 +1029,7 @@ def _rename_instr(ins: IRInstr, suffix: str, name_map: Mapping[str, str]) -> IRI
             location=ins.location,
             reads=tuple(v.renamed(suffix) for v in ins.reads),
             scope_id=ins.scope_id,
+            walrus_defs=tuple(v.renamed(suffix) for v in ins.walrus_defs),
         )
     if isinstance(ins, ImportInstr):
         return ImportInstr(
@@ -1060,6 +1086,7 @@ def _rename_instr(ins: IRInstr, suffix: str, name_map: Mapping[str, str]) -> IRI
             reads=tuple(v.renamed(suffix) for v in ins.reads),
             is_implicit=ins.is_implicit,
             scope_id=ins.scope_id,
+            walrus_defs=tuple(v.renamed(suffix) for v in ins.walrus_defs),
         )
     if isinstance(ins, RaiseInstr):
         return RaiseInstr(
@@ -1069,6 +1096,7 @@ def _rename_instr(ins: IRInstr, suffix: str, name_map: Mapping[str, str]) -> IRI
             reads=tuple(v.renamed(suffix) for v in ins.reads),
             is_finally_reraise=ins.is_finally_reraise,
             scope_id=ins.scope_id,
+            walrus_defs=tuple(v.renamed(suffix) for v in ins.walrus_defs),
         )
     if isinstance(ins, BranchInstr):
         return BranchInstr(
@@ -1078,6 +1106,7 @@ def _rename_instr(ins: IRInstr, suffix: str, name_map: Mapping[str, str]) -> IRI
             location=ins.location,
             reads=tuple(v.renamed(suffix) for v in ins.reads),
             scope_id=ins.scope_id,
+            walrus_defs=tuple(v.renamed(suffix) for v in ins.walrus_defs),
         )
     if isinstance(ins, MatchCaseInstr):
         return MatchCaseInstr(
@@ -1090,6 +1119,7 @@ def _rename_instr(ins: IRInstr, suffix: str, name_map: Mapping[str, str]) -> IRI
             location=ins.location,
             reads=tuple(v.renamed(suffix) for v in ins.reads),
             scope_id=ins.scope_id,
+            walrus_defs=tuple(v.renamed(suffix) for v in ins.walrus_defs),
         )
     # TryPushInstr, TryPopInstr, ScopeDeclInstr, UnsupportedStmtInstr, JumpInstr
     return ins

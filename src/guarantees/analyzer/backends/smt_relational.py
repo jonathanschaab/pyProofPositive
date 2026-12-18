@@ -1047,7 +1047,8 @@ def _run_with_bmc_fallback(
             first_s = next(h for h in ind.hints if h.code in _SOLVER_HINT_CODES)
             return _rel_unknown(fn, gname, first_s.location if first_s.location.line else loc, first_s.code, first_s.message)
         if return_none_on_unsupported_hints and all(
-            h.code is ReasonCode.UNSUPPORTED_CONSTRUCT for h in ind.hints
+            h.code in (ReasonCode.UNSUPPORTED_CONSTRUCT, ReasonCode.MISSING_CALLEE_SPEC)
+            for h in ind.hints
         ):
             return None
         return _rel_inconclusive(fn, gname, loc, ind.hints)

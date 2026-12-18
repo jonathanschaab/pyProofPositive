@@ -62,7 +62,7 @@ from guarantees.analyzer.ir import (
     WithExitInstr,
     parse_type_annotation,
 )
-from guarantees.analyzer.lowering import lower_to_ssa
+from guarantees.analyzer.lowering import is_unbound_container_call, lower_to_ssa
 from guarantees.analyzer.parser import ParsedFunction, ParsedModule, eval_numeric_literal
 from guarantees.analyzer.results import MissingBackendError
 from guarantees.analyzer.scope import collect_target_names
@@ -290,6 +290,11 @@ _INPLACE_OPS: dict[type[ast.operator], Any] = {
 }
 
 _IMMUTABLE_SCALARS = (int, float, bool, str, bytes, type(None))
+_MUTABLE_CONTAINER_TYPES = (list, dict, set, bytearray)
+_UNBOUND_BUILTIN_TYPE_MAP: dict[str, type[Any]] = {
+    **_SAFE_BUILTIN_TYPES,
+    "bytearray": bytearray,
+}
 
 
 def _is_const_value(val: Any) -> bool:
@@ -809,6 +814,8 @@ class _SSAInterpreter:
         root_scc: frozenset[str],
         while_cache: dict[int, BigO | None],
         depth: int = 0,
+        obj_sizes: dict[int, BigO | None] | None = None,
+        tracked_objs: dict[int, Any] | None = None,
     ) -> None:
         self.fn = fn
         self.mod = mod
@@ -837,6 +844,12 @@ class _SSAInterpreter:
         self.name_sizes: dict[str, BigO | None] = {}
         self.name_const: dict[str, bool] = {}
 
+        # Track mutable container sizes by object identity (`id(obj)`) with strong
+        # references retained for the duration of the run so GC cannot reuse ids.
+        self._obj_sizes: dict[int, BigO | None] = obj_sizes if obj_sizes is not None else {}
+        self._tracked_objs: dict[int, Any] = tracked_objs if tracked_objs is not None else {}
+        self._expr_walrus_writes: dict[str, tuple[Any, BigO | None, bool]] | None = None
+
         self.loop_stack: list[_LoopFrame] = []
         self.for_frames_by_node: dict[int, _ForLoopFrame] = {}
         self.frames_by_header: dict[int, _LoopFrame] = {}
@@ -853,6 +866,7 @@ class _SSAInterpreter:
             self.name_env[k] = v
             self.name_sizes[k] = None
             self.name_const[k] = False
+            self._track_obj_initial_size(v, None)
 
     def _step(self, units: int = 1) -> None:
         if units < 0:
@@ -898,39 +912,154 @@ class _SSAInterpreter:
                 return True
         return False
 
+    def _in_unbounded_or_while_loop(self) -> bool:
+        """Return True inside any ``while`` loop or non-constant ``for`` loop."""
+        for frame in self.loop_stack:
+            if isinstance(frame, _WhileLoopFrame):
+                return True
+            if isinstance(frame, _ForLoopFrame) and not frame.iter_is_const:
+                return True
+        return False
+
+    def _track_obj_initial_size(self, obj: Any, sz: BigO | None) -> None:
+        """Register initial size for a newly observed mutable container without clobbering existing state."""
+        if isinstance(obj, _MUTABLE_CONTAINER_TYPES):
+            oid = id(obj)
+            if oid not in self._obj_sizes:
+                self._tracked_objs[oid] = obj
+                self._obj_sizes[oid] = sz
+
+    def _set_obj_size(self, obj: Any, sz: BigO | None) -> None:
+        """Update or invalidate the tracked symbolic size of mutable container ``obj``."""
+        if isinstance(obj, _MUTABLE_CONTAINER_TYPES):
+            oid = id(obj)
+            self._tracked_objs[oid] = obj
+            self._obj_sizes[oid] = sz
+
+    def _grow_obj_size(self, obj: Any, added: BigO | None) -> None:
+        """Update tracked size after a growing mutation, or invalidate inside loops / unknown growth."""
+        if not isinstance(obj, _MUTABLE_CONTAINER_TYPES):
+            return
+        if not self.track_bigo or self._in_unbounded_or_while_loop() or added is None:
+            self._set_obj_size(obj, None)
+            return
+        oid = id(obj)
+        cur = self._obj_sizes.get(oid) if oid in self._obj_sizes else None
+        self._set_obj_size(obj, cur.add(added) if cur is not None else None)
+
+    def _shrink_obj_size(self, obj: Any) -> None:
+        """Preserve tracked upper bound on shrinking mutations, recording ``None`` if untracked."""
+        if not isinstance(obj, _MUTABLE_CONTAINER_TYPES):
+            return
+        oid = id(obj)
+        if oid not in self._obj_sizes:
+            self._set_obj_size(obj, None)
+
+    def _effective_size(self, val: Any, fallback: BigO | None) -> BigO | None:
+        if isinstance(val, _MUTABLE_CONTAINER_TYPES):
+            oid = id(val)
+            if oid in self._obj_sizes:
+                return self._obj_sizes[oid]
+        return fallback
+
+    def _sync_sizes(
+        self, env: Mapping[str, Any], sizes: Mapping[str, BigO | None]
+    ) -> dict[str, BigO | None]:
+        """Overlay live object-identity sizes onto ``sizes`` for all mutable containers in ``env``."""
+        out = dict(sizes)
+        for k, v in env.items():
+            if isinstance(v, _MUTABLE_CONTAINER_TYPES):
+                oid = id(v)
+                if oid in self._obj_sizes:
+                    out[k] = self._obj_sizes[oid]
+        return out
+
     def _child_scope_id(self, node: ast.AST, parent_sid: int) -> int:
         if self.mod.scope is not None and id(node) in self.mod.scope.scopes:
             return id(node)
         return parent_sid
 
     def _bind_ssa(self, var: SSAVar, val: Any, sz: BigO | None, is_const: bool) -> None:
+        self._track_obj_initial_size(val, sz)
+        eff_sz = self._effective_size(val, sz)
         eff_const = is_const and _is_const_value(val) and not self._in_nonconst_loop()
         key = (var.name, var.version)
         self.ssa_env[key] = val
-        self.ssa_sizes[key] = sz
+        self.ssa_sizes[key] = eff_sz
         self.ssa_const[key] = eff_const
         self.name_env[var.name] = val
-        self.name_sizes[var.name] = sz
+        self.name_sizes[var.name] = eff_sz
         self.name_const[var.name] = eff_const
 
     def _bind_name_only(self, name: str, val: Any, sz: BigO | None, is_const: bool) -> None:
+        self._track_obj_initial_size(val, sz)
+        eff_sz = self._effective_size(val, sz)
         eff_const = is_const and _is_const_value(val) and not self._in_nonconst_loop()
         self.name_env[name] = val
-        self.name_sizes[name] = sz
+        self.name_sizes[name] = eff_sz
         self.name_const[name] = eff_const
+
+    def _begin_walrus_scope(
+        self,
+    ) -> tuple[
+        dict[str, tuple[Any, BigO | None, bool]],
+        dict[str, tuple[Any, BigO | None, bool]] | None,
+    ]:
+        prev = self._expr_walrus_writes
+        writes: dict[str, tuple[Any, BigO | None, bool]] = {}
+        self._expr_walrus_writes = writes
+        return (writes, prev)
+
+    def _commit_walrus_defs(
+        self,
+        walrus_defs: tuple[SSAVar, ...],
+        writes: Mapping[str, tuple[Any, BigO | None, bool]],
+        pre_env: Mapping[str, Any],
+        pre_sizes: Mapping[str, BigO | None],
+        pre_consts: Mapping[str, bool],
+        *,
+        skip_name_env: frozenset[str] = frozenset(),
+        skip_unwritten: frozenset[str] = frozenset(),
+    ) -> None:
+        """Bind every SSA target in ``walrus_defs``, propagating pre-existing values if short-circuited."""
+        if not walrus_defs:
+            return
+        for sv in walrus_defs:
+            if sv.name in writes:
+                val, sz, is_c = writes[sv.name]
+            elif sv.name not in skip_unwritten and sv.name in pre_env:
+                val = pre_env[sv.name]
+                sz = self._effective_size(val, pre_sizes.get(sv.name))
+                is_c = pre_consts.get(sv.name, False)
+            else:
+                continue
+            if sv.name in skip_name_env:
+                self._track_obj_initial_size(val, sz)
+                eff_sz = self._effective_size(val, sz)
+                eff_c = is_c and _is_const_value(val) and not self._in_nonconst_loop()
+                key = (sv.name, sv.version)
+                self.ssa_env[key] = val
+                self.ssa_sizes[key] = eff_sz
+                self.ssa_const[key] = eff_c
+            else:
+                self._bind_ssa(sv, val, sz, is_c)
 
     def _view_for_reads(
         self, reads: tuple[SSAVar, ...]
     ) -> tuple[dict[str, Any], dict[str, BigO | None], dict[str, bool]]:
         env = dict(self.name_env)
-        sizes = dict(self.name_sizes)
+        sizes: dict[str, BigO | None] = {
+            k: self._effective_size(v, self.name_sizes.get(k))
+            for k, v in env.items()
+        }
         consts = dict(self.name_const)
         if not self._in_exc_region and not self.pending_finally_exc:
             for sv in reads:
                 key = (sv.name, sv.version)
                 if key in self.ssa_env:
-                    env[sv.name] = self.ssa_env[key]
-                    sizes[sv.name] = self.ssa_sizes.get(key)
+                    val = self.ssa_env[key]
+                    env[sv.name] = val
+                    sizes[sv.name] = self._effective_size(val, self.ssa_sizes.get(key))
                     consts[sv.name] = self.ssa_const.get(key, False)
         return (env, sizes, consts)
 
@@ -952,12 +1081,15 @@ class _SSAInterpreter:
         for pname, pvar in self.cfg.param_vars.items():
             if pname in inputs:
                 val = inputs[pname]
+                psz = var_sizes.get(pname)
+                self._track_obj_initial_size(val, psz)
+                eff_psz = self._effective_size(val, psz)
                 key = (pvar.name, pvar.version)
                 self.ssa_env[key] = val
-                self.ssa_sizes[key] = var_sizes.get(pname)
+                self.ssa_sizes[key] = eff_psz
                 self.ssa_const[key] = False
                 self.name_env[pname] = val
-                self.name_sizes[pname] = var_sizes.get(pname)
+                self.name_sizes[pname] = eff_psz
                 self.name_const[pname] = False
 
         cur_bb_id: int | None = self.cfg.entry_id
@@ -984,11 +1116,12 @@ class _SSAInterpreter:
                 assert isinstance(phi, PhiInstr)
                 if via_exception:
                     if phi.target.name in self.name_env:
+                        pval = self.name_env[phi.target.name]
                         phi_updates.append(
                             (
                                 phi.target,
-                                self.name_env[phi.target.name],
-                                self.name_sizes.get(phi.target.name),
+                                pval,
+                                self._effective_size(pval, self.name_sizes.get(phi.target.name)),
                                 False,
                             )
                         )
@@ -997,31 +1130,39 @@ class _SSAInterpreter:
                     if src_var is not None:
                         skey = (src_var.name, src_var.version)
                         if skey in self.ssa_env:
+                            src_val = self.ssa_env[skey]
                             src_const = self.ssa_const.get(skey, False)
                             if loop_at_hdr is None:
                                 # Non-loop join phis merge control-dependent branches.
                                 src_const = False
                             phi_updates.append(
-                                (phi.target, self.ssa_env[skey], self.ssa_sizes.get(skey), src_const)
+                                (
+                                    phi.target,
+                                    src_val,
+                                    self._effective_size(src_val, self.ssa_sizes.get(skey)),
+                                    src_const,
+                                )
                             )
                         elif phi.target.name in self.name_env:
+                            pval = self.name_env[phi.target.name]
                             phi_updates.append(
                                 (
                                     phi.target,
-                                    self.name_env[phi.target.name],
-                                    self.name_sizes.get(phi.target.name),
+                                    pval,
+                                    self._effective_size(pval, self.name_sizes.get(phi.target.name)),
                                     False,
                                 )
                             )
                 idx += 1
 
             for tgt, val, sz, is_c in phi_updates:
+                eff_sz = self._effective_size(val, sz)
                 key = (tgt.name, tgt.version)
                 self.ssa_env[key] = val
-                self.ssa_sizes[key] = sz
+                self.ssa_sizes[key] = eff_sz
                 self.ssa_const[key] = is_c and _is_const_value(val)
                 self.name_env[tgt.name] = val
-                self.name_sizes[tgt.name] = sz
+                self.name_sizes[tgt.name] = eff_sz
                 self.name_const[tgt.name] = is_c and _is_const_value(val)
 
             # Check closed-constant status for while-loop header phis.
@@ -1137,88 +1278,135 @@ class _SSAInterpreter:
                 return None
             self._step()
             env, sizes, consts = self._view_for_reads(ins.reads)
+            pre_env = dict(env) if ins.walrus_defs else env
+            pre_sizes = dict(sizes) if ins.walrus_defs else sizes
+            pre_consts = dict(consts) if ins.walrus_defs else consts
             sid = ins.scope_id or id(self.fn.node)
-            val, is_c = self.eval_expr(ins.expr, env, sizes, consts, sid)
+            writes, prev_w = self._begin_walrus_scope()
+            try:
+                val, is_c = self.eval_expr(ins.expr, env, sizes, consts, sid)
+            finally:
+                self._expr_walrus_writes = prev_w
+            live_sizes = self._sync_sizes(env, sizes)
             sz = (
-                expr_size_bigo(ins.expr, self.size_map, var_sizes=sizes, mod=self.mod, scope_id=sid)
+                expr_size_bigo(ins.expr, self.size_map, var_sizes=live_sizes, mod=self.mod, scope_id=sid)
                 if self.track_bigo
                 else None
             )
+            self._commit_walrus_defs(ins.walrus_defs, writes, pre_env, pre_sizes, pre_consts)
             self._bind_ssa(ins.target, val, sz, is_c)
             return None
 
         if isinstance(ins, UnpackAssignInstr):
             self._step()
             env, sizes, consts = self._view_for_reads(ins.reads)
+            pre_env = dict(env) if ins.walrus_defs else env
+            pre_sizes = dict(sizes) if ins.walrus_defs else sizes
+            pre_consts = dict(consts) if ins.walrus_defs else consts
             sid = ins.scope_id or id(self.fn.node)
-            val, is_c = self.eval_expr(ins.expr, env, sizes, consts, sid)
-            self._assign_unpack_target(ins.target, val, ins.expr, is_c, env, sizes, consts, sid)
+            writes, prev_w = self._begin_walrus_scope()
+            try:
+                val, is_c = self.eval_expr(ins.expr, env, sizes, consts, sid)
+                self._assign_unpack_target(ins.target, val, ins.expr, is_c, env, sizes, consts, sid)
+            finally:
+                self._expr_walrus_writes = prev_w
+            self._commit_walrus_defs(
+                ins.walrus_defs,
+                writes,
+                pre_env,
+                pre_sizes,
+                pre_consts,
+                skip_name_env=frozenset(v.name for v in ins.defined_vars),
+            )
             return None
 
         if isinstance(ins, AugAssignInstr):
             self._step()
             env, sizes, consts = self._view_for_reads(ins.reads)
+            pre_env = dict(env) if ins.walrus_defs else env
+            pre_sizes = dict(sizes) if ins.walrus_defs else sizes
+            pre_consts = dict(consts) if ins.walrus_defs else consts
             sid = ins.scope_id or id(self.fn.node)
-            rhs, rhs_c = self.eval_expr(ins.value, env, sizes, consts, sid)
-            rhs_sz = (
-                expr_size_bigo(ins.value, self.size_map, var_sizes=sizes, mod=self.mod, scope_id=sid)
-                if self.track_bigo
-                else None
-            )
-            if isinstance(ins.target_ast, ast.Name):
-                tname = ins.target_ast.id
-                if ins.prev_var is not None and not self._in_exc_region and not self.pending_finally_exc:
-                    pkey = (ins.prev_var.name, ins.prev_var.version)
-                    if pkey in self.ssa_env:
-                        cur_val = self.ssa_env[pkey]
-                        cur_sz = self.ssa_sizes.get(pkey)
-                        cur_c = self.ssa_const.get(pkey, False)
-                    elif tname in env:
-                        cur_val = env[tname]
-                        cur_sz = sizes.get(tname)
-                        cur_c = consts.get(tname, False)
+            writes, prev_w = self._begin_walrus_scope()
+            try:
+                rhs, rhs_c = self.eval_expr(ins.value, env, sizes, consts, sid)
+                live_sizes = self._sync_sizes(env, sizes)
+                rhs_sz = (
+                    expr_size_bigo(
+                        ins.value, self.size_map, var_sizes=live_sizes, mod=self.mod, scope_id=sid
+                    )
+                    if self.track_bigo
+                    else None
+                )
+                if isinstance(ins.target_ast, ast.Name):
+                    tname = ins.target_ast.id
+                    if ins.prev_var is not None and not self._in_exc_region and not self.pending_finally_exc:
+                        pkey = (ins.prev_var.name, ins.prev_var.version)
+                        if pkey in self.ssa_env:
+                            cur_val = self.ssa_env[pkey]
+                            cur_sz = self._effective_size(cur_val, self.ssa_sizes.get(pkey))
+                            cur_c = self.ssa_const.get(pkey, False)
+                        elif tname in pre_env:
+                            cur_val = pre_env[tname]
+                            cur_sz = self._effective_size(cur_val, pre_sizes.get(tname))
+                            cur_c = pre_consts.get(tname, False)
+                        else:
+                            raise UnboundLocalError(f"cannot access local variable {tname!r}")
+                    elif tname in pre_env:
+                        cur_val = pre_env[tname]
+                        cur_sz = self._effective_size(cur_val, pre_sizes.get(tname))
+                        cur_c = pre_consts.get(tname, False)
                     else:
                         raise UnboundLocalError(f"cannot access local variable {tname!r}")
-                elif tname in env:
-                    cur_val = env[tname]
-                    cur_sz = sizes.get(tname)
-                    cur_c = consts.get(tname, False)
-                else:
-                    raise UnboundLocalError(f"cannot access local variable {tname!r}")
 
-                res, new_sz = self._apply_inplace_binop(
-                    ins.op, cur_val, rhs, cur_sz, rhs_sz, ins.target_ast, ins.value, sizes, sid
-                )
+                    res, new_sz = self._apply_inplace_binop(
+                        ins.op, cur_val, rhs, cur_sz, rhs_sz, ins.target_ast, ins.value, env, live_sizes, sid
+                    )
+                elif isinstance(ins.target_ast, ast.Subscript):
+                    obj, _ = self.eval_expr(ins.target_ast.value, env, sizes, consts, sid)
+                    idx = self._eval_slice_or_index(ins.target_ast.slice, env, sizes, consts, sid)
+                    cur_val = obj[idx]
+                    live_sizes = self._sync_sizes(env, sizes)
+                    cur_sub_sz = self._effective_size(cur_val, None)
+                    res, _ = self._apply_inplace_binop(
+                        ins.op, cur_val, rhs, cur_sub_sz, rhs_sz, ins.target_ast, ins.value, env, live_sizes, sid
+                    )
+                    obj[idx] = res
+                    if isinstance(idx, slice):
+                        self._set_obj_size(obj, None)
+                    if ins.target_root is not None:
+                        self.name_sizes[ins.target_root] = self._effective_size(obj, None)
+                        self.name_const[ins.target_root] = False
+                else:
+                    raise InterpreterUnsupportedError(
+                        f"Unsupported AugAssign target `{type(ins.target_ast).__name__}`."
+                    )
+            finally:
+                self._expr_walrus_writes = prev_w
+
+            self._commit_walrus_defs(ins.walrus_defs, writes, pre_env, pre_sizes, pre_consts)
+            if isinstance(ins.target_ast, ast.Name):
                 if ins.target_var is not None:
                     self._bind_ssa(ins.target_var, res, new_sz, cur_c and rhs_c)
                 else:
-                    self._bind_name_only(tname, res, new_sz, cur_c and rhs_c)
-                return None
-
-            if isinstance(ins.target_ast, ast.Subscript):
-                obj, _ = self.eval_expr(ins.target_ast.value, env, sizes, consts, sid)
-                idx = self._eval_slice_or_index(ins.target_ast.slice, env, sizes, consts, sid)
-                cur_val = obj[idx]
-                res, _ = self._apply_inplace_binop(
-                    ins.op, cur_val, rhs, None, rhs_sz, ins.target_ast, ins.value, sizes, sid
-                )
-                obj[idx] = res
-                if ins.target_root is not None:
-                    self.name_sizes[ins.target_root] = None
-                    self.name_const[ins.target_root] = False
-                return None
-
-            raise InterpreterUnsupportedError(
-                f"Unsupported AugAssign target `{type(ins.target_ast).__name__}`."
-            )
+                    self._bind_name_only(ins.target_ast.id, res, new_sz, cur_c and rhs_c)
+            return None
 
         if isinstance(ins, IndexSetInstr):
             self._step()
             env, sizes, consts = self._view_for_reads(ins.reads)
+            pre_env = dict(env) if ins.walrus_defs else env
+            pre_sizes = dict(sizes) if ins.walrus_defs else sizes
+            pre_consts = dict(consts) if ins.walrus_defs else consts
             sid = ins.scope_id or id(self.fn.node)
-            # Python evaluates RHS before target container and subscript indices.
-            val, _ = self.eval_expr(ins.value, env, sizes, consts, sid)
-            self._assign_subscript_ast(ins.target_ast, val, ins.value, env, sizes, consts, sid)
+            writes, prev_w = self._begin_walrus_scope()
+            try:
+                # Python evaluates RHS before target container and subscript indices.
+                val, _ = self.eval_expr(ins.value, env, sizes, consts, sid)
+                self._assign_subscript_ast(ins.target_ast, val, ins.value, env, sizes, consts, sid)
+            finally:
+                self._expr_walrus_writes = prev_w
+            self._commit_walrus_defs(ins.walrus_defs, writes, pre_env, pre_sizes, pre_consts)
             return None
 
         if isinstance(ins, AttrSetInstr):
@@ -1227,9 +1415,24 @@ class _SSAInterpreter:
         if isinstance(ins, DeleteInstr):
             self._step()
             env, sizes, consts = self._view_for_reads(ins.reads)
+            pre_env = dict(env) if ins.walrus_defs else env
+            pre_sizes = dict(sizes) if ins.walrus_defs else sizes
+            pre_consts = dict(consts) if ins.walrus_defs else consts
             sid = ins.scope_id or id(self.fn.node)
-            for tgt in ins.targets:
-                self._exec_delete_target(tgt, env, sizes, consts, sid)
+            writes, prev_w = self._begin_walrus_scope()
+            try:
+                for tgt in ins.targets:
+                    self._exec_delete_target(tgt, env, sizes, consts, sid)
+            finally:
+                self._expr_walrus_writes = prev_w
+            self._commit_walrus_defs(
+                ins.walrus_defs,
+                writes,
+                pre_env,
+                pre_sizes,
+                pre_consts,
+                skip_name_env=frozenset(ins.deleted_names),
+            )
             return None
 
         if isinstance(ins, ForIterStepInstr):
@@ -1241,14 +1444,29 @@ class _SSAInterpreter:
             item = frame.pending_item
             frame.pending_item = _UNSET
             env, sizes, consts = self._view_for_reads(ins.reads)
+            pre_env = dict(env) if ins.walrus_defs else env
+            pre_sizes = dict(sizes) if ins.walrus_defs else sizes
+            pre_consts = dict(consts) if ins.walrus_defs else consts
             sid = ins.scope_id or id(self.fn.node)
             item_sz = (
                 frame.iter_bigo
                 if (self.track_bigo and self._is_range_expr(ins.iter_expr, sid) and ins.target.kind == "name")
                 else None
             )
-            self._assign_unpack_target(
-                ins.target, item, None, frame.iter_is_const, env, sizes, consts, sid, override_size=item_sz
+            writes, prev_w = self._begin_walrus_scope()
+            try:
+                self._assign_unpack_target(
+                    ins.target, item, None, frame.iter_is_const, env, sizes, consts, sid, override_size=item_sz
+                )
+            finally:
+                self._expr_walrus_writes = prev_w
+            self._commit_walrus_defs(
+                ins.walrus_defs,
+                writes,
+                pre_env,
+                pre_sizes,
+                pre_consts,
+                skip_name_env=frozenset(v.name for v in ins.defined_vars),
             )
             return None
 
@@ -1257,23 +1475,40 @@ class _SSAInterpreter:
                 return None
             self._step()
             env, sizes, consts = self._view_for_reads(ins.reads)
-            self.eval_expr(ins.expr, env, sizes, consts, ins.scope_id or id(self.fn.node))
+            pre_env = dict(env) if ins.walrus_defs else env
+            pre_sizes = dict(sizes) if ins.walrus_defs else sizes
+            pre_consts = dict(consts) if ins.walrus_defs else consts
+            writes, prev_w = self._begin_walrus_scope()
+            try:
+                self.eval_expr(ins.expr, env, sizes, consts, ins.scope_id or id(self.fn.node))
+            finally:
+                self._expr_walrus_writes = prev_w
+            self._commit_walrus_defs(ins.walrus_defs, writes, pre_env, pre_sizes, pre_consts)
             return None
 
         if isinstance(ins, AssertInstr):
             self._step()
             env, sizes, consts = self._view_for_reads(ins.reads)
+            pre_env = dict(env) if ins.walrus_defs else env
+            pre_sizes = dict(sizes) if ins.walrus_defs else sizes
+            pre_consts = dict(consts) if ins.walrus_defs else consts
             sid = ins.scope_id or id(self.fn.node)
-            cond, cond_c = self.eval_expr(ins.test, env, sizes, consts, sid)
-            if not cond_c:
-                self._mark_enclosing_whiles_nonconst()
-            if not bool(cond):
-                msg = (
-                    self.eval_expr(ins.msg, env, sizes, consts, sid)[0]
-                    if ins.msg is not None
-                    else None
-                )
-                return ("raise", AssertionError() if msg is None else AssertionError(msg))
+            writes, prev_w = self._begin_walrus_scope()
+            try:
+                cond, cond_c = self.eval_expr(ins.test, env, sizes, consts, sid)
+                if not cond_c:
+                    self._mark_enclosing_whiles_nonconst()
+                if not bool(cond):
+                    msg = (
+                        self.eval_expr(ins.msg, env, sizes, consts, sid)[0]
+                        if ins.msg is not None
+                        else None
+                    )
+                    self._commit_walrus_defs(ins.walrus_defs, writes, pre_env, pre_sizes, pre_consts)
+                    return ("raise", AssertionError() if msg is None else AssertionError(msg))
+            finally:
+                self._expr_walrus_writes = prev_w
+            self._commit_walrus_defs(ins.walrus_defs, writes, pre_env, pre_sizes, pre_consts)
             return None
 
         if isinstance(ins, (WithEnterInstr, WithExitInstr)):
@@ -1300,7 +1535,15 @@ class _SSAInterpreter:
             if ins.value is None:
                 return ("return", None)
             env, sizes, consts = self._view_for_reads(ins.reads)
-            val, _ = self.eval_expr(ins.value, env, sizes, consts, ins.scope_id or id(self.fn.node))
+            pre_env = dict(env) if ins.walrus_defs else env
+            pre_sizes = dict(sizes) if ins.walrus_defs else sizes
+            pre_consts = dict(consts) if ins.walrus_defs else consts
+            writes, prev_w = self._begin_walrus_scope()
+            try:
+                val, _ = self.eval_expr(ins.value, env, sizes, consts, ins.scope_id or id(self.fn.node))
+            finally:
+                self._expr_walrus_writes = prev_w
+            self._commit_walrus_defs(ins.walrus_defs, writes, pre_env, pre_sizes, pre_consts)
             return ("return", val)
 
         if isinstance(ins, RaiseInstr):
@@ -1314,16 +1557,24 @@ class _SSAInterpreter:
                     return ("raise", RuntimeError("No active exception to reraise"))
                 return ("raise", self.active_exc_stack[-1][1])
             env, sizes, consts = self._view_for_reads(ins.reads)
+            pre_env = dict(env) if ins.walrus_defs else env
+            pre_sizes = dict(sizes) if ins.walrus_defs else sizes
+            pre_consts = dict(consts) if ins.walrus_defs else consts
             sid = ins.scope_id or id(self.fn.node)
-            raw_exc, _ = self.eval_expr(ins.exc, env, sizes, consts, sid)
-            exc_obj = _coerce_raised_exception(raw_exc)
-            if ins.cause is not None:
-                raw_cause, _ = self.eval_expr(ins.cause, env, sizes, consts, sid)
-                if raw_cause is None:
-                    exc_obj.__cause__ = None
-                    exc_obj.__suppress_context__ = True
-                else:
-                    exc_obj.__cause__ = _coerce_raised_exception(raw_cause)
+            writes, prev_w = self._begin_walrus_scope()
+            try:
+                raw_exc, _ = self.eval_expr(ins.exc, env, sizes, consts, sid)
+                exc_obj = _coerce_raised_exception(raw_exc)
+                if ins.cause is not None:
+                    raw_cause, _ = self.eval_expr(ins.cause, env, sizes, consts, sid)
+                    if raw_cause is None:
+                        exc_obj.__cause__ = None
+                        exc_obj.__suppress_context__ = True
+                    else:
+                        exc_obj.__cause__ = _coerce_raised_exception(raw_cause)
+            finally:
+                self._expr_walrus_writes = prev_w
+            self._commit_walrus_defs(ins.walrus_defs, writes, pre_env, pre_sizes, pre_consts)
             return ("raise", exc_obj)
 
         if isinstance(ins, BranchInstr):
@@ -1358,14 +1609,26 @@ class _SSAInterpreter:
                 if frame is not None:
                     self._pop_and_finalize_frame(frame, exited_early=False)
                 env, sizes, consts = self._view_for_reads(ins.reads)
-                iter_val, iter_c = self.eval_expr(ins.cond, env, sizes, consts, sid)
+                pre_env = dict(env) if ins.walrus_defs else env
+                pre_sizes = dict(sizes) if ins.walrus_defs else sizes
+                pre_consts = dict(consts) if ins.walrus_defs else consts
+                writes, prev_w = self._begin_walrus_scope()
+                try:
+                    iter_val, iter_c = self.eval_expr(ins.cond, env, sizes, consts, sid)
+                finally:
+                    self._expr_walrus_writes = prev_w
+                self._commit_walrus_defs(ins.walrus_defs, writes, pre_env, pre_sizes, pre_consts)
                 if not iter_c:
                     self._mark_enclosing_whiles_nonconst()
-                iter_bigo = (
-                    iter_size_bigo(ins.cond, self.size_map, var_sizes=sizes, mod=self.mod, scope_id=sid)
-                    if self.track_bigo
-                    else BigO.constant()
-                )
+                if not self.track_bigo:
+                    iter_bigo: BigO | None = BigO.constant()
+                elif isinstance(iter_val, _MUTABLE_CONTAINER_TYPES) and id(iter_val) in self._obj_sizes:
+                    iter_bigo = self._obj_sizes[id(iter_val)]
+                else:
+                    live_sizes = self._sync_sizes(env, sizes)
+                    iter_bigo = iter_size_bigo(
+                        ins.cond, self.size_map, var_sizes=live_sizes, mod=self.mod, scope_id=sid
+                    )
                 iterator = iter(iter_val)
                 frame = _ForLoopFrame(
                     loop_ir=loop_ir,
@@ -1395,11 +1658,19 @@ class _SSAInterpreter:
             wframe = self.frames_by_header.get(bb.id)
             assert isinstance(wframe, _WhileLoopFrame)
             env, sizes, consts = self._view_for_reads(ins.reads)
+            pre_env = dict(env) if ins.walrus_defs else env
+            pre_sizes = dict(sizes) if ins.walrus_defs else sizes
+            pre_consts = dict(consts) if ins.walrus_defs else consts
             prev_body = wframe.body_bigo
             wframe.body_bigo = BigO.constant()
-            cond_val, cond_c = self.eval_expr(ins.cond, env, sizes, consts, sid)
-            wframe.cond_bigo = wframe.cond_bigo.add(wframe.body_bigo)
-            wframe.body_bigo = prev_body
+            writes, prev_w = self._begin_walrus_scope()
+            try:
+                cond_val, cond_c = self.eval_expr(ins.cond, env, sizes, consts, sid)
+            finally:
+                self._expr_walrus_writes = prev_w
+                wframe.cond_bigo = wframe.cond_bigo.add(wframe.body_bigo)
+                wframe.body_bigo = prev_body
+            self._commit_walrus_defs(ins.walrus_defs, writes, pre_env, pre_sizes, pre_consts)
             if not cond_c:
                 self._mark_enclosing_whiles_nonconst()
             if bool(cond_val):
@@ -1410,7 +1681,15 @@ class _SSAInterpreter:
             return ("jump", ins.false_bb)
 
         env, sizes, consts = self._view_for_reads(ins.reads)
-        cond_val, cond_c = self.eval_expr(ins.cond, env, sizes, consts, sid)
+        pre_env = dict(env) if ins.walrus_defs else env
+        pre_sizes = dict(sizes) if ins.walrus_defs else sizes
+        pre_consts = dict(consts) if ins.walrus_defs else consts
+        writes, prev_w = self._begin_walrus_scope()
+        try:
+            cond_val, cond_c = self.eval_expr(ins.cond, env, sizes, consts, sid)
+        finally:
+            self._expr_walrus_writes = prev_w
+        self._commit_walrus_defs(ins.walrus_defs, writes, pre_env, pre_sizes, pre_consts)
         if not cond_c:
             self._mark_enclosing_whiles_nonconst()
         return ("jump", ins.true_bb if bool(cond_val) else ins.false_bb)
@@ -1418,31 +1697,38 @@ class _SSAInterpreter:
     def _exec_match_case(self, ins: MatchCaseInstr) -> tuple[str, int]:
         self._step()
         env, sizes, consts = self._view_for_reads(ins.reads)
+        pre_env = dict(env) if ins.walrus_defs else env
+        pre_sizes = dict(sizes) if ins.walrus_defs else sizes
+        pre_consts = dict(consts) if ins.walrus_defs else consts
         sid = ins.scope_id or id(self.fn.node)
         subj_key = id(ins.subject)
-        if subj_key in self._match_subject_cache:
-            subj, subj_c = self._match_subject_cache[subj_key]
-        else:
-            subj, subj_c = self.eval_expr(ins.subject, env, sizes, consts, sid)
-            self._match_subject_cache[subj_key] = (subj, subj_c)
+        writes, prev_w = self._begin_walrus_scope()
+        try:
+            if subj_key in self._match_subject_cache:
+                subj, subj_c = self._match_subject_cache[subj_key]
+            else:
+                subj, subj_c = self.eval_expr(ins.subject, env, sizes, consts, sid)
+                self._match_subject_cache[subj_key] = (subj, subj_c)
 
-        if not subj_c:
-            self._mark_enclosing_whiles_nonconst()
-
-        captures: dict[str, Any] = {}
-        matched = self._match_pattern(ins.pattern, subj, captures, env, sizes, consts, sid)
-        if matched and ins.guard is not None:
-            guard_env = dict(env)
-            guard_env.update(captures)
-            guard_sizes = dict(sizes)
-            guard_consts = dict(consts)
-            for cname in captures:
-                guard_sizes[cname] = None
-                guard_consts[cname] = subj_c and _is_const_value(captures[cname])
-            gval, gc = self.eval_expr(ins.guard, guard_env, guard_sizes, guard_consts, sid)
-            if not gc:
+            if not subj_c:
                 self._mark_enclosing_whiles_nonconst()
-            matched = bool(gval)
+
+            captures: dict[str, Any] = {}
+            matched = self._match_pattern(ins.pattern, subj, captures, env, sizes, consts, sid)
+            if matched and ins.guard is not None:
+                guard_env = dict(env)
+                guard_env.update(captures)
+                guard_sizes = self._sync_sizes(env, sizes)
+                guard_consts = dict(consts)
+                for cname in captures:
+                    guard_sizes[cname] = self._effective_size(captures[cname], None)
+                    guard_consts[cname] = subj_c and _is_const_value(captures[cname])
+                gval, gc = self.eval_expr(ins.guard, guard_env, guard_sizes, guard_consts, sid)
+                if not gc:
+                    self._mark_enclosing_whiles_nonconst()
+                matched = bool(gval)
+        finally:
+            self._expr_walrus_writes = prev_w
 
         if matched:
             self._match_subject_cache.pop(subj_key, None)
@@ -1453,7 +1739,16 @@ class _SSAInterpreter:
                     self._bind_ssa(sv, cval, None, subj_c)
                 else:
                     self._bind_name_only(cname, cval, None, subj_c)
+            self._commit_walrus_defs(
+                ins.walrus_defs,
+                writes,
+                pre_env,
+                pre_sizes,
+                pre_consts,
+                skip_unwritten=frozenset(captures),
+            )
             return ("jump", ins.true_bb)
+        self._commit_walrus_defs(ins.walrus_defs, writes, pre_env, pre_sizes, pre_consts)
         if ins.false_bb == ins.true_bb:
             self._match_subject_cache.pop(subj_key, None)
         return ("jump", ins.false_bb)
@@ -1687,8 +1982,16 @@ class _SSAInterpreter:
         if em.exc_type is None:
             return True
         env, sizes, consts = self._view_for_reads(em.reads)
+        pre_env = dict(env) if em.walrus_defs else env
+        pre_sizes = dict(sizes) if em.walrus_defs else sizes
+        pre_consts = dict(consts) if em.walrus_defs else consts
         sid = em.scope_id or id(self.fn.node)
-        etype, _ = self.eval_expr(em.exc_type, env, sizes, consts, sid)
+        writes, prev_w = self._begin_walrus_scope()
+        try:
+            etype, _ = self.eval_expr(em.exc_type, env, sizes, consts, sid)
+        finally:
+            self._expr_walrus_writes = prev_w
+        self._commit_walrus_defs(em.walrus_defs, writes, pre_env, pre_sizes, pre_consts)
         if isinstance(etype, type) and issubclass(etype, BaseException):
             return isinstance(exc, etype)
         if isinstance(etype, tuple) and all(
@@ -1713,7 +2016,10 @@ class _SSAInterpreter:
         if tgt.kind == "name" and tgt.var is not None:
             sz = override_size
             if sz is None and rhs_expr is not None and self.track_bigo:
-                sz = expr_size_bigo(rhs_expr, self.size_map, var_sizes=sizes, mod=self.mod, scope_id=sid)
+                live_sizes = self._sync_sizes(env, sizes)
+                sz = expr_size_bigo(
+                    rhs_expr, self.size_map, var_sizes=live_sizes, mod=self.mod, scope_id=sid
+                )
             self._bind_ssa(tgt.var, val, sz, is_const)
             return
         if tgt.kind == "subscript" and isinstance(tgt.target_ast, ast.Subscript):
@@ -1768,17 +2074,25 @@ class _SSAInterpreter:
     ) -> None:
         container, _ = self.eval_expr(tgt.value, env, sizes, consts, sid)
         idx = self._eval_slice_or_index(tgt.slice, env, sizes, consts, sid)
+        live_sizes = self._sync_sizes(env, sizes)
         if isinstance(idx, slice):
             rep = self._materialize_iterable(val, "slice assignment")
+            rsz: BigO | None = None
             if isinstance(container, (list, bytearray)):
                 self._check_seq_alloc(len(container) + len(rep), "slice assignment")
                 if self.track_bigo:
-                    csz = expr_size_bigo(tgt.value, self.size_map, var_sizes=sizes, mod=self.mod, scope_id=sid)
-                    rsz = (
-                        iter_size_bigo(rhs_expr, self.size_map, var_sizes=sizes, mod=self.mod, scope_id=sid)
-                        if rhs_expr is not None
-                        else None
+                    csz = self._effective_size(
+                        container,
+                        expr_size_bigo(
+                            tgt.value, self.size_map, var_sizes=live_sizes, mod=self.mod, scope_id=sid
+                        ),
                     )
+                    if isinstance(val, _MUTABLE_CONTAINER_TYPES) and id(val) in self._obj_sizes:
+                        rsz = self._obj_sizes[id(val)]
+                    elif rhs_expr is not None:
+                        rsz = iter_size_bigo(
+                            rhs_expr, self.size_map, var_sizes=live_sizes, mod=self.mod, scope_id=sid
+                        )
                     if len(container) > 0:
                         if csz is None:
                             raise InterpreterUnsupportedError("Cannot bound slice assignment target size.")
@@ -1788,12 +2102,18 @@ class _SSAInterpreter:
                             raise InterpreterUnsupportedError("Cannot bound slice assignment RHS size.")
                         self._record_bigo(rsz)
             container[idx] = rep
+            if isinstance(container, _MUTABLE_CONTAINER_TYPES):
+                self._grow_obj_size(container, rsz)
         else:
             container[idx] = val
+            if isinstance(container, dict):
+                self._grow_obj_size(container, BigO.constant())
         root = _ast_root_name(tgt.value)
         if root is not None:
             self.name_const[root] = False
-            if isinstance(idx, slice):
+            if isinstance(container, _MUTABLE_CONTAINER_TYPES) and id(container) in self._obj_sizes:
+                self.name_sizes[root] = self._obj_sizes[id(container)]
+            elif isinstance(idx, slice) or isinstance(container, dict):
                 self.name_sizes[root] = None
 
     def _exec_delete_target(
@@ -1816,16 +2136,23 @@ class _SSAInterpreter:
         if isinstance(tgt, ast.Subscript):
             container, _ = self.eval_expr(tgt.value, env, sizes, consts, sid)
             idx = self._eval_slice_or_index(tgt.slice, env, sizes, consts, sid)
+            live_sizes = self._sync_sizes(env, sizes)
             if isinstance(container, (list, bytearray)):
                 is_tail = isinstance(idx, int) and (idx == -1 or idx == len(container) - 1)
                 if not is_tail:
                     self._step(len(container))
                     if self.track_bigo and len(container) > 0:
-                        csz = expr_size_bigo(tgt.value, self.size_map, var_sizes=sizes, mod=self.mod, scope_id=sid)
+                        csz = self._effective_size(
+                            container,
+                            expr_size_bigo(
+                                tgt.value, self.size_map, var_sizes=live_sizes, mod=self.mod, scope_id=sid
+                            ),
+                        )
                         if csz is None:
                             raise InterpreterUnsupportedError("Cannot bound linear list deletion.")
                         self._record_bigo(csz)
             del container[idx]
+            self._shrink_obj_size(container)
             return
         if isinstance(tgt, (ast.Tuple, ast.List)):
             for elt in tgt.elts:
@@ -1957,50 +2284,71 @@ class _SSAInterpreter:
         b_sz: BigO | None,
         lhs_node: ast.expr,
         rhs_node: ast.expr,
+        env: Mapping[str, Any],
         sizes: Mapping[str, BigO | None],
         sid: int,
     ) -> tuple[Any, BigO | None]:
+        live_sizes = self._sync_sizes(env, sizes)
+        eff_a_sz = self._effective_size(a, a_sz)
+        eff_b_sz = self._effective_size(b, b_sz)
         # Mutable in-place container operations preserve aliasing semantics.
         if isinstance(op, ast.Add) and isinstance(a, (list, bytearray)):
             items = self._materialize_iterable(b, "in-place sequence extension")
             if len(a) + len(items) > _MAX_SEQ_LEN:
                 raise StepLimitExceededError("In-place list extension exceeds max length.")
-            if self.track_bigo and items:
-                rsz = iter_size_bigo(rhs_node, self.size_map, var_sizes=sizes, mod=self.mod, scope_id=sid)
-                if rsz is None:
-                    raise InterpreterUnsupportedError("Cannot bound in-place sequence extension.")
-                self._record_bigo(rsz)
-                new_sz = a_sz.add(rsz) if a_sz is not None else None
-            else:
-                new_sz = a_sz
+            rsz: BigO | None = None
+            if self.track_bigo:
+                if isinstance(b, _MUTABLE_CONTAINER_TYPES) and id(b) in self._obj_sizes:
+                    rsz = self._obj_sizes[id(b)]
+                else:
+                    rsz = iter_size_bigo(
+                        rhs_node, self.size_map, var_sizes=live_sizes, mod=self.mod, scope_id=sid
+                    )
+                if items:
+                    if rsz is None:
+                        raise InterpreterUnsupportedError("Cannot bound in-place sequence extension.")
+                    self._record_bigo(rsz)
             a += items
-            return (a, new_sz)
+            self._grow_obj_size(a, rsz)
+            return (a, self._effective_size(a, None))
 
         if isinstance(op, ast.Mult) and isinstance(a, (list, bytearray)) and isinstance(b, int):
+            prod: BigO | None = None
             if b > 0 and len(a) > 0:
                 est = len(a) * b
                 self._check_seq_alloc(est, "in-place sequence repetition")
                 if self.track_bigo:
-                    if a_sz is None or b_sz is None:
+                    if eff_a_sz is None or eff_b_sz is None:
                         raise InterpreterUnsupportedError("Cannot bound in-place sequence repetition.")
-                    prod = self._safe_mul_bigo(a_sz, b_sz, "in-place repeat")
+                    prod = self._safe_mul_bigo(eff_a_sz, eff_b_sz, "in-place repeat")
                     self._record_bigo(prod)
-                    a *= b
-                    return (a, prod)
             a *= b
-            return (a, BigO.constant() if len(a) == 0 else a_sz)
+            if not self.track_bigo or self._in_unbounded_or_while_loop():
+                self._set_obj_size(a, None)
+            elif len(a) == 0:
+                self._set_obj_size(a, BigO.constant())
+            elif prod is not None:
+                self._set_obj_size(a, prod)
+            elif eff_a_sz is not None and eff_b_sz is not None:
+                self._set_obj_size(a, self._safe_mul_bigo(eff_a_sz, eff_b_sz, "in-place repeat"))
+            else:
+                self._set_obj_size(a, None)
+            return (a, self._effective_size(a, None))
 
         if isinstance(op, (ast.BitOr, ast.BitAnd, ast.Sub, ast.BitXor)) and isinstance(a, set):
             if isinstance(b, (set, frozenset)):
                 self._check_seq_alloc(len(a) + len(b), "in-place set operation")
                 if self.track_bigo and (len(a) > 0 or len(b) > 0):
-                    if a_sz is None or b_sz is None:
+                    if eff_a_sz is None or eff_b_sz is None:
                         raise InterpreterUnsupportedError("Cannot bound in-place set operation.")
-                    self._record_bigo(a_sz.add(b_sz))
+                    self._record_bigo(eff_a_sz.add(eff_b_sz))
             fn_op = _INPLACE_OPS[type(op)]
             res = fn_op(a, b)
-            new_sz = a_sz.add(b_sz) if (a_sz is not None and b_sz is not None) else None
-            return (res, new_sz)
+            if isinstance(op, (ast.BitOr, ast.BitXor)):
+                self._grow_obj_size(res, eff_b_sz)
+            else:
+                self._shrink_obj_size(res)
+            return (res, self._effective_size(res, None))
 
         if isinstance(op, ast.BitOr) and isinstance(a, dict):
             items_len = len(b) if isinstance(b, Mapping) else None
@@ -2009,17 +2357,17 @@ class _SSAInterpreter:
                     raise StepLimitExceededError("In-place dict merge exceeds max length.")
                 self._step(items_len)
                 if self.track_bigo and items_len > 0:
-                    if b_sz is None:
+                    if eff_b_sz is None:
                         raise InterpreterUnsupportedError("Cannot bound in-place dict merge.")
-                    self._record_bigo(b_sz)
+                    self._record_bigo(eff_b_sz)
             a |= b
-            new_sz = a_sz.add(b_sz) if (a_sz is not None and b_sz is not None) else None
-            return (a, new_sz)
+            self._grow_obj_size(a, eff_b_sz)
+            return (a, self._effective_size(a, None))
 
         synth = ast.BinOp(left=lhs_node, op=op, right=rhs_node)
-        res = self._apply_binop(op, a, b, synth, sizes, sid)
+        res = self._apply_binop(op, a, b, synth, live_sizes, sid)
         new_sz = (
-            expr_size_bigo(synth, self.size_map, var_sizes=sizes, mod=self.mod, scope_id=sid)
+            expr_size_bigo(synth, self.size_map, var_sizes=live_sizes, mod=self.mod, scope_id=sid)
             if self.track_bigo
             else None
         )
@@ -2127,19 +2475,27 @@ class _SSAInterpreter:
 
         if isinstance(node, ast.NamedExpr):
             val, is_c = self.eval_expr(node.value, env, sizes, consts, sid)
+            live_sizes = self._sync_sizes(env, sizes)
             sz = (
-                expr_size_bigo(node.value, self.size_map, var_sizes=sizes, mod=self.mod, scope_id=sid)
+                expr_size_bigo(
+                    node.value, self.size_map, var_sizes=live_sizes, mod=self.mod, scope_id=sid
+                )
                 if self.track_bigo
                 else None
             )
-            self._bind_name_only(node.target.id, val, sz, is_c)
+            self._track_obj_initial_size(val, sz)
+            eff_sz = self._effective_size(val, sz)
+            eff_c = is_c and _is_const_value(val) and not self._in_nonconst_loop()
+            self._bind_name_only(node.target.id, val, eff_sz, is_c)
+            if self._expr_walrus_writes is not None:
+                self._expr_walrus_writes[node.target.id] = (val, eff_sz, eff_c)
             if isinstance(env, dict):
                 env[node.target.id] = val
             if isinstance(sizes, dict):
-                sizes[node.target.id] = sz
+                sizes[node.target.id] = eff_sz
             if isinstance(consts, dict):
-                consts[node.target.id] = is_c and _is_const_value(val)
-            return (val, is_c)
+                consts[node.target.id] = eff_c
+            return (val, eff_c)
 
         if isinstance(node, ast.UnaryOp):
             v, vc = self.eval_expr(node.operand, env, sizes, consts, sid)
@@ -2156,7 +2512,8 @@ class _SSAInterpreter:
         if isinstance(node, ast.BinOp):
             lv, lc = self.eval_expr(node.left, env, sizes, consts, sid)
             rv, rc = self.eval_expr(node.right, env, sizes, consts, sid)
-            res = self._apply_binop(node.op, lv, rv, node, sizes, sid)
+            live_sizes = self._sync_sizes(env, sizes)
+            res = self._apply_binop(node.op, lv, rv, node, live_sizes, sid)
             return (res, lc and rc and _is_const_value(res))
 
         if isinstance(node, ast.BoolOp):
@@ -2201,14 +2558,27 @@ class _SSAInterpreter:
                     else:
                         self._step(len(right))
                     if self.track_bigo and len(right) > 0:
-                        rsz = expr_size_bigo(comp, self.size_map, var_sizes=sizes, mod=self.mod, scope_id=sid)
+                        live_sizes = self._sync_sizes(env, sizes)
+                        rsz = self._effective_size(
+                            right,
+                            expr_size_bigo(
+                                comp, self.size_map, var_sizes=live_sizes, mod=self.mod, scope_id=sid
+                            ),
+                        )
                         if rsz is None:
                             raise InterpreterUnsupportedError("Cannot bound linear membership test.")
                         if isinstance(right, (str, bytes, bytearray)) and isinstance(
                             left, (str, bytes, bytearray)
                         ) and len(left) > 0:
-                            lsz = expr_size_bigo(
-                                left_node, self.size_map, var_sizes=sizes, mod=self.mod, scope_id=sid
+                            lsz = self._effective_size(
+                                left,
+                                expr_size_bigo(
+                                    left_node,
+                                    self.size_map,
+                                    var_sizes=live_sizes,
+                                    mod=self.mod,
+                                    scope_id=sid,
+                                ),
                             )
                             if lsz is None:
                                 raise InterpreterUnsupportedError("Cannot bound substring membership test.")
@@ -2219,8 +2589,15 @@ class _SSAInterpreter:
                                 self._record_bigo(rsz)
                             elif l_eq is not None:
                                 self._step(len(right) * max(0, l_eq - 1))
-                                lsz = expr_size_bigo(
-                                    left_node, self.size_map, var_sizes=sizes, mod=self.mod, scope_id=sid
+                                lsz = self._effective_size(
+                                    left,
+                                    expr_size_bigo(
+                                        left_node,
+                                        self.size_map,
+                                        var_sizes=live_sizes,
+                                        mod=self.mod,
+                                        scope_id=sid,
+                                    ),
                                 )
                                 if lsz is None:
                                     raise InterpreterUnsupportedError(
@@ -2241,8 +2618,19 @@ class _SSAInterpreter:
                     cmp_len = min(len(left), len(right))
                     self._step(cmp_len)
                     if self.track_bigo and cmp_len > 0:
-                        lsz = expr_size_bigo(left_node, self.size_map, var_sizes=sizes, mod=self.mod, scope_id=sid)
-                        rsz = expr_size_bigo(comp, self.size_map, var_sizes=sizes, mod=self.mod, scope_id=sid)
+                        live_sizes = self._sync_sizes(env, sizes)
+                        lsz = self._effective_size(
+                            left,
+                            expr_size_bigo(
+                                left_node, self.size_map, var_sizes=live_sizes, mod=self.mod, scope_id=sid
+                            ),
+                        )
+                        rsz = self._effective_size(
+                            right,
+                            expr_size_bigo(
+                                comp, self.size_map, var_sizes=live_sizes, mod=self.mod, scope_id=sid
+                            ),
+                        )
                         if lsz == BigO.constant() or rsz == BigO.constant():
                             pass
                         elif lsz is None or rsz is None:
@@ -2290,8 +2678,12 @@ class _SSAInterpreter:
                     if len(out) + len(mapping_val) > _MAX_SEQ_LEN:
                         raise StepLimitExceededError("Dict literal exceeds safe max length.")
                     if self.track_bigo and len(mapping_val) > 0:
-                        msz = expr_size_bigo(
-                            v_node, self.size_map, var_sizes=sizes, mod=self.mod, scope_id=sid
+                        live_sizes = self._sync_sizes(env, sizes)
+                        msz = self._effective_size(
+                            mapping_val,
+                            expr_size_bigo(
+                                v_node, self.size_map, var_sizes=live_sizes, mod=self.mod, scope_id=sid
+                            ),
                         )
                         if msz is None:
                             raise InterpreterUnsupportedError("Cannot bound dict unpacking complexity.")
@@ -2328,8 +2720,16 @@ class _SSAInterpreter:
                     if not isinstance(obj, range):
                         self._check_seq_alloc(sliced_len, "slice copy")
                         if self.track_bigo and sliced_len > 0 and not _is_const_bounded_slice(node.slice):
-                            osz = expr_size_bigo(
-                                node.value, self.size_map, var_sizes=sizes, mod=self.mod, scope_id=sid
+                            live_sizes = self._sync_sizes(env, sizes)
+                            osz = self._effective_size(
+                                obj,
+                                expr_size_bigo(
+                                    node.value,
+                                    self.size_map,
+                                    var_sizes=live_sizes,
+                                    mod=self.mod,
+                                    scope_id=sid,
+                                ),
                             )
                             if osz is None:
                                 raise InterpreterUnsupportedError(
@@ -2413,7 +2813,11 @@ class _SSAInterpreter:
         val, _ = self.eval_expr(expr, env, sizes, consts, sid)
         items = self._materialize_iterable(val, "starred unpacking")
         if self.track_bigo and items:
-            isz = iter_size_bigo(expr, self.size_map, var_sizes=sizes, mod=self.mod, scope_id=sid)
+            if isinstance(val, _MUTABLE_CONTAINER_TYPES) and id(val) in self._obj_sizes:
+                isz = self._obj_sizes[id(val)]
+            else:
+                live_sizes = self._sync_sizes(env, sizes)
+                isz = iter_size_bigo(expr, self.size_map, var_sizes=live_sizes, mod=self.mod, scope_id=sid)
             if isz is None:
                 raise InterpreterUnsupportedError("Cannot bound starred unpacking complexity.")
             self._record_bigo(isz)
@@ -2448,13 +2852,16 @@ class _SSAInterpreter:
     ) -> list[Any]:
         child_sid = self._child_scope_id(node, sid)
         out: list[Any] = []
+        comp_env = dict(env)
+        comp_sizes = dict(sizes)
+        comp_consts = dict(consts)
         for item in self._iter_comp_lazy(
             elt=node.elt,
             gens=node.generators,
             idx=0,
-            env=dict(env),
-            sizes=dict(sizes),
-            consts=dict(consts),
+            env=comp_env,
+            sizes=comp_sizes,
+            consts=comp_consts,
             outer_sid=sid,
             child_sid=child_sid,
             mult=BigO.constant(),
@@ -2462,6 +2869,14 @@ class _SSAInterpreter:
             if len(out) >= _MAX_SEQ_LEN:
                 raise StepLimitExceededError("Comprehension output exceeds safe max length.")
             out.append(item)
+        if self._expr_walrus_writes:
+            for wname, (wval, wsz, wc) in self._expr_walrus_writes.items():
+                if isinstance(env, dict):
+                    env[wname] = wval
+                if isinstance(sizes, dict):
+                    sizes[wname] = wsz
+                if isinstance(consts, dict):
+                    consts[wname] = wc
         return out
 
     def _eval_dict_comp(
@@ -2474,13 +2889,16 @@ class _SSAInterpreter:
     ) -> list[tuple[Any, Any]]:
         child_sid = self._child_scope_id(node, sid)
         out: list[tuple[Any, Any]] = []
+        comp_env = dict(env)
+        comp_sizes = dict(sizes)
+        comp_consts = dict(consts)
         for pair in self._iter_comp_lazy(
             elt=(node.key, node.value),
             gens=node.generators,
             idx=0,
-            env=dict(env),
-            sizes=dict(sizes),
-            consts=dict(consts),
+            env=comp_env,
+            sizes=comp_sizes,
+            consts=comp_consts,
             outer_sid=sid,
             child_sid=child_sid,
             mult=BigO.constant(),
@@ -2488,6 +2906,14 @@ class _SSAInterpreter:
             if len(out) >= _MAX_SEQ_LEN:
                 raise StepLimitExceededError("Dict comprehension output exceeds safe max length.")
             out.append(pair)
+        if self._expr_walrus_writes:
+            for wname, (wval, wsz, wc) in self._expr_walrus_writes.items():
+                if isinstance(env, dict):
+                    env[wname] = wval
+                if isinstance(sizes, dict):
+                    sizes[wname] = wsz
+                if isinstance(consts, dict):
+                    consts[wname] = wc
         return out
 
     def _iter_comp_lazy(
@@ -2531,12 +2957,17 @@ class _SSAInterpreter:
         it_val, it_c = self.eval_expr(gen.iter, env, sizes, consts, eval_sid)
         if not it_c:
             self._mark_enclosing_whiles_nonconst()
-        gsz = (
-            iter_size_bigo(gen.iter, self.size_map, var_sizes=sizes, mod=self.mod, scope_id=eval_sid)
-            if self.track_bigo
-            else BigO.constant()
-        )
+        if not self.track_bigo:
+            gsz: BigO | None = BigO.constant()
+        elif isinstance(it_val, _MUTABLE_CONTAINER_TYPES) and id(it_val) in self._obj_sizes:
+            gsz = self._obj_sizes[id(it_val)]
+        else:
+            live_sizes = self._sync_sizes(env, sizes)
+            gsz = iter_size_bigo(
+                gen.iter, self.size_map, var_sizes=live_sizes, mod=self.mod, scope_id=eval_sid
+            )
         is_range = self._is_range_expr(gen.iter, eval_sid)
+        gen_target_names = {n for n, _ in collect_target_names(gen.target)}
         next_mult: BigO | None = None
         entered = False
         for item in it_val:
@@ -2553,6 +2984,12 @@ class _SSAInterpreter:
                 else:
                     next_mult = BigO.constant()
             assert next_mult is not None
+            if self._expr_walrus_writes:
+                for wname, (wval, wsz, wc) in self._expr_walrus_writes.items():
+                    if wname not in gen_target_names:
+                        env[wname] = wval
+                        sizes[wname] = wsz
+                        consts[wname] = wc
             sub_env = dict(env)
             sub_sizes = dict(sizes)
             sub_consts = dict(consts)
@@ -2703,7 +3140,13 @@ class _SSAInterpreter:
                     raise TypeError(f"argument after ** must be a mapping, not {type(mval).__name__}")
                 self._check_seq_alloc(len(mval), "**kwargs unpacking")
                 if self.track_bigo and len(mval) > 0:
-                    msz = expr_size_bigo(kw.value, self.size_map, var_sizes=sizes, mod=self.mod, scope_id=sid)
+                    live_sizes = self._sync_sizes(env, sizes)
+                    msz = self._effective_size(
+                        mval,
+                        expr_size_bigo(
+                            kw.value, self.size_map, var_sizes=live_sizes, mod=self.mod, scope_id=sid
+                        ),
+                    )
                     if msz is None:
                         raise InterpreterUnsupportedError("Cannot bound **kwargs unpacking complexity.")
                     self._record_bigo(msz)
@@ -2749,9 +3192,14 @@ class _SSAInterpreter:
         )
         is_unbound_type_method = (
             isinstance(node.func, ast.Attribute)
-            and isinstance(node.func.value, ast.Name)
-            and node.func.value.id in _SAFE_BUILTIN_TYPES
-            and node.func.value.id not in env
+            and not (isinstance(node.func.value, ast.Name) and node.func.value.id in env)
+            and (
+                is_unbound_container_call(node, self.mod, sid)
+                or (
+                    isinstance(node.func.value, ast.Name)
+                    and node.func.value.id in _SAFE_BUILTIN_TYPES
+                )
+            )
         )
         if (
             isinstance(node.func, ast.Attribute)
@@ -2770,6 +3218,22 @@ class _SSAInterpreter:
             if not args:
                 raise TypeError(f"descriptor '{node.func.attr}' requires a receiver argument")
             recv = args[0]
+            expected_type: type[Any] | None = None
+            fval = node.func.value
+            if isinstance(fval, ast.Name):
+                tname = fval.id
+                if self.mod.scope is not None and sid in self.mod.scope.scopes:
+                    tref = self.mod.scope.resolve_name(fval.id, sid)
+                    if tref.canonical is not None:
+                        tname = tref.canonical.removeprefix("builtins.")
+                expected_type = _UNBOUND_BUILTIN_TYPE_MAP.get(tname)
+            elif isinstance(fval, ast.Attribute):
+                expected_type = _UNBOUND_BUILTIN_TYPE_MAP.get(fval.attr)
+            if expected_type is not None and not isinstance(recv, expected_type):
+                raise TypeError(
+                    f"descriptor '{node.func.attr}' for '{expected_type.__name__}' objects "
+                    f"doesn't apply to a '{type(recv).__name__}' object"
+                )
             recv_c = False
             recv_node_override = arg_nodes[0]
             args = args[1:]
@@ -2835,6 +3299,7 @@ class _SSAInterpreter:
                     if isinstance(a, int):
                         _check_bigint_limit(a, "math.gcd")
                 if self.track_bigo:
+                    live_sizes = self._sync_sizes(env, sizes)
                     cb = infer_expr_complexity(
                         node,
                         self.fn,
@@ -2842,7 +3307,7 @@ class _SSAInterpreter:
                         self.size_map,
                         self.callgraph,
                         self.stubs,
-                        var_sizes=sizes,
+                        var_sizes=live_sizes,
                         var_types=self._var_types_from_env(env),
                         scope_id=sid,
                         cfgs=self.cfgs,
@@ -2865,6 +3330,7 @@ class _SSAInterpreter:
                 kwargs,
                 arg_nodes,
                 args_c,
+                env,
                 sizes,
                 sid,
                 recv_node_override=recv_node_override,
@@ -2876,7 +3342,17 @@ class _SSAInterpreter:
         if callee_pair is not None:
             callee_key, callee_fn, callee_mod = callee_pair
             return self._eval_workspace_call(
-                callee_key, callee_fn, callee_mod, node, args, kwargs, arg_nodes, kw_nodes, sizes, sid
+                callee_key,
+                callee_fn,
+                callee_mod,
+                node,
+                args,
+                kwargs,
+                arg_nodes,
+                kw_nodes,
+                env,
+                sizes,
+                sid,
             )
 
         raise InterpreterUnsupportedError(f"Unsupported call `{ast.unparse(node)}` in safe interpreter.")
@@ -2951,7 +3427,13 @@ class _SSAInterpreter:
             res = self._safe_str_or_repr(args[0], is_repr=(canon == "builtins.repr"))
             if self.track_bigo and not isinstance(args[0], (bool, type(None), float)) and len(res) > 0:
                 if arg_nodes[0] is not None:
-                    asz = expr_size_bigo(arg_nodes[0], self.size_map, var_sizes=sizes, mod=self.mod, scope_id=sid)
+                    live_sizes = self._sync_sizes(env, sizes)
+                    asz = self._effective_size(
+                        args[0],
+                        expr_size_bigo(
+                            arg_nodes[0], self.size_map, var_sizes=live_sizes, mod=self.mod, scope_id=sid
+                        ),
+                    )
                     if asz is None:
                         raise InterpreterUnsupportedError(f"Cannot bound `{canon}` complexity.")
                     if isinstance(args[0], int):
@@ -2973,6 +3455,7 @@ class _SSAInterpreter:
                 return (True, bfn(**kwargs), canon == "builtins.tuple")
 
             it_arg = args[0]
+            live_sizes = self._sync_sizes(env, sizes)
             if canon in _SHORT_CIRCUIT_BUILTINS:
                 if kwargs or len(args) != 1:
                     raise TypeError(f"{canon} takes exactly one argument")
@@ -3001,7 +3484,9 @@ class _SSAInterpreter:
                     except StopIteration:
                         has_more = False
                 if self.track_bigo and count > 0 and not (stopped_early and count == 1 and has_more):
-                    self._record_iter_arg_bigo(canon, arg_nodes[0], sizes, sid, nlogn=False)
+                    self._record_iter_arg_bigo(
+                        canon, arg_nodes[0], live_sizes, sid, nlogn=False, iter_val=it_arg
+                    )
                 return (True, result, args_c and not isinstance(it_arg, _LazyGenExp))
 
             items = self._materialize_iterable(it_arg, canon)
@@ -3009,10 +3494,14 @@ class _SSAInterpreter:
             if canon == "builtins.sorted":
                 self._step(int(n * math.log2(max(n, 2))))
                 if self.track_bigo and n > 0:
-                    self._record_iter_arg_bigo(canon, arg_nodes[0], sizes, sid, nlogn=True)
+                    self._record_iter_arg_bigo(
+                        canon, arg_nodes[0], live_sizes, sid, nlogn=True, iter_val=it_arg
+                    )
                 return (True, sorted(items, **kwargs), False)
             if self.track_bigo and n > 0:
-                self._record_iter_arg_bigo(canon, arg_nodes[0], sizes, sid, nlogn=False)
+                self._record_iter_arg_bigo(
+                    canon, arg_nodes[0], live_sizes, sid, nlogn=False, iter_val=it_arg
+                )
             if canon == "builtins.dict":
                 if isinstance(it_arg, Mapping):
                     return (True, dict(it_arg, **kwargs), False)
@@ -3065,10 +3554,18 @@ class _SSAInterpreter:
         sid: int,
         *,
         nlogn: bool,
+        iter_val: Any = _UNSET,
     ) -> None:
-        if arg_node is None:
+        if (
+            iter_val is not _UNSET
+            and isinstance(iter_val, _MUTABLE_CONTAINER_TYPES)
+            and id(iter_val) in self._obj_sizes
+        ):
+            isz = self._obj_sizes[id(iter_val)]
+        elif arg_node is None:
             raise InterpreterUnsupportedError(f"Cannot bound variadic argument to `{label}`.")
-        isz = iter_size_bigo(arg_node, self.size_map, var_sizes=sizes, mod=self.mod, scope_id=sid)
+        else:
+            isz = iter_size_bigo(arg_node, self.size_map, var_sizes=sizes, mod=self.mod, scope_id=sid)
         if isz is None:
             raise InterpreterUnsupportedError(f"Cannot bound iterable size for `{label}`.")
         if nlogn and isz != BigO.constant():
@@ -3087,6 +3584,7 @@ class _SSAInterpreter:
         sizes: Mapping[str, BigO | None],
         sid: int,
     ) -> None:
+        live_sizes = self._sync_sizes(env, sizes)
         cb = infer_expr_complexity(
             node,
             self.fn,
@@ -3094,7 +3592,7 @@ class _SSAInterpreter:
             self.size_map,
             self.callgraph,
             self.stubs,
-            var_sizes=sizes,
+            var_sizes=live_sizes,
             var_types=self._var_types_from_env(env),
             scope_id=sid,
             cfgs=self.cfgs,
@@ -3113,6 +3611,7 @@ class _SSAInterpreter:
         kwargs: dict[str, Any],
         arg_nodes: list[ast.expr | None],
         args_c: bool,
+        env: Mapping[str, Any],
         sizes: Mapping[str, BigO | None],
         sid: int,
         *,
@@ -3120,12 +3619,22 @@ class _SSAInterpreter:
     ) -> tuple[Any, bool]:
         assert isinstance(node.func, ast.Attribute)
         recv_node = recv_node_override if recv_node_override is not None else node.func.value
-        recv_sz = (
-            expr_size_bigo(recv_node, self.size_map, var_sizes=sizes, mod=self.mod, scope_id=sid)
-            if (self.track_bigo and recv_node is not None)
-            else None
-        )
+        live_sizes = self._sync_sizes(env, sizes)
+        if isinstance(recv, _MUTABLE_CONTAINER_TYPES) and id(recv) in self._obj_sizes:
+            recv_sz = self._obj_sizes[id(recv)]
+        elif self.track_bigo and recv_node is not None:
+            recv_sz = expr_size_bigo(
+                recv_node, self.size_map, var_sizes=live_sizes, mod=self.mod, scope_id=sid
+            )
+        else:
+            recv_sz = None
         root = _ast_root_name(recv_node) if recv_node is not None else None
+
+        def _sync_root_cache() -> None:
+            if root is not None:
+                self.name_const[root] = False
+                if isinstance(recv, _MUTABLE_CONTAINER_TYPES) and id(recv) in self._obj_sizes:
+                    self.name_sizes[root] = self._obj_sizes[id(recv)]
 
         if isinstance(recv, list) and mname in _LIST_METHODS:
             if mname == "append":
@@ -3138,8 +3647,8 @@ class _SSAInterpreter:
                             raise InterpreterUnsupportedError("Cannot bound `list.append` resize complexity.")
                         self._record_bigo(recv_sz)
                 res = recv.append(*args, **kwargs)
-                if root is not None:
-                    self.name_const[root] = False
+                self._grow_obj_size(recv, BigO.constant())
+                _sync_root_cache()
                 return (res, False)
             if mname == "pop":
                 is_tail = (not args and not kwargs) or (
@@ -3151,7 +3660,10 @@ class _SSAInterpreter:
                         if recv_sz is None:
                             raise InterpreterUnsupportedError("Cannot bound non-tail `list.pop`.")
                         self._record_bigo(recv_sz)
-                return (recv.pop(*args, **kwargs), False)
+                res = recv.pop(*args, **kwargs)
+                self._shrink_obj_size(recv)
+                _sync_root_cache()
+                return (res, False)
             if mname == "extend":
                 if len(args) != 1 or kwargs:
                     raise TypeError("list.extend takes exactly one argument")
@@ -3164,19 +3676,31 @@ class _SSAInterpreter:
                         if recv_sz is None:
                             raise InterpreterUnsupportedError("Cannot bound `list.extend` resize complexity.")
                         self._record_bigo(recv_sz)
-                if self.track_bigo and items:
-                    self._record_iter_arg_bigo("list.extend", arg_nodes[0], sizes, sid, nlogn=False)
-                if root is not None:
-                    self.name_const[root] = False
-                    self.name_sizes[root] = None
-                return (recv.extend(items), False)
+                ext_sz: BigO | None = None
+                if self.track_bigo:
+                    if isinstance(args[0], _MUTABLE_CONTAINER_TYPES) and id(args[0]) in self._obj_sizes:
+                        ext_sz = self._obj_sizes[id(args[0])]
+                    elif arg_nodes and arg_nodes[0] is not None:
+                        ext_sz = iter_size_bigo(
+                            arg_nodes[0], self.size_map, var_sizes=live_sizes, mod=self.mod, scope_id=sid
+                        )
+                    if items:
+                        if ext_sz is None:
+                            raise InterpreterUnsupportedError("Cannot bound iterable size for `list.extend`.")
+                        self._record_bigo(ext_sz)
+                res = recv.extend(items)
+                self._grow_obj_size(recv, ext_sz)
+                _sync_root_cache()
+                return (res, False)
             if mname == "sort":
                 if "key" in kwargs:
                     raise InterpreterUnsupportedError("`list.sort(key=...)` is not supported.")
                 n = len(recv)
                 self._step(int(n * math.log2(max(n, 2))))
                 if self.track_bigo and n > 0:
-                    self._record_iter_arg_bigo("list.sort", recv_node, sizes, sid, nlogn=True)
+                    self._record_iter_arg_bigo(
+                        "list.sort", recv_node, live_sizes, sid, nlogn=True, iter_val=recv
+                    )
                 return (recv.sort(*args, **kwargs), False)
             if mname in ("count", "index", "remove"):
                 if len(recv) > 0 and args:
@@ -3192,12 +3716,17 @@ class _SSAInterpreter:
                         if self.track_bigo:
                             if recv_sz is None:
                                 raise InterpreterUnsupportedError(f"Cannot bound `list.{mname}` complexity.")
-                            asz = (
+                            asz = self._effective_size(
+                                args[0],
                                 expr_size_bigo(
-                                    arg_nodes[0], self.size_map, var_sizes=sizes, mod=self.mod, scope_id=sid
+                                    arg_nodes[0],
+                                    self.size_map,
+                                    var_sizes=live_sizes,
+                                    mod=self.mod,
+                                    scope_id=sid,
                                 )
                                 if arg_nodes and arg_nodes[0] is not None
-                                else None
+                                else None,
                             )
                             if asz is None:
                                 raise InterpreterUnsupportedError(
@@ -3212,7 +3741,11 @@ class _SSAInterpreter:
                             )
                 else:
                     self._step(len(recv))
-                return (getattr(recv, mname)(*args, **kwargs), False)
+                res = getattr(recv, mname)(*args, **kwargs)
+                if mname == "remove":
+                    self._shrink_obj_size(recv)
+                    _sync_root_cache()
+                return (res, False)
             # Linear list methods (pointer-only, no element equality): copy, reverse, clear, insert.
             self._check_seq_alloc(len(recv), f"list.{mname}") if mname == "copy" else self._step(len(recv))
             if self.track_bigo and len(recv) > 0:
@@ -3221,7 +3754,16 @@ class _SSAInterpreter:
                 self._record_bigo(recv_sz)
             if mname == "insert" and len(recv) >= _MAX_SEQ_LEN:
                 raise StepLimitExceededError("list.insert exceeded max length.")
-            return (getattr(recv, mname)(*args, **kwargs), False)
+            res = getattr(recv, mname)(*args, **kwargs)
+            if mname == "insert":
+                self._grow_obj_size(recv, BigO.constant())
+                _sync_root_cache()
+            elif mname == "clear":
+                self._set_obj_size(recv, BigO.constant())
+                _sync_root_cache()
+            elif mname == "copy":
+                self._track_obj_initial_size(res, recv_sz)
+            return (res, False)
 
         if isinstance(recv, dict) and mname in _DICT_METHODS:
             if mname in ("copy", "clear"):
@@ -3230,38 +3772,92 @@ class _SSAInterpreter:
                     if recv_sz is None:
                         raise InterpreterUnsupportedError(f"Cannot bound `dict.{mname}` complexity.")
                     self._record_bigo(recv_sz)
-            elif mname == "setdefault":
+                res = getattr(recv, mname)(*args, **kwargs)
+                if mname == "clear":
+                    self._set_obj_size(recv, BigO.constant())
+                    _sync_root_cache()
+                else:
+                    self._track_obj_initial_size(res, recv_sz)
+                return (res, False)
+            if mname == "setdefault":
                 if len(recv) > 0:
                     self._step(len(recv))
                     if self.track_bigo:
                         if recv_sz is None:
                             raise InterpreterUnsupportedError("Cannot bound `dict.setdefault` resize complexity.")
                         self._record_bigo(recv_sz)
-            elif mname == "update" and (args or kwargs):
-                if len(recv) > 0:
-                    self._step(len(recv))
-                    if self.track_bigo:
-                        if recv_sz is None:
-                            raise InterpreterUnsupportedError("Cannot bound `dict.update` resize complexity.")
-                        self._record_bigo(recv_sz)
-                if args:
-                    other = args[0]
-                    if isinstance(other, Mapping):
-                        self._check_seq_alloc(len(other), "dict.update")
-                        if len(recv) + len(other) > _MAX_SEQ_LEN:
-                            raise StepLimitExceededError("dict.update exceeded max length.")
-                        if self.track_bigo and len(other) > 0:
-                            self._record_iter_arg_bigo("dict.update", arg_nodes[0], sizes, sid, nlogn=False)
-                    else:
-                        pairs = self._materialize_iterable(other, "dict.update")
-                        if len(recv) + len(pairs) > _MAX_SEQ_LEN:
-                            raise StepLimitExceededError("dict.update exceeded max length.")
-                        if self.track_bigo and pairs:
-                            self._record_iter_arg_bigo("dict.update", arg_nodes[0], sizes, sid, nlogn=False)
-                        args = [pairs, *args[1:]]
-                if root is not None:
-                    self.name_sizes[root] = None
-            return (getattr(recv, mname)(*args, **kwargs), False)
+                res = recv.setdefault(*args, **kwargs)
+                self._grow_obj_size(recv, BigO.constant())
+                _sync_root_cache()
+                return (res, False)
+            if mname == "update":
+                has_kw_unpack = any(kw.arg is None for kw in node.keywords)
+                upd_sz: BigO | None = BigO.constant() if self.track_bigo else None
+                if args or kwargs or has_kw_unpack:
+                    if len(recv) > 0 and (args or kwargs):
+                        self._step(len(recv))
+                        if self.track_bigo:
+                            if recv_sz is None:
+                                raise InterpreterUnsupportedError("Cannot bound `dict.update` resize complexity.")
+                            self._record_bigo(recv_sz)
+                    if args:
+                        other = args[0]
+                        arg0_sz: BigO | None = None
+                        if self.track_bigo:
+                            if isinstance(other, _MUTABLE_CONTAINER_TYPES) and id(other) in self._obj_sizes:
+                                arg0_sz = self._obj_sizes[id(other)]
+                            elif arg_nodes and arg_nodes[0] is not None:
+                                arg0_sz = iter_size_bigo(
+                                    arg_nodes[0],
+                                    self.size_map,
+                                    var_sizes=live_sizes,
+                                    mod=self.mod,
+                                    scope_id=sid,
+                                )
+                        if isinstance(other, Mapping):
+                            self._check_seq_alloc(len(other), "dict.update")
+                            if len(recv) + len(other) > _MAX_SEQ_LEN:
+                                raise StepLimitExceededError("dict.update exceeded max length.")
+                            if self.track_bigo and len(other) > 0:
+                                if arg0_sz is None:
+                                    raise InterpreterUnsupportedError("Cannot bound iterable size for `dict.update`.")
+                                self._record_bigo(arg0_sz)
+                        else:
+                            pairs = self._materialize_iterable(other, "dict.update")
+                            if len(recv) + len(pairs) > _MAX_SEQ_LEN:
+                                raise StepLimitExceededError("dict.update exceeded max length.")
+                            if self.track_bigo and pairs:
+                                if arg0_sz is None:
+                                    raise InterpreterUnsupportedError("Cannot bound iterable size for `dict.update`.")
+                                self._record_bigo(arg0_sz)
+                            args = [pairs, *args[1:]]
+                        if self.track_bigo:
+                            upd_sz = (
+                                upd_sz.add(arg0_sz)
+                                if (upd_sz is not None and arg0_sz is not None)
+                                else None
+                            )
+                    if self.track_bigo and has_kw_unpack:
+                        for kw in node.keywords:
+                            if kw.arg is None:
+                                kw_sz = expr_size_bigo(
+                                    kw.value, self.size_map, var_sizes=live_sizes, mod=self.mod, scope_id=sid
+                                )
+                                upd_sz = (
+                                    upd_sz.add(kw_sz)
+                                    if (upd_sz is not None and kw_sz is not None)
+                                    else None
+                                )
+                res = recv.update(*args, **kwargs)
+                if args or kwargs or has_kw_unpack:
+                    self._grow_obj_size(recv, upd_sz)
+                    _sync_root_cache()
+                return (res, False)
+            res = getattr(recv, mname)(*args, **kwargs)
+            if mname in ("pop", "popitem"):
+                self._shrink_obj_size(recv)
+                _sync_root_cache()
+            return (res, False)
 
         if isinstance(recv, set) and mname in _SET_METHODS:
             if mname in ("copy", "clear"):
@@ -3270,7 +3866,14 @@ class _SSAInterpreter:
                     if recv_sz is None:
                         raise InterpreterUnsupportedError(f"Cannot bound `set.{mname}` complexity.")
                     self._record_bigo(recv_sz)
-            elif mname in ("update", "intersection_update", "difference_update", "symmetric_difference_update"):
+                res = getattr(recv, mname)(*args, **kwargs)
+                if mname == "clear":
+                    self._set_obj_size(recv, BigO.constant())
+                    _sync_root_cache()
+                else:
+                    self._track_obj_initial_size(res, recv_sz)
+                return (res, False)
+            if mname in ("update", "intersection_update", "difference_update", "symmetric_difference_update"):
                 if mname == "intersection_update":
                     self._step(len(recv))
                     if self.track_bigo and len(recv) > 0:
@@ -3279,13 +3882,35 @@ class _SSAInterpreter:
                         self._record_bigo(recv_sz)
                 mat_args: list[Any] = []
                 total_added = 0
+                total_sz: BigO | None = BigO.constant() if self.track_bigo else None
                 for idx_a, a in enumerate(args):
                     items = self._materialize_iterable(a, f"set.{mname}")
                     total_added += len(items)
                     if mname in ("update", "symmetric_difference_update") and len(recv) + total_added > _MAX_SEQ_LEN:
                         raise StepLimitExceededError(f"set.{mname} exceeded max length.")
-                    if self.track_bigo and items:
-                        self._record_iter_arg_bigo(f"set.{mname}", arg_nodes[idx_a], sizes, sid, nlogn=False)
+                    arg_sz: BigO | None = None
+                    if self.track_bigo:
+                        if isinstance(a, _MUTABLE_CONTAINER_TYPES) and id(a) in self._obj_sizes:
+                            arg_sz = self._obj_sizes[id(a)]
+                        elif idx_a < len(arg_nodes) and arg_nodes[idx_a] is not None:
+                            arg_sz = iter_size_bigo(
+                                arg_nodes[idx_a],
+                                self.size_map,
+                                var_sizes=live_sizes,
+                                mod=self.mod,
+                                scope_id=sid,
+                            )
+                        total_sz = (
+                            total_sz.add(arg_sz)
+                            if (total_sz is not None and arg_sz is not None)
+                            else None
+                        )
+                        if items:
+                            if arg_sz is None:
+                                raise InterpreterUnsupportedError(
+                                    f"Cannot bound iterable size for `set.{mname}`."
+                                )
+                            self._record_bigo(arg_sz)
                     mat_args.append(items)
                 if mname in ("update", "symmetric_difference_update") and total_added > 0 and len(recv) > 0:
                     self._step(len(recv))
@@ -3294,9 +3919,14 @@ class _SSAInterpreter:
                             raise InterpreterUnsupportedError(f"Cannot bound `set.{mname}` resize complexity.")
                         self._record_bigo(recv_sz)
                 args = mat_args
-                if root is not None:
-                    self.name_sizes[root] = None
-            elif mname == "add":
+                res = getattr(recv, mname)(*args, **kwargs)
+                if mname in ("update", "symmetric_difference_update"):
+                    self._grow_obj_size(recv, total_sz)
+                else:
+                    self._shrink_obj_size(recv)
+                _sync_root_cache()
+                return (res, False)
+            if mname == "add":
                 if len(recv) >= _MAX_SEQ_LEN:
                     raise StepLimitExceededError("set.add exceeded max length.")
                 if len(recv) > 0:
@@ -3305,7 +3935,15 @@ class _SSAInterpreter:
                         if recv_sz is None:
                             raise InterpreterUnsupportedError("Cannot bound `set.add` resize complexity.")
                         self._record_bigo(recv_sz)
-            return (getattr(recv, mname)(*args, **kwargs), False)
+                res = recv.add(*args, **kwargs)
+                self._grow_obj_size(recv, BigO.constant())
+                _sync_root_cache()
+                return (res, False)
+            res = getattr(recv, mname)(*args, **kwargs)
+            if mname in ("pop", "remove", "discard"):
+                self._shrink_obj_size(recv)
+                _sync_root_cache()
+            return (res, False)
 
         if isinstance(recv, str) and mname in _STR_METHODS:
             if mname == "replace":
@@ -3329,7 +3967,9 @@ class _SSAInterpreter:
                 if self.track_bigo and len(recv) > 0:
                     if recv_sz is None or arg_nodes[1] is None:
                         raise InterpreterUnsupportedError("Cannot bound `str.replace` complexity.")
-                    nsz = expr_size_bigo(arg_nodes[1], self.size_map, var_sizes=sizes, mod=self.mod, scope_id=sid)
+                    nsz = expr_size_bigo(
+                        arg_nodes[1], self.size_map, var_sizes=live_sizes, mod=self.mod, scope_id=sid
+                    )
                     if nsz is None:
                         raise InterpreterUnsupportedError("Cannot bound `str.replace` replacement size.")
                     self._record_bigo(self._safe_mul_bigo(recv_sz, nsz, "str.replace"))
@@ -3363,7 +4003,9 @@ class _SSAInterpreter:
                 if self.track_bigo and len(recv) > 0:
                     if recv_sz is None or not arg_nodes or arg_nodes[0] is None:
                         raise InterpreterUnsupportedError(f"Cannot bound `str.{mname}` complexity.")
-                    nsz = expr_size_bigo(arg_nodes[0], self.size_map, var_sizes=sizes, mod=self.mod, scope_id=sid)
+                    nsz = expr_size_bigo(
+                        arg_nodes[0], self.size_map, var_sizes=live_sizes, mod=self.mod, scope_id=sid
+                    )
                     if nsz is None:
                         raise InterpreterUnsupportedError(f"Cannot bound `str.{mname}` pattern size.")
                     self._record_bigo(self._safe_mul_bigo(recv_sz, nsz, f"str.{mname}"))
@@ -3378,7 +4020,9 @@ class _SSAInterpreter:
                 if self.track_bigo and (len(recv) > 0 or chars_len > 0):
                     if recv_sz is None or not arg_nodes or arg_nodes[0] is None:
                         raise InterpreterUnsupportedError(f"Cannot bound `str.{mname}` complexity.")
-                    csz = expr_size_bigo(arg_nodes[0], self.size_map, var_sizes=sizes, mod=self.mod, scope_id=sid)
+                    csz = expr_size_bigo(
+                        arg_nodes[0], self.size_map, var_sizes=live_sizes, mod=self.mod, scope_id=sid
+                    )
                     if csz is None:
                         raise InterpreterUnsupportedError(f"Cannot bound `str.{mname}` chars size.")
                     self._record_bigo(
@@ -3391,7 +4035,9 @@ class _SSAInterpreter:
                 if self.track_bigo and args[0]:
                     if recv_sz is None or not arg_nodes or arg_nodes[0] is None:
                         raise InterpreterUnsupportedError(f"Cannot bound `str.{mname}` complexity.")
-                    psz = expr_size_bigo(arg_nodes[0], self.size_map, var_sizes=sizes, mod=self.mod, scope_id=sid)
+                    psz = expr_size_bigo(
+                        arg_nodes[0], self.size_map, var_sizes=live_sizes, mod=self.mod, scope_id=sid
+                    )
                     if psz is None:
                         raise InterpreterUnsupportedError(f"Cannot bound `str.{mname}` tuple size.")
                     self._record_bigo(
@@ -3436,6 +4082,7 @@ class _SSAInterpreter:
         kwargs: dict[str, Any],
         arg_nodes: list[ast.expr | None],
         kw_nodes: dict[str, ast.expr | None],
+        caller_env: Mapping[str, Any],
         caller_sizes: Mapping[str, BigO | None],
         sid: int,
     ) -> tuple[Any, bool]:
@@ -3461,16 +4108,20 @@ class _SSAInterpreter:
         if len(args) > len(pos_params):
             raise TypeError(f"{callee_fn.name}() takes {len(pos_params)} positional arguments, got {len(args)}")
 
+        live_caller_sizes = self._sync_sizes(caller_env, caller_sizes)
         cenv: dict[str, Any] = {}
         c_var_sizes: dict[str, BigO | None] = {}
         for i, val in enumerate(args):
             pname = pos_params[i].arg
             cenv[pname] = val
             anode = arg_nodes[i]
-            c_var_sizes[pname] = (
-                expr_size_bigo(anode, self.size_map, var_sizes=caller_sizes, mod=self.mod, scope_id=sid)
+            c_var_sizes[pname] = self._effective_size(
+                val,
+                expr_size_bigo(
+                    anode, self.size_map, var_sizes=live_caller_sizes, mod=self.mod, scope_id=sid
+                )
                 if (self.track_bigo and anode is not None)
-                else None
+                else None,
             )
         reg_names = {a.arg for a in cargs.args}
         kw_names = {a.arg for a in kw_params}
@@ -3483,10 +4134,13 @@ class _SSAInterpreter:
                 raise TypeError(f"{callee_fn.name}() got multiple values for argument {kname!r}")
             cenv[kname] = kval
             knode = kw_nodes.get(kname)
-            c_var_sizes[kname] = (
-                expr_size_bigo(knode, self.size_map, var_sizes=caller_sizes, mod=self.mod, scope_id=sid)
+            c_var_sizes[kname] = self._effective_size(
+                kval,
+                expr_size_bigo(
+                    knode, self.size_map, var_sizes=live_caller_sizes, mod=self.mod, scope_id=sid
+                )
                 if (self.track_bigo and knode is not None)
-                else None
+                else None,
             )
 
         # Fill literal defaults for omitted parameters.
@@ -3530,7 +4184,7 @@ class _SSAInterpreter:
                         self.size_map,
                         self.callgraph,
                         self.stubs,
-                        var_sizes=caller_sizes,
+                        var_sizes=live_caller_sizes,
                         scope_id=sid,
                         cfgs=self.cfgs,
                     )
@@ -3562,6 +4216,8 @@ class _SSAInterpreter:
             root_scc=self.root_scc,
             while_cache=self.while_cache,
             depth=self.depth + 1,
+            obj_sizes=self._obj_sizes,
+            tracked_objs=self._tracked_objs,
         )
         sub_trace = sub.execute_cfg(cenv, var_sizes=c_var_sizes)
         self.ticks += sub.ticks
