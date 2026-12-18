@@ -167,6 +167,7 @@ class _SanRunContext:
     active_sigs: set[tuple[object, ...]] = field(default_factory=set)
     revisited_sigs: set[tuple[object, ...]] = field(default_factory=set)
     sinks_reached: int = 0
+    other_sinks_reached: set[str] = field(default_factory=set)
 
     def get_cfg(self, key: str, fn: ParsedFunction, mod: ParsedModule) -> SSACFG:
         existing = self.cfg_cache.get(key)
@@ -485,6 +486,40 @@ def check_sanitized(
         )
 
     if ctx.sinks_reached == 0:
+        if ctx.other_sinks_reached:
+            other_sinks = sorted(ctx.other_sinks_reached)
+            other_str = ", ".join(repr(s) for s in other_sinks)
+            hint = Hint(
+                code=ReasonCode.INVALID_SPEC,
+                message=(
+                    f"No reachable call sites annotated with `@sink({target_sink!r})` were found "
+                    f"in `{fn.qualname}` (verified vacuously); reached other sink kind(s): {other_str}."
+                ),
+                location=spec.location,
+                suggestion=(
+                    f"Verify whether `@sanitized(arg={arg!r}, sink=...)` should target {other_str} "
+                    f"or decorate the intended {target_sink!r} sink with `@sink({target_sink!r})`."
+                ),
+            )
+            return CheckResult(
+                function=fn.name,
+                qualname=fn.qualname,
+                guarantee="sanitized",
+                outcome=Outcome.VERIFIED,
+                proof_basis=ProofBasis.DEDUCTIVE_EFFECT,
+                message=(
+                    f"Verified @sanitized(arg={arg!r}, sink={target_sink!r}) for `{fn.qualname}` "
+                    f"(note: 0 reachable `{target_sink}` sink call sites matched; "
+                    f"reached other sink kind(s): {other_str})."
+                ),
+                location=spec.location,
+                hints=(hint,),
+                details={
+                    "sinks_reached": 0,
+                    "vacuous": True,
+                    "other_sinks_reached": other_sinks,
+                },
+            )
         hint = Hint(
             code=ReasonCode.INVALID_SPEC,
             message=(
@@ -1124,6 +1159,7 @@ def _run_san_cfg(
             if cb_target is not None:
                 ck, cfn, cmod = cb_target
                 c_sinks = {g.sink for g in cfn.get_guarantees(GuaranteeKind.SINK) if g.sink}
+                ctx.other_sinks_reached.update(sk for sk in c_sinks if sk != ctx.target_sink)
                 if ctx.target_sink in c_sinks:
                     ctx.sinks_reached += 1
                     if elem_v.state is _SanState.UNSANITIZED:
@@ -1145,10 +1181,13 @@ def _run_san_cfg(
                         out_globals[gk] = _join_san(out_globals.get(gk, _SanState.CLEAN), gst)
                 return
             cb_stub = ctx.stubs.lookup(cb_ref.canonical)
-            if cb_stub is not None and ctx.target_sink in cb_stub.sink_kinds():
-                ctx.sinks_reached += 1
-                if elem_v.state is _SanState.UNSANITIZED:
-                    ctx.record_violation(loc, cb_stub.canonical_name, path)
+            if cb_stub is not None:
+                cb_sinks = cb_stub.sink_kinds()
+                ctx.other_sinks_reached.update(sk for sk in cb_sinks if sk != ctx.target_sink)
+                if ctx.target_sink in cb_sinks:
+                    ctx.sinks_reached += 1
+                    if elem_v.state is _SanState.UNSANITIZED:
+                        ctx.record_violation(loc, cb_stub.canonical_name, path)
 
         cb_names = _CALLBACK_KWARGS.get(ref.canonical or "")
         elem_for_cb = arg_vals[0] if arg_vals else recv_val
@@ -1175,6 +1214,7 @@ def _run_san_cfg(
             sink_kinds = {
                 g.sink for g in callee_fn.get_guarantees(GuaranteeKind.SINK) if g.sink
             }
+            ctx.other_sinks_reached.update(sk for sk in sink_kinds if sk != ctx.target_sink)
             if ctx.target_sink in sink_kinds:
                 ctx.sinks_reached += 1
                 if combined is _SanState.UNSANITIZED:
@@ -1261,7 +1301,9 @@ def _run_san_cfg(
         # 2. Stub lookup (check @sink BEFORE @sanitizer!).
         stub = ctx.stubs.lookup(ref.canonical)
         if stub is not None:
-            if ctx.target_sink in stub.sink_kinds():
+            stub_sinks = stub.sink_kinds()
+            ctx.other_sinks_reached.update(sk for sk in stub_sinks if sk != ctx.target_sink)
+            if ctx.target_sink in stub_sinks:
                 ctx.sinks_reached += 1
                 if combined is _SanState.UNSANITIZED:
                     ctx.record_violation(loc, stub.canonical_name, path)

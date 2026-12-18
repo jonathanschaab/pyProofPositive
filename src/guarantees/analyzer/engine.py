@@ -357,9 +357,14 @@ def analyze_paths(
     """Discover and analyze Python files across files and directories jointly."""
     cfg = config or AnalyzerConfig()
     discovered = _discover_python_files([Path(p) for p in paths])
+    initial_warnings: tuple[str, ...] = ()
+    if paths and not discovered:
+        initial_warnings = ("No Python (.py) files found in the specified path(s).",)
     modules = [parse_file(f, search_root=root) for f, root in discovered]
     sibling_dirs = tuple(dict.fromkeys(f.resolve().parent for f, _ in discovered))
-    return _analyze_modules(modules, cfg, sibling_dirs=sibling_dirs)
+    return _analyze_modules(
+        modules, cfg, sibling_dirs=sibling_dirs, initial_warnings=initial_warnings
+    )
 
 
 def _discover_python_files(paths: list[Path]) -> list[tuple[Path, Path | None]]:
@@ -398,7 +403,7 @@ def _discover_python_files(paths: list[Path]) -> list[tuple[Path, Path | None]]:
 
 def _collect_tensor_var_names(fn: ParsedFunction, mod: ParsedModule) -> set[str]:
     """Identify local names initialized from ``Shape``-annotated parameters or ops."""
-    from guarantees.analyzer.types import annotation_scope_id
+    from guarantees.analyzer.static_types import annotation_scope_id
 
     ann_sid = annotation_scope_id(fn.node, mod.scope)
     body_sid = id(fn.node) if mod.scope is not None else None
@@ -1062,6 +1067,7 @@ def _analyze_modules(
     cfg: AnalyzerConfig,
     *,
     sibling_dirs: tuple[Path, ...] = (),
+    initial_warnings: Sequence[str] = (),
 ) -> AnalysisReport:
     stubs = StubRegistry.load(
         cli_dirs=cfg.stub_paths,
@@ -1070,7 +1076,7 @@ def _analyze_modules(
     )
     tracked: list[_TrackedResult] = []
     gatekeeper_failures: dict[str, _CalleeFailure] = {}
-    warnings: list[str] = []
+    warnings: list[str] = list(initial_warnings)
     missing_stub_names: set[str] = set()
 
     if stubs.diagnostics:
@@ -1119,12 +1125,17 @@ def _analyze_modules(
     smt_workspace_funcs: dict[str, tuple[ParsedFunction, ParsedModule]] = {}
     for mod in valid_modules:
         for fn in mod.functions:
+            if (
+                fn.is_rebound_def
+                or fn.is_duplicate_def
+                or fn.canonical_name in callgraph.canonical_collisions
+            ):
+                continue
             key = callgraph.key_for_function(fn)
             workspace_funcs[key] = fn
             smt_workspace_funcs[key] = (fn, mod)
-            if fn.canonical_name not in callgraph.canonical_collisions and not fn.is_duplicate_def:
-                workspace_funcs[fn.canonical_name] = fn
-                smt_workspace_funcs[fn.canonical_name] = (fn, mod)
+            workspace_funcs[fn.canonical_name] = fn
+            smt_workspace_funcs[fn.canonical_name] = (fn, mod)
 
     # Stage 3: Build immutable SSA CFG cache once per function for all Stage 4 backends.
     cfgs: dict[str, SSACFG] = {}
@@ -1199,13 +1210,42 @@ def _analyze_modules(
 
             req_kinds_for_fn = plan.requested_kinds.get(key, frozenset())
 
-            # Flag same-scope duplicate or colliding cross-module canonical definitions cleanly.
-            if fn.is_duplicate_def or fn.canonical_name in callgraph.canonical_collisions:
-                reason_msg = (
-                    f"Duplicate definition of `{fn.qualname}` in module `{mod.module_name}`."
-                    if fn.is_duplicate_def
-                    else f"Canonical module/function name collision for `{fn.canonical_name}` across analyzed files."
-                )
+            # Flag same-scope duplicate, rebound/mutated, or colliding cross-module canonical definitions cleanly.
+            if (
+                fn.is_duplicate_def
+                or fn.is_rebound_def
+                or fn.canonical_name in callgraph.canonical_collisions
+            ):
+                if fn.is_duplicate_def:
+                    reason_msg = (
+                        f"Duplicate definition of `{fn.qualname}` in module `{mod.module_name}`."
+                    )
+                    suggestion = (
+                        "Ensure each decorated function has a unique qualified/module name "
+                        "(add __init__.py files for distinct packages)."
+                    )
+                elif fn.is_rebound_def:
+                    rebind_suffix = (
+                        f" at line {fn.rebind_location.line}"
+                        if fn.rebind_location is not None
+                        else ""
+                    )
+                    reason_msg = (
+                        f"Function `{fn.qualname}` (or its enclosing class) is rebound or mutated "
+                        f"in `{mod.module_name}`{rebind_suffix}."
+                    )
+                    suggestion = (
+                        "Do not rebind, delete, or mutate decorated function or enclosing class names."
+                    )
+                else:
+                    reason_msg = (
+                        f"Canonical module/function name collision for `{fn.canonical_name}` "
+                        "across analyzed files."
+                    )
+                    suggestion = (
+                        "Ensure each decorated function has a unique qualified/module name "
+                        "(add __init__.py files for distinct packages)."
+                    )
                 gatekeeper_failures[key] = _CalleeFailure(
                     callee_qualname=fn.qualname,
                     guarantee_label="gatekeeper",
@@ -1218,7 +1258,7 @@ def _analyze_modules(
                     code=ReasonCode.INVALID_SPEC,
                     message=reason_msg,
                     location=fn.location,
-                    suggestion="Ensure each decorated function has a unique qualified/module name (add __init__.py files for distinct packages).",
+                    suggestion=suggestion,
                 )
                 for g in verifiable_specs:
                     tracked.append(

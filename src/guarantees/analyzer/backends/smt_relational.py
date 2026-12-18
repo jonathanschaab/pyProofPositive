@@ -26,6 +26,7 @@ from guarantees.analyzer.backends.effects import (
     compute_effect_summaries,
 )
 from guarantees.analyzer.backends.smt_expr import (
+    AbstractSource,
     EncodeContext,
     SafetyObligation,
     SymVal,
@@ -45,6 +46,7 @@ from guarantees.analyzer.backends.smt_expr import (
     make_solver,
     materialize_empty_dict,
     materialize_empty_list,
+    pin_inputs_from_model,
     require_z3,
     solver_unknown_reason,
     truthy_bool,
@@ -55,9 +57,13 @@ from guarantees.analyzer.backends.smt_single import (
     DEFAULT_MAX_PATHS,
     ExecutionSummary,
     ReturnOutcome,
+    WitnessValidationResult,
+    WitnessValidationStatus,
     _PathState,
     _SymRunner,
+    build_overapprox_hint,
     execute_function_symbolic,
+    verify_definite_obligation_violation,
 )
 from guarantees.analyzer.callgraph import CallGraph
 from guarantees.analyzer.exceptions_hierarchy import normalize_exc_name
@@ -1072,6 +1078,81 @@ def _run_with_bmc_fallback(
 # ---------------------------------------------------------------------------
 
 
+def _verify_relational_pair_violation(
+    *,
+    axioms: Sequence[Any],
+    violating_clauses: Sequence[Any],
+    model: Any,
+    pin_params: Mapping[str, SymVal],
+    abstract_sources: Sequence[AbstractSource],
+    may_raise_flags: Sequence[Any],
+    timeout_ms: int,
+    location: SourceLocation,
+    guarantee: str,
+    z3: Any,
+    candidate_pairs: Sequence[tuple[ReturnOutcome, ReturnOutcome, Any | None]],
+    other_r1s: Sequence[ReturnOutcome] = (),
+    has_unsupported: bool = False,
+    bmc_truncated: bool = False,
+) -> WitnessValidationResult:
+    """Confirm no admissible interpretation of abstract calls satisfies a relational property."""
+    if not abstract_sources:
+        return WitnessValidationResult(WitnessValidationStatus.DEFINITE)
+    if has_unsupported or bmc_truncated:
+        return WitnessValidationResult(
+            WitnessValidationStatus.OVERAPPROXIMATED,
+            hint=build_overapprox_hint(abstract_sources, location, guarantee=guarantee),
+        )
+    pin_clauses = pin_inputs_from_model(model, pin_params)
+    if pin_clauses is None:
+        return WitnessValidationResult(
+            WitnessValidationStatus.OVERAPPROXIMATED,
+            hint=build_overapprox_hint(abstract_sources, location, guarantee=guarantee),
+        )
+    if may_raise_flags:
+        reach_clauses = (
+            *pin_clauses,
+            *violating_clauses,
+            *(z3.Not(f) for f in may_raise_flags),
+        )
+        rv, _, _, _ = _check_cond_sat(axioms, reach_clauses, timeout_ms, z3)
+        if rv != z3.sat:
+            return WitnessValidationResult(
+                WitnessValidationStatus.OVERAPPROXIMATED,
+                hint=build_overapprox_hint(abstract_sources, location, guarantee=guarantee),
+            )
+    for alt_r1 in other_r1s:
+        if z3.is_false(alt_r1.path_cond):
+            continue
+        av, _, _, _ = _check_cond_sat(
+            axioms, (*pin_clauses, alt_r1.path_cond), timeout_ms, z3
+        )
+        if av != z3.unsat:
+            return WitnessValidationResult(
+                WitnessValidationStatus.OVERAPPROXIMATED,
+                hint=build_overapprox_hint(abstract_sources, location, guarantee=guarantee),
+            )
+    for cr1, cr2, sat_prop in candidate_pairs:
+        if z3.is_false(cr1.path_cond) or z3.is_false(cr2.path_cond):
+            continue
+        if sat_prop is None:
+            return WitnessValidationResult(
+                WitnessValidationStatus.OVERAPPROXIMATED,
+                hint=build_overapprox_hint(abstract_sources, location, guarantee=guarantee),
+            )
+        if z3.is_false(sat_prop):
+            continue
+        sv, _, _, _ = _check_cond_sat(
+            axioms, (*pin_clauses, cr1.path_cond, cr2.path_cond, sat_prop), timeout_ms, z3
+        )
+        if sv != z3.unsat:
+            return WitnessValidationResult(
+                WitnessValidationStatus.OVERAPPROXIMATED,
+                hint=build_overapprox_hint(abstract_sources, location, guarantee=guarantee),
+            )
+    return WitnessValidationResult(WitnessValidationStatus.DEFINITE)
+
+
 def _check_single_run_obligations(
     fn: ParsedFunction,
     gname: str,
@@ -1087,6 +1168,9 @@ def _check_single_run_obligations(
     *,
     allow_bmc_defer: bool,
     run_used_induction: bool,
+    abstract_sources: Sequence[AbstractSource] = (),
+    has_unsupported: bool = False,
+    bmc_truncated: bool = False,
 ) -> tuple[CheckResult | None, bool, list[Hint], tuple[ReasonCode, str] | None]:
     """Check whether any uncaught exception obligation can fire on a valid execution."""
     need_bmc = False
@@ -1119,6 +1203,30 @@ def _check_single_run_obligations(
                 )
             )
             continue
+        if abstract_sources:
+            disallowed_mr = [
+                conjoin(extra_cond, conjoin(o.path_cond, o.trigger_cond))
+                for o in obligations
+                if o.is_may_raise
+            ]
+            val_res = verify_definite_obligation_violation(
+                axioms=axioms,
+                path_cond=conjoin(extra_cond, ob.path_cond),
+                trigger_cond=ob.trigger_cond,
+                model=model,
+                param_syms=input_syms,
+                abstract_sources=abstract_sources,
+                timeout_ms=timeout_ms,
+                location=ob.location,
+                guarantee=gname,
+                has_unsupported=has_unsupported,
+                bmc_truncated=bmc_truncated,
+                disallowed_may_raise_conds=disallowed_mr,
+            )
+            if val_res.status is WitnessValidationStatus.OVERAPPROXIMATED:
+                if val_res.hint is not None:
+                    hints.append(val_res.hint)
+                continue
         inputs = _safe_extract_inputs(model, input_syms, z3)
         witness = {**inputs, **{k: _safe_extract_val(model, v, z3) for k, v in extra_witness.items()}}
         witness["exception"] = ob.exc_type
@@ -1505,6 +1613,9 @@ def _eval_idempotent_pass(
         z3,
         allow_bmc_defer=allow_defer,
         run_used_induction=run1.loop_used_induction,
+        abstract_sources=run1.abstract_sources,
+        has_unsupported=bool(run1.unsupported),
+        bmc_truncated=run1.bmc_truncated,
     )
     if ob_res is not None:
         return _RelPassOutcome(result=ob_res, used_induction=used_ind)
@@ -1593,6 +1704,10 @@ def _eval_idempotent_pass(
             hints.extend(run2.hints)
             continue
 
+        pair_abs = [*run1.abstract_sources, *run2.abstract_sources]
+        pair_unsup = bool(run1.unsupported or run2.unsupported)
+        pair_trunc = run1.bmc_truncated or run2.bmc_truncated
+
         if has_requires:
             pv, pm, p_rc, p_msg = _check_cond_sat(
                 shared_ctx.axioms, (r1.path_cond, z3.Not(run2.precondition)), timeout_ms, z3
@@ -1604,6 +1719,24 @@ def _eval_idempotent_pass(
                 if allow_defer and pair_ind:
                     need_bmc = True
                     continue
+                if pair_abs:
+                    val_pre = verify_definite_obligation_violation(
+                        axioms=shared_ctx.axioms,
+                        path_cond=r1.path_cond,
+                        trigger_cond=z3.Not(run2.precondition),
+                        model=pm,
+                        param_syms=p1,
+                        abstract_sources=pair_abs,
+                        timeout_ms=timeout_ms,
+                        location=r1.location,
+                        guarantee="idempotent",
+                        has_unsupported=pair_unsup,
+                        bmc_truncated=pair_trunc,
+                    )
+                    if val_pre.status is WitnessValidationStatus.OVERAPPROXIMATED:
+                        if val_pre.hint is not None:
+                            hints.append(val_pre.hint)
+                        continue
                 x_val = _safe_extract_val(pm, in_sv, z3)
                 fx_val = _safe_extract_val(pm, r1.val, z3)
                 return _RelPassOutcome(
@@ -1641,6 +1774,9 @@ def _eval_idempotent_pass(
             z3,
             allow_bmc_defer=allow_defer,
             run_used_induction=pair_ind,
+            abstract_sources=pair_abs,
+            has_unsupported=pair_unsup,
+            bmc_truncated=pair_trunc,
         )
         if ob2_res is not None:
             return _RelPassOutcome(result=ob2_res, used_induction=used_ind)
@@ -1693,6 +1829,31 @@ def _eval_idempotent_pass(
                 if allow_defer and (pair_ind or r2.from_inductive_loop):
                     need_bmc = True
                     continue
+                if pair_abs:
+                    cand_pairs = [
+                        (r1, r2_k, _sym_eq(r2_k.val, r1.val, shared_ctx, observational=False))
+                        for r2_k in run2.returns
+                    ]
+                    val_res = _verify_relational_pair_violation(
+                        axioms=shared_ctx.axioms,
+                        violating_clauses=(r1.path_cond, r2.path_cond, z3.Not(eq)),
+                        model=model,
+                        pin_params=p1,
+                        abstract_sources=pair_abs,
+                        may_raise_flags=[*run1.may_raise_flags, *run2.may_raise_flags],
+                        timeout_ms=timeout_ms,
+                        location=r1.location,
+                        guarantee="idempotent",
+                        z3=z3,
+                        candidate_pairs=cand_pairs,
+                        other_r1s=[alt for alt in run1.returns if alt is not r1],
+                        has_unsupported=pair_unsup,
+                        bmc_truncated=pair_trunc,
+                    )
+                    if val_res.status is WitnessValidationStatus.OVERAPPROXIMATED:
+                        if val_res.hint is not None:
+                            hints.append(val_res.hint)
+                        continue
                 x_val = _safe_extract_val(model, in_sv, z3)
                 fx_val = _safe_extract_val(model, r1.val, z3)
                 ffx_val = _safe_extract_val(model, r2.val, z3)
@@ -1863,6 +2024,9 @@ def _eval_monotonic_pass(
         z3,
         allow_bmc_defer=allow_defer,
         run_used_induction=run1.loop_used_induction,
+        abstract_sources=run1.abstract_sources,
+        has_unsupported=bool(run1.unsupported),
+        bmc_truncated=run1.bmc_truncated,
     )
     if ob_res is not None:
         return _RelPassOutcome(result=ob_res, used_induction=used_ind)
@@ -1883,6 +2047,13 @@ def _eval_monotonic_pass(
         return _RelPassOutcome(need_bmc=need_bmc, hints=tuple(hints), unknown=unknown, used_induction=used_ind)
 
     sym = ">=" if anti else "<="
+    mono_abs = [*run1.abstract_sources, *run2.abstract_sources]
+    mono_unsup = bool(run1.unsupported or run2.unsupported)
+    mono_trunc = run1.bmc_truncated or run2.bmc_truncated
+    mono_pin_params = {
+        **{f"{k}_1": v for k, v in p1.items()},
+        **{f"{k}_2": v for k, v in p2.items()},
+    }
     for r1 in run1.returns:
         if z3.is_false(r1.path_cond):
             continue
@@ -1914,6 +2085,35 @@ def _eval_monotonic_pass(
                 if allow_defer and (used_ind or r1.from_inductive_loop or r2.from_inductive_loop):
                     need_bmc = True
                     continue
+                if mono_abs:
+                    cand_pairs = [
+                        (
+                            r1_j,
+                            r2_k,
+                            _sym_le(r2_k.val, r1_j.val) if anti else _sym_le(r1_j.val, r2_k.val),
+                        )
+                        for r1_j in run1.returns
+                        for r2_k in run2.returns
+                    ]
+                    val_res = _verify_relational_pair_violation(
+                        axioms=shared_ctx.axioms,
+                        violating_clauses=(r1.path_cond, r2.path_cond, in_le, z3.Not(out_cmp)),
+                        model=model,
+                        pin_params=mono_pin_params,
+                        abstract_sources=mono_abs,
+                        may_raise_flags=[*run1.may_raise_flags, *run2.may_raise_flags],
+                        timeout_ms=timeout_ms,
+                        location=r1.location,
+                        guarantee=gname,
+                        z3=z3,
+                        candidate_pairs=cand_pairs,
+                        has_unsupported=mono_unsup,
+                        bmc_truncated=mono_trunc,
+                    )
+                    if val_res.status is WitnessValidationStatus.OVERAPPROXIMATED:
+                        if val_res.hint is not None:
+                            hints.append(val_res.hint)
+                        continue
                 in1 = {f"{k}_1": _safe_extract_val(model, v, z3) for k, v in p1.items()}
                 in2 = {f"{k}_2": _safe_extract_val(model, v, z3) for k, v in p2.items()}
                 y1 = _safe_extract_val(model, r1.val, z3)
@@ -2159,6 +2359,9 @@ def _eval_roundtrip_pass(
         z3,
         allow_bmc_defer=allow_defer,
         run_used_induction=run_f.loop_used_induction,
+        abstract_sources=run_f.abstract_sources,
+        has_unsupported=bool(run_f.unsupported),
+        bmc_truncated=run_f.bmc_truncated,
     )
     if ob_res is not None:
         return _RelPassOutcome(result=ob_res, used_induction=used_ind)
@@ -2243,6 +2446,10 @@ def _eval_roundtrip_pass(
             hints.extend(run_inv.hints)
             continue
 
+        rt_abs = [*run_f.abstract_sources, *run_inv.abstract_sources]
+        rt_unsup = bool(run_f.unsupported or run_inv.unsupported)
+        rt_trunc = run_f.bmc_truncated or run_inv.bmc_truncated
+
         if inv_has_requires:
             pv, pm, p_rc, p_msg = _check_cond_sat(
                 shared_ctx.axioms, (rf.path_cond, z3.Not(run_inv.precondition)), timeout_ms, z3
@@ -2254,6 +2461,24 @@ def _eval_roundtrip_pass(
                 if allow_defer and pair_ind:
                     need_bmc = True
                     continue
+                if rt_abs:
+                    val_pre = verify_definite_obligation_violation(
+                        axioms=shared_ctx.axioms,
+                        path_cond=rf.path_cond,
+                        trigger_cond=z3.Not(run_inv.precondition),
+                        model=pm,
+                        param_syms=p1,
+                        abstract_sources=rt_abs,
+                        timeout_ms=timeout_ms,
+                        location=rf.location,
+                        guarantee="roundtrip",
+                        has_unsupported=rt_unsup,
+                        bmc_truncated=rt_trunc,
+                    )
+                    if val_pre.status is WitnessValidationStatus.OVERAPPROXIMATED:
+                        if val_pre.hint is not None:
+                            hints.append(val_pre.hint)
+                        continue
                 xv = _safe_extract_val(pm, in_sv, z3)
                 yv = _safe_extract_val(pm, rf.val, z3)
                 return _RelPassOutcome(
@@ -2291,6 +2516,9 @@ def _eval_roundtrip_pass(
             z3,
             allow_bmc_defer=allow_defer,
             run_used_induction=pair_ind,
+            abstract_sources=rt_abs,
+            has_unsupported=rt_unsup,
+            bmc_truncated=rt_trunc,
         )
         if obi_res is not None:
             return _RelPassOutcome(result=obi_res, used_induction=used_ind)
@@ -2346,6 +2574,31 @@ def _eval_roundtrip_pass(
                 if allow_defer and (pair_ind or ri.from_inductive_loop):
                     need_bmc = True
                     continue
+                if rt_abs:
+                    cand_pairs = [
+                        (rf, ri_k, _sym_eq(ri_k.val, in_sv, shared_ctx, observational=False))
+                        for ri_k in run_inv.returns
+                    ]
+                    val_res = _verify_relational_pair_violation(
+                        axioms=shared_ctx.axioms,
+                        violating_clauses=(rf.path_cond, ri.path_cond, z3.Not(eq)),
+                        model=model,
+                        pin_params=p1,
+                        abstract_sources=rt_abs,
+                        may_raise_flags=[*run_f.may_raise_flags, *run_inv.may_raise_flags],
+                        timeout_ms=timeout_ms,
+                        location=rf.location,
+                        guarantee="roundtrip",
+                        z3=z3,
+                        candidate_pairs=cand_pairs,
+                        other_r1s=[alt for alt in run_f.returns if alt is not rf],
+                        has_unsupported=rt_unsup,
+                        bmc_truncated=rt_trunc,
+                    )
+                    if val_res.status is WitnessValidationStatus.OVERAPPROXIMATED:
+                        if val_res.hint is not None:
+                            hints.append(val_res.hint)
+                        continue
                 xv = _safe_extract_val(model, in_sv, z3)
                 yv = _safe_extract_val(model, rf.val, z3)
                 zv = _safe_extract_val(model, ri.val, z3)
@@ -2645,6 +2898,13 @@ def _eval_no_leak_pass(
         for pname, sv in p1.items()
         if pname not in secrets and is_mutable_container_type(flatten_optional_type(sv.typ))
     ]
+    nl_abs = [*run1.abstract_sources, *run2.abstract_sources]
+    nl_unsup = bool(run1.unsupported or run2.unsupported)
+    nl_trunc = run1.bmc_truncated or run2.bmc_truncated
+    nl_pin_params = {
+        **{f"{k}_1": v for k, v in p1.items()},
+        **{f"{k}_2": v for k, v in p2.items()},
+    }
     for r1 in run1.returns:
         if z3.is_false(r1.path_cond):
             continue
@@ -2678,6 +2938,35 @@ def _eval_no_leak_pass(
                     if allow_defer and (used_ind or r1.from_inductive_loop or r2.from_inductive_loop):
                         need_bmc = True
                         continue
+                    if nl_abs:
+                        cand_pairs = [
+                            (
+                                r1_j,
+                                r2_k,
+                                _sym_eq(r1_j.val, r2_k.val, shared_ctx, observational=True),
+                            )
+                            for r1_j in run1.returns
+                            for r2_k in run2.returns
+                        ]
+                        val_res = _verify_relational_pair_violation(
+                            axioms=shared_ctx.axioms,
+                            violating_clauses=(r1.path_cond, r2.path_cond, same_pub, z3.Not(out_eq)),
+                            model=model,
+                            pin_params=nl_pin_params,
+                            abstract_sources=nl_abs,
+                            may_raise_flags=[*run1.may_raise_flags, *run2.may_raise_flags],
+                            timeout_ms=timeout_ms,
+                            location=r1.location,
+                            guarantee="no_leak",
+                            z3=z3,
+                            candidate_pairs=cand_pairs,
+                            has_unsupported=nl_unsup,
+                            bmc_truncated=nl_trunc,
+                        )
+                        if val_res.status is WitnessValidationStatus.OVERAPPROXIMATED:
+                            if val_res.hint is not None:
+                                hints.append(val_res.hint)
+                            continue
                     ret1 = _safe_extract_val(model, r1.val, z3)
                     ret2 = _safe_extract_val(model, r2.val, z3)
                     witness = _secret_witness_pair(

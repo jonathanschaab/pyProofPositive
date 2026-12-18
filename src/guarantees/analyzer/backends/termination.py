@@ -296,7 +296,7 @@ def build_param_pre(
     param_syms: dict[str, SymVal] = {}
     hints: list[Hint] = []
 
-    from guarantees.analyzer.types import annotation_scope_id
+    from guarantees.analyzer.static_types import annotation_scope_id
 
     ann_scope = ctx.module.scope if ctx.module is not None else None
     ann_sid = annotation_scope_id(fn.node, ann_scope)

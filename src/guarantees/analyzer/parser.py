@@ -9,12 +9,17 @@ import math
 import re
 import tokenize
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
 
 from guarantees.analyzer.results import ReasonCode, SourceLocation
-from guarantees.analyzer.scope import ModuleScope, build_module_scope, extract_attr_chain
+from guarantees.analyzer.scope import (
+    BindingKind,
+    ModuleScope,
+    build_module_scope,
+    extract_attr_chain,
+)
 from guarantees.complexity import BigO
 from guarantees.exceptions import InvalidSpecError
 from guarantees.specs import GuaranteeKind
@@ -152,6 +157,8 @@ class ParsedFunction:
     is_staticmethod: bool = False
     is_classmethod: bool = False
     is_duplicate_def: bool = False
+    is_rebound_def: bool = False
+    rebind_location: SourceLocation | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.loop_annotations, MappingProxyType):
@@ -315,6 +322,12 @@ def parse_source(
         seen_quals=seen_quals,
         out=functions,
     )
+
+    functions = _mark_duplicate_and_rebound_functions(functions, seen_quals, scope)
+    if not is_stub:
+        _collect_guarantees_star_import_diags(scope, module_diags)
+        _collect_nested_decorated_function_diags(functions, scope, module_diags)
+        _collect_call_form_guarantee_diags(tree, scope, module_diags)
 
     by_id = {id(f.node): f for f in functions}
     by_qual = {f.qualname: f for f in functions}
@@ -598,6 +611,260 @@ def _collect_functions(
                     seen_quals=seen_quals,
                     out=out,
                 )
+
+
+def _find_rebind_location(
+    fn: ParsedFunction,
+    scope: ModuleScope,
+) -> tuple[bool, SourceLocation | None]:
+    """Return ``(is_rebound, rebind_location)`` when ``fn`` or an enclosing class is rebound/mutated."""
+    mod_scope = scope.module_scope()
+    if fn.enclosing_class is None:
+        recs = mod_scope.bindings.get(fn.name, ())
+        non_def = [r for r in recs if r.kind is not BindingKind.DEF]
+        if non_def:
+            return (True, non_def[0].location)
+        if fn.name in scope.mutated_globals:
+            other_defs = [r for r in recs if r.location != fn.location]
+            return (True, other_defs[0].location if other_defs else None)
+        return (False, None)
+
+    fn_sc = scope.scopes.get(id(fn.node))
+    cls_sid = fn_sc.parent_id if fn_sc is not None else scope.class_scope_ids.get(fn.enclosing_class)
+    if cls_sid is not None and cls_sid in scope.scopes:
+        cls_recs = scope.scopes[cls_sid].bindings.get(fn.name, ())
+        non_def = [r for r in cls_recs if r.kind is not BindingKind.DEF]
+        if non_def:
+            return (True, non_def[0].location)
+
+    cur_sid = cls_sid
+    while cur_sid is not None and cur_sid in scope.scopes:
+        cur_sc = scope.scopes[cur_sid]
+        if cur_sc.scope_type == "class":
+            bind_sid = cur_sc.parent_id
+            while bind_sid is not None and scope.scopes[bind_sid].scope_type == "type_params":
+                bind_sid = scope.scopes[bind_sid].parent_id
+            if bind_sid is not None:
+                bind_sc = scope.scopes[bind_sid]
+                cls_name = cur_sc.name
+                cls_recs = bind_sc.bindings.get(cls_name, ())
+                non_cls = [r for r in cls_recs if r.kind is not BindingKind.CLASS]
+                if non_cls:
+                    return (True, non_cls[0].location)
+                if len(cls_recs) > 1:
+                    return (True, cls_recs[1].location)
+                if bind_sc.scope_type == "module" and cls_name in scope.mutated_globals:
+                    return (True, cls_recs[-1].location if cls_recs else None)
+            cur_sid = bind_sid
+        else:
+            cur_sid = cur_sc.parent_id
+    return (False, None)
+
+
+def _mark_duplicate_and_rebound_functions(
+    functions: list[ParsedFunction],
+    seen_quals: Mapping[str, int],
+    scope: ModuleScope,
+) -> list[ParsedFunction]:
+    """Mark every duplicate definition and every rebound/mutated function or method."""
+    rebuilt: list[ParsedFunction] = []
+    for fn in functions:
+        is_dup = seen_quals.get(fn.qualname, 0) > 1
+        is_rebound, rebind_loc = _find_rebind_location(fn, scope)
+        if (
+            is_dup != fn.is_duplicate_def
+            or is_rebound != fn.is_rebound_def
+            or rebind_loc != fn.rebind_location
+        ):
+            fn = replace(
+                fn,
+                is_duplicate_def=is_dup,
+                is_rebound_def=is_rebound,
+                rebind_location=rebind_loc,
+            )
+        rebuilt.append(fn)
+    return rebuilt
+
+
+def _collect_guarantees_star_import_diags(
+    scope: ModuleScope,
+    module_diags: list[ParseDiagnostic],
+) -> None:
+    """Emit module diagnostics for ``from guarantees[.decorators] import *`` in any scope."""
+    for sc in scope.scopes.values():
+        for rec in sc.star_import_records:
+            if rec.module in ("guarantees", "guarantees.decorators"):
+                module_diags.append(
+                    ParseDiagnostic(
+                        code=ReasonCode.STAR_IMPORT,
+                        message=(
+                            f"Star-import `from {rec.module} import *` prevents static "
+                            "resolution of guarantee decorators."
+                        ),
+                        location=rec.location,
+                        suggestion=(
+                            "Import guarantee decorators explicitly "
+                            "(e.g. `from guarantees import no_raise, pure`)."
+                        ),
+                        function="<module>",
+                    )
+                )
+
+
+def _iter_compound_stmt_bodies(stmt: ast.stmt) -> tuple[list[ast.stmt], ...]:
+    """Return nested statement lists owned by a compound control-flow statement."""
+    if isinstance(stmt, (ast.If, ast.For, ast.AsyncFor, ast.While)):
+        return (stmt.body, stmt.orelse)
+    if isinstance(stmt, (ast.With, ast.AsyncWith)):
+        return (stmt.body,)
+    if isinstance(stmt, ast.Try) or (hasattr(ast, "TryStar") and isinstance(stmt, ast.TryStar)):
+        return (stmt.body, *(h.body for h in stmt.handlers), stmt.orelse, stmt.finalbody)
+    if isinstance(stmt, ast.Match):
+        return tuple(case.body for case in stmt.cases)
+    return ()
+
+
+def _collect_nested_decorated_function_diags(
+    functions: list[ParsedFunction],
+    scope: ModuleScope,
+    module_diags: list[ParseDiagnostic],
+) -> None:
+    """Emit diagnostics for guarantee-decorated functions nested inside function bodies."""
+
+    def _walk_body(stmts: list[ast.stmt], cur_scope_id: int, qual_prefix: str) -> None:
+        for stmt in stmts:
+            if isinstance(stmt, ast.ClassDef):
+                next_sid = id(stmt) if id(stmt) in scope.scopes else cur_scope_id
+                _walk_body(stmt.body, next_sid, f"{qual_prefix}{stmt.name}.")
+            elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                nested_qual = f"{qual_prefix}{stmt.name}"
+                for dec in stmt.decorator_list:
+                    resolved = scope.resolve_decorator(dec, cur_scope_id)
+                    if resolved is not None and (resolved.kind is not None or resolved.is_shadowed):
+                        module_diags.append(
+                            ParseDiagnostic(
+                                code=ReasonCode.UNSUPPORTED_CONSTRUCT,
+                                message=(
+                                    f"Guarantee decorator `@{resolved.name}` on nested function "
+                                    f"`{nested_qual}` cannot be statically verified."
+                                ),
+                                location=resolved.location,
+                                suggestion=(
+                                    f"Move `{nested_qual}` to module scope or a top-level class "
+                                    "so the static analyzer can verify it."
+                                ),
+                                function=nested_qual,
+                            )
+                        )
+                next_sid = id(stmt) if id(stmt) in scope.scopes else cur_scope_id
+                _walk_body(stmt.body, next_sid, f"{nested_qual}.<locals>.")
+            else:
+                for sub_body in _iter_compound_stmt_bodies(stmt):
+                    _walk_body(sub_body, cur_scope_id, qual_prefix)
+
+    for fn in functions:
+        fn_sid = id(fn.node) if id(fn.node) in scope.scopes else scope.module_scope_id
+        _walk_body(fn.node.body, fn_sid, f"{fn.qualname}.<locals>.")
+
+
+def _collect_call_form_guarantee_diags(
+    tree: ast.Module,
+    scope: ModuleScope,
+    module_diags: list[ParseDiagnostic],
+) -> None:
+    """Emit diagnostics for guarantee decorators invoked in call form outside ``@decorator`` syntax."""
+    decorator_root_ids: set[int] = {
+        id(dec)
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        for dec in node.decorator_list
+    }
+
+    def _visit(node: ast.AST, cur_scope_id: int, enclosing_qual: str, qual_prefix: str) -> None:
+        if isinstance(node, ast.ClassDef):
+            for dec in node.decorator_list:
+                _visit(dec, cur_scope_id, enclosing_qual, qual_prefix)
+            for base in node.bases:
+                _visit(base, cur_scope_id, enclosing_qual, qual_prefix)
+            for kw in node.keywords:
+                _visit(kw.value, cur_scope_id, enclosing_qual, qual_prefix)
+            cls_qual = f"{qual_prefix}{node.name}"
+            cls_sid = id(node) if id(node) in scope.scopes else cur_scope_id
+            for stmt in node.body:
+                _visit(stmt, cls_sid, cls_qual, f"{cls_qual}.")
+            return
+
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for dec in node.decorator_list:
+                _visit(dec, cur_scope_id, enclosing_qual, qual_prefix)
+            for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs):
+                if arg.annotation is not None:
+                    _visit(arg.annotation, cur_scope_id, enclosing_qual, qual_prefix)
+            if node.args.vararg is not None and node.args.vararg.annotation is not None:
+                _visit(node.args.vararg.annotation, cur_scope_id, enclosing_qual, qual_prefix)
+            if node.args.kwarg is not None and node.args.kwarg.annotation is not None:
+                _visit(node.args.kwarg.annotation, cur_scope_id, enclosing_qual, qual_prefix)
+            for default in node.args.defaults:
+                _visit(default, cur_scope_id, enclosing_qual, qual_prefix)
+            for kw_default in node.args.kw_defaults:
+                if kw_default is not None:
+                    _visit(kw_default, cur_scope_id, enclosing_qual, qual_prefix)
+            if node.returns is not None:
+                _visit(node.returns, cur_scope_id, enclosing_qual, qual_prefix)
+            fn_qual = f"{qual_prefix}{node.name}"
+            fn_sid = id(node) if id(node) in scope.scopes else cur_scope_id
+            for stmt in node.body:
+                _visit(stmt, fn_sid, fn_qual, f"{fn_qual}.<locals>.")
+            return
+
+        if isinstance(node, ast.Lambda):
+            for default in node.args.defaults:
+                _visit(default, cur_scope_id, enclosing_qual, qual_prefix)
+            for kw_default in node.args.kw_defaults:
+                if kw_default is not None:
+                    _visit(kw_default, cur_scope_id, enclosing_qual, qual_prefix)
+            lam_sid = id(node) if id(node) in scope.scopes else cur_scope_id
+            _visit(node.body, lam_sid, enclosing_qual, qual_prefix)
+            return
+
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            comp_sid = id(node) if id(node) in scope.scopes else cur_scope_id
+            for gi, gen in enumerate(node.generators):
+                _visit(gen.iter, cur_scope_id if gi == 0 else comp_sid, enclosing_qual, qual_prefix)
+                _visit(gen.target, comp_sid, enclosing_qual, qual_prefix)
+                for cond in gen.ifs:
+                    _visit(cond, comp_sid, enclosing_qual, qual_prefix)
+            if isinstance(node, ast.DictComp):
+                _visit(node.key, comp_sid, enclosing_qual, qual_prefix)
+                _visit(node.value, comp_sid, enclosing_qual, qual_prefix)
+            else:
+                _visit(node.elt, comp_sid, enclosing_qual, qual_prefix)
+            return
+
+        if isinstance(node, ast.Call) and id(node) not in decorator_root_ids:
+            resolved = scope.resolve_decorator(node, cur_scope_id)
+            if resolved is not None and (resolved.kind is not None or resolved.is_shadowed):
+                call_label = ast.unparse(node.func)
+                module_diags.append(
+                    ParseDiagnostic(
+                        code=ReasonCode.UNSUPPORTED_CONSTRUCT,
+                        message=(
+                            f"Call-form guarantee decorator `{call_label}(...)` "
+                            "cannot be statically verified."
+                        ),
+                        location=resolved.location,
+                        suggestion=(
+                            f"Apply `@{resolved.name}` directly with `@decorator` syntax "
+                            "on a top-level function or method."
+                        ),
+                        function=enclosing_qual,
+                    )
+                )
+
+        for child in ast.iter_child_nodes(node):
+            _visit(child, cur_scope_id, enclosing_qual, qual_prefix)
+
+    _visit(tree, id(tree), "<module>", "")
 
 
 def _stub_bare_decorator_kind(dec: ast.expr) -> GuaranteeKind | None:

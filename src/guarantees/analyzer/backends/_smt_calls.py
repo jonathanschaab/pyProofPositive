@@ -11,8 +11,10 @@ from guarantees.analyzer.backends.smt_expr import (
     EncodeContext,
     FloatObligation,
     SymVal,
+    apply_canonical_uf,
     as_fp,
     canon_dict_key,
+    canonical_uf,
     check_mutation_aliasing,
     collect_symval_origins,
     conjoin,
@@ -44,6 +46,7 @@ from guarantees.analyzer.ir import (
     FLOAT_T,
     INT_T,
     NONE_T,
+    STR_T,
     BoolType,
     BytesType,
     DictType,
@@ -309,6 +312,21 @@ def encode_call(
         return _encode_special_builtin(
             canon, node, env, ctx, path_cond, branch_path, record_checks, inline_fn_cb
         )
+
+    # 2b. builtins.str / builtins.repr (exact folding & canonical UFs before stub fallback).
+    if (
+        canon in ("builtins.str", "builtins.repr")
+        and not is_shadowed
+        and not node.keywords
+        and not any(isinstance(a, ast.Starred) for a in node.args)
+    ):
+        if canon == "builtins.str" and len(node.args) == 0:
+            z3 = require_z3()
+            return SymVal(typ=STR_T, val=z3.StringVal(""), length=z3.IntVal(0))
+        if len(node.args) == 1:
+            return _encode_str_repr_call(
+                canon, node, env, ctx, path_cond, branch_path, record_checks, inline_fn_cb
+            )
 
     # 3. Same-module or workspace function call
     callee: ParsedFunction | None = None
@@ -1367,6 +1385,11 @@ def _apply_dict_mutation(
         if fresh is None or fk is None or fv is None:
             return None
         ctx.axioms.append(z3.Implies(z3.And(cur_path, cur.length > 0), fresh.length == cur.length - 1))
+        ctx.record_abstract_source(
+            "dict.popitem",
+            loc,
+            "dict.popitem() is over-approximated with symbolic remaining entries",
+        )
         _store_mutated_receiver(env, cname, fresh, was_optional)
         return SymVal(
             typ=TupleType(elems=(cur.typ.key, cur.typ.val)),
@@ -1458,6 +1481,11 @@ def _apply_dict_mutation(
             ctx.axioms.append(z3.Implies(cur_path, fresh.length >= cur.length))
             ctx.axioms.append(z3.Implies(cur_path, fresh.length >= other.length))
             ctx.axioms.append(z3.Implies(cur_path, fresh.length <= cur.length + other.length))
+            ctx.record_abstract_source(
+                "dict.update",
+                loc,
+                "dict.update() over-approximates resulting dictionary entries",
+            )
             _store_mutated_receiver(env, cname, fresh, was_optional)
             return none_sv
 
@@ -1749,7 +1777,15 @@ def _encode_special_builtin(
                     env=env,
                     is_may_raise=True,
                 )
-            return SymVal(typ=INT_T, val=z3.Int(ctx.fresh_name("int_str")))
+            r = apply_canonical_uf(
+                "__uf_int_str", (z3.StringSort(),), z3.IntSort(), (a.val,)
+            )
+            ctx.record_abstract_source(
+                "builtins.int",
+                loc,
+                "int(str) is modeled as an uninterpreted function",
+            )
+            return SymVal(typ=INT_T, val=r)
         if record_checks and isinstance(
             a.typ, (ListType, DictType, TupleType, EmptyListType, EmptyDictType)
         ):
@@ -1868,7 +1904,14 @@ def _encode_special_builtin(
                     is_may_raise=True,
                 )
                 fp_path = conjoin(cur_path, z3.Not(may_v))
-            fp = z3.FP(ctx.fresh_name("float_str"), fp64_sort())
+            fp = apply_canonical_uf(
+                "__uf_float_str", (z3.StringSort(),), fp64_sort(), (a.val,)
+            )
+            ctx.record_abstract_source(
+                "builtins.float",
+                loc,
+                "float(str) is modeled as an uninterpreted function",
+            )
             if record_checks:
                 ctx.float_obligations.append(
                     FloatObligation(
@@ -2227,11 +2270,44 @@ def _encode_min_max(
             if isinstance(arg_sv.typ.elem, FloatType):
                 res = z3.FP(ctx.fresh_name(fname), fp64_sort())
                 wi = z3.Int(ctx.fresh_name(f"{fname}_w"))
+                qi_ord = z3.Int(ctx.fresh_name(f"{fname}_ord_i"))
+                cmp_all = (
+                    z3.fpLEQ(res, z3.Select(arg_sv.val, qi_ord))
+                    if is_min
+                    else z3.fpGEQ(res, z3.Select(arg_sv.val, qi_ord))
+                )
                 ctx.axioms.append(
                     z3.Implies(
                         non_empty,
-                        z3.And(wi >= 0, wi < arg_sv.length, res == z3.Select(arg_sv.val, wi)),
+                        z3.And(
+                            wi >= 0,
+                            wi < arg_sv.length,
+                            res == z3.Select(arg_sv.val, wi),
+                            z3.If(
+                                z3.fpIsNaN(z3.Select(arg_sv.val, z3.IntVal(0))),
+                                z3.fpIsNaN(res),
+                                z3.And(
+                                    z3.Not(z3.fpIsNaN(res)),
+                                    z3.ForAll(
+                                        [qi_ord],
+                                        z3.Implies(
+                                            z3.And(
+                                                qi_ord >= 0,
+                                                qi_ord < arg_sv.length,
+                                                z3.Not(z3.fpIsNaN(z3.Select(arg_sv.val, qi_ord))),
+                                            ),
+                                            cmp_all,
+                                        ),
+                                    ),
+                                ),
+                            ),
+                        ),
                     )
+                )
+                ctx.record_abstract_source(
+                    f"builtins.{fname}",
+                    loc,
+                    f"{fname}(list[float]) uses an over-approximated reduction model",
                 )
                 if record_checks:
                     ctx.float_obligations.append(
@@ -2493,8 +2569,16 @@ def _encode_math_builtin(
                 return None
         if ctx.in_quantifier > 0:
             return None
-        r = z3.Int(ctx.fresh_name("gcd"))
+        uf_key = "__uf_math_gcd"
+        uf = canonical_uf(uf_key, (z3.IntSort(), z3.IntSort()), z3.IntSort())
+        if uf_key not in ctx.emitted_uf_axioms:
+            ctx.emitted_uf_axioms.add(uf_key)
+            ctx.axioms.append(uf(z3.IntVal(0), z3.IntVal(0)) == z3.IntVal(0))
+        r = uf(args_sv[0].val, args_sv[1].val)
         ctx.axioms.append(r >= 0)
+        ctx.record_abstract_source(
+            "math.gcd", loc, "math.gcd is modeled as an uninterpreted function"
+        )
         return SymVal(typ=INT_T, val=r)
 
     if len(node.args) != 1:
@@ -2603,9 +2687,17 @@ def _encode_math_builtin(
                 )
             if ctx.in_quantifier > 0:
                 return None
-            r = z3.FP(ctx.fresh_name(canon.split(".")[-1]), fp64_sort())
+            uf_key = "__uf_math_log_int" if canon == "math.log" else "__uf_math_log2_int"
+            uf = canonical_uf(uf_key, (z3.IntSort(),), fp64_sort())
+            if uf_key not in ctx.emitted_uf_axioms:
+                ctx.emitted_uf_axioms.add(uf_key)
+                ctx.axioms.append(uf(z3.IntVal(1)) == z3.FPVal(0.0, fp64_sort()))
+            r = uf(a.val)
             ok = conjoin(cur_path, a.val > 0)
             ctx.axioms.append(z3.Implies(ok, z3.And(z3.Not(z3.fpIsNaN(r)), z3.Not(z3.fpIsInf(r)))))
+            ctx.record_abstract_source(
+                canon, loc, f"{canon}(int) is modeled as an uninterpreted function"
+            )
             if record_checks:
                 ctx.float_obligations.append(
                     FloatObligation(ok, r, loc, ast.unparse(node), branch_path, ctx.from_inductive_loop)
@@ -2627,7 +2719,12 @@ def _encode_math_builtin(
                 )
             if ctx.in_quantifier > 0:
                 return None
-            r = z3.FP(ctx.fresh_name(canon.split(".")[-1]), fp64_sort())
+            uf_key = "__uf_math_log_fp" if canon == "math.log" else "__uf_math_log2_fp"
+            uf = canonical_uf(uf_key, (fp64_sort(),), fp64_sort())
+            if uf_key not in ctx.emitted_uf_axioms:
+                ctx.emitted_uf_axioms.add(uf_key)
+                ctx.axioms.append(uf(z3.FPVal(1.0, fp64_sort())) == z3.FPVal(0.0, fp64_sort()))
+            r = uf(a.val)
             ok = conjoin(cur_path, z3.Not(dom_bad))
             pos_fin = z3.And(z3.fpGT(a.val, zero), z3.Not(z3.fpIsInf(a.val)))
             ctx.axioms.append(
@@ -2639,6 +2736,9 @@ def _encode_math_builtin(
                     conjoin(cur_path, z3.And(z3.fpIsInf(a.val), z3.Not(z3.fpIsNegative(a.val)))),
                     z3.And(z3.fpIsInf(r), z3.Not(z3.fpIsNegative(r))),
                 )
+            )
+            ctx.record_abstract_source(
+                canon, loc, f"{canon}(float) is modeled as an uninterpreted function"
             )
             if record_checks:
                 ctx.float_obligations.append(
@@ -2729,18 +2829,32 @@ def _encode_math_builtin(
             )
         if ctx.in_quantifier > 0:
             return None
-        r = z3.FP(ctx.fresh_name(canon.split(".")[-1]), fp64_sort())
+        fp64 = fp64_sort()
+        uf_key = "__uf_math_sin" if canon == "math.sin" else "__uf_math_cos"
+        uf = canonical_uf(uf_key, (fp64,), fp64)
+        if uf_key not in ctx.emitted_uf_axioms:
+            ctx.emitted_uf_axioms.add(uf_key)
+            if canon == "math.sin":
+                ctx.axioms.append(uf(z3.FPVal(0.0, fp64)) == z3.FPVal(0.0, fp64))
+                ctx.axioms.append(uf(z3.fpMinusZero(fp64)) == z3.fpMinusZero(fp64))
+            else:
+                ctx.axioms.append(uf(z3.FPVal(0.0, fp64)) == z3.FPVal(1.0, fp64))
+                ctx.axioms.append(uf(z3.fpMinusZero(fp64)) == z3.FPVal(1.0, fp64))
+        r = uf(fp)
         fin = z3.And(z3.Not(z3.fpIsNaN(fp)), z3.Not(z3.fpIsInf(fp)))
         ctx.axioms.append(
             z3.Implies(
                 conjoin(fp_path, fin),
                 z3.And(
-                    z3.fpGEQ(r, z3.FPVal(-1.0, fp64_sort())),
-                    z3.fpLEQ(r, z3.FPVal(1.0, fp64_sort())),
+                    z3.fpGEQ(r, z3.FPVal(-1.0, fp64)),
+                    z3.fpLEQ(r, z3.FPVal(1.0, fp64)),
                 ),
             )
         )
         ctx.axioms.append(z3.Implies(conjoin(fp_path, z3.fpIsNaN(fp)), z3.fpIsNaN(r)))
+        ctx.record_abstract_source(
+            canon, loc, f"{canon} is modeled as an uninterpreted function"
+        )
         if record_checks:
             ctx.float_obligations.append(
                 FloatObligation(
@@ -2754,6 +2868,248 @@ def _encode_math_builtin(
             )
         return SymVal(typ=FLOAT_T, val=r)
 
+    return None
+
+
+def _const_scalar_for_str(expr: ast.expr) -> tuple[bool, Any]:
+    """Extract a compile-time ``int``/``float``/``bool``/``str``/``None`` constant."""
+    if isinstance(expr, ast.Constant) and type(expr.value) in (int, float, bool, str, type(None)):
+        return (True, expr.value)
+    if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, (ast.UAdd, ast.USub)):
+        ok, inner = _const_scalar_for_str(expr.operand)
+        if ok and type(inner) in (int, float, bool):
+            return (True, +inner if isinstance(expr.op, ast.UAdd) else -inner)
+    return (False, None)
+
+
+def _encode_str_repr_symval(
+    canon: str,
+    a: SymVal,
+    loc: SourceLocation,
+    env: Mapping[str, SymVal],
+    ctx: EncodeContext,
+    cur_path: Any,
+    branch_path: tuple[str, ...],
+    record_checks: bool,
+) -> SymVal | None:
+    """Encode ``str(a)`` or ``repr(a)`` for exact scalar/optional types, or ``None`` to fall back."""
+    z3 = require_z3()
+    atyp = flatten_optional_type(a.typ)
+
+    if isinstance(atyp, NoneType):
+        return SymVal(typ=STR_T, val=z3.StringVal("None"), length=z3.IntVal(4))
+
+    if isinstance(atyp, BoolType):
+        val = z3.If(a.val, z3.StringVal("True"), z3.StringVal("False"))
+        length = z3.If(a.val, z3.IntVal(4), z3.IntVal(5))
+        return SymVal(typ=STR_T, val=val, length=length)
+
+    if isinstance(atyp, StrType):
+        if canon == "builtins.str":
+            return a
+        uf_key = "__uf_repr_str"
+        r = apply_canonical_uf(uf_key, (z3.StringSort(),), z3.StringSort(), (a.val,))
+        if ctx.in_quantifier == 0:
+            ctx.axioms.append(z3.Length(r) >= 2)
+        ctx.record_abstract_source(
+            canon, loc, "repr(str) is modeled as an uninterpreted function"
+        )
+        return SymVal(typ=STR_T, val=r, length=z3.Length(r))
+
+    if isinstance(atyp, IntType):
+        if record_checks:
+            may_v = z3.Bool(ctx.fresh_name("may_str_int_ve"))
+            ctx.may_raise_flags.append(may_v)
+            ctx.record_obligation(
+                exc_type="ValueError",
+                reason_code=ReasonCode.UNHANDLED_RAISE,
+                path_cond=cur_path,
+                trigger_cond=may_v,
+                location=loc,
+                message=(
+                    f"callee `{canon}` may raise `ValueError` on line {loc.line} "
+                    "(integer may exceed sys.get_int_max_str_digits())"
+                ),
+                branch_path=branch_path,
+                env=env,
+                is_may_raise=True,
+            )
+        uf_key = "__uf_str_int"
+        uf = canonical_uf(uf_key, (z3.IntSort(),), z3.StringSort())
+        if uf_key not in ctx.emitted_uf_axioms:
+            ctx.emitted_uf_axioms.add(uf_key)
+            ctx.axioms.append(uf(z3.IntVal(0)) == z3.StringVal("0"))
+        r = uf(a.val)
+        if ctx.in_quantifier == 0:
+            ctx.axioms.append(z3.Length(r) >= 1)
+            ctx.axioms.append((r == z3.StringVal("0")) == (a.val == 0))
+        ctx.record_abstract_source(
+            canon, loc, f"{canon}(int) is modeled as an uninterpreted function"
+        )
+        return SymVal(typ=STR_T, val=r, length=z3.Length(r))
+
+    if isinstance(atyp, FloatType):
+        fp64 = fp64_sort()
+        uf_key = "__uf_str_float"
+        uf = canonical_uf(uf_key, (fp64,), z3.StringSort())
+        if uf_key not in ctx.emitted_uf_axioms:
+            ctx.emitted_uf_axioms.add(uf_key)
+            ctx.axioms.append(uf(z3.FPVal(0.0, fp64)) == z3.StringVal("0.0"))
+            ctx.axioms.append(uf(z3.fpMinusZero(fp64)) == z3.StringVal("-0.0"))
+            ctx.axioms.append(uf(z3.fpPlusInfinity(fp64)) == z3.StringVal("inf"))
+            ctx.axioms.append(uf(z3.fpMinusInfinity(fp64)) == z3.StringVal("-inf"))
+            ctx.axioms.append(uf(z3.fpNaN(fp64)) == z3.StringVal("nan"))
+        r = uf(a.val)
+        if ctx.in_quantifier == 0:
+            ctx.axioms.append(z3.Length(r) >= 1)
+            ctx.axioms.append(
+                (r == z3.StringVal("0.0"))
+                == z3.And(z3.fpIsZero(a.val), z3.Not(z3.fpIsNegative(a.val)))
+            )
+            ctx.axioms.append(
+                (r == z3.StringVal("-0.0"))
+                == z3.And(z3.fpIsZero(a.val), z3.fpIsNegative(a.val))
+            )
+            ctx.axioms.append(
+                (r == z3.StringVal("inf"))
+                == z3.And(z3.fpIsInf(a.val), z3.Not(z3.fpIsNegative(a.val)))
+            )
+            ctx.axioms.append(
+                (r == z3.StringVal("-inf"))
+                == z3.And(z3.fpIsInf(a.val), z3.fpIsNegative(a.val))
+            )
+            ctx.axioms.append((r == z3.StringVal("nan")) == z3.fpIsNaN(a.val))
+        ctx.record_abstract_source(
+            canon, loc, f"{canon}(float) is modeled as an uninterpreted function"
+        )
+        return SymVal(typ=STR_T, val=r, length=z3.Length(r))
+
+    if isinstance(atyp, OptionalType):
+        inner = _encode_str_repr_symval(
+            canon,
+            unwrap_opt(a),
+            loc,
+            env,
+            ctx,
+            conjoin(cur_path, z3.Not(a.is_none)),
+            branch_path,
+            record_checks,
+        )
+        if inner is not None:
+            val = z3.If(a.is_none, z3.StringVal("None"), inner.val)
+            length = z3.If(a.is_none, z3.IntVal(4), inner.length)
+            return SymVal(typ=STR_T, val=val, length=length)
+
+    return None
+
+
+def _encode_str_repr_call(
+    canon: str,
+    node: ast.Call,
+    env: dict[str, SymVal],
+    ctx: EncodeContext,
+    path_cond: Any,
+    branch_path: tuple[str, ...],
+    record_checks: bool,
+    inline_fn_cb: Any,
+) -> SymVal | None:
+    """Encode 1-argument unshadowed ``builtins.str`` / ``builtins.repr``."""
+    z3 = require_z3()
+    loc = SourceLocation.from_node(ctx.filename, node)
+    arg_node = node.args[0]
+
+    is_const, cval = _const_scalar_for_str(arg_node)
+    if is_const:
+        if type(cval) is float and record_checks:
+            ctx.float_obligations.append(
+                FloatObligation(
+                    path_cond,
+                    fp_val_from_python(cval),
+                    loc,
+                    ast.unparse(arg_node),
+                    branch_path,
+                    ctx.from_inductive_loop,
+                )
+            )
+        try:
+            folded = str(cval) if canon == "builtins.str" else repr(cval)
+        except ValueError:
+            if record_checks:
+                ctx.record_obligation(
+                    exc_type="ValueError",
+                    reason_code=ReasonCode.UNHANDLED_RAISE,
+                    path_cond=path_cond,
+                    trigger_cond=z3.BoolVal(True),
+                    location=loc,
+                    message=f"ValueError: `{canon}` exceeds integer string conversion limit on line {loc.line}",
+                    branch_path=branch_path,
+                    env=env,
+                )
+            return None
+        s = z3.StringVal(folded)
+        return SymVal(typ=STR_T, val=s, length=z3.IntVal(len(folded)))
+
+    before = len(ctx.obligations)
+    a = encode_expr(
+        arg_node,
+        env,
+        ctx,
+        path_cond,
+        branch_path=branch_path,
+        record_checks=record_checks,
+        inline_fn_cb=inline_fn_cb,
+    )
+    if a is None:
+        return None
+    cur_path = gate_path_after_obligations(path_cond, ctx.obligations[before:])
+
+    encoded = _encode_str_repr_symval(
+        canon, a, loc, env, ctx, cur_path, branch_path, record_checks
+    )
+    if encoded is not None:
+        return encoded
+
+    stub = ctx.stubs.lookup(canon)
+    if stub is not None:
+        bound_res = bind_sym_args(
+            stub.function,
+            [a],
+            {},
+            node,
+            ctx,
+            cur_path,
+            branch_path,
+            record_checks,
+            env=env,
+            allow_unannotated=False,
+            skip_receiver=stub.function.has_implicit_receiver(),
+            pos_nodes=[arg_node],
+            kw_nodes={},
+            callee_mod=None,
+            arity_mismatch=ArityMismatchPolicy.UNSUPPORTED,
+        )
+        if bound_res is None:
+            return None
+        bound, arg_node_map, bind_path = bound_res
+        return summarize_contract_call(
+            stub.function,
+            bound,
+            node,
+            ctx,
+            bind_path,
+            branch_path,
+            record_checks,
+            caller_env=env,
+            arg_node_map=arg_node_map,
+            stub_name=stub.canonical_name,
+        )
+
+    ctx.add_unsupported(
+        ReasonCode.UNSUPPORTED_CONSTRUCT,
+        f"Unsupported argument type in `{ast.unparse(node)}`.",
+        node,
+        "Pass an int, float, bool, str, or None value.",
+    )
     return None
 
 
@@ -2907,7 +3263,7 @@ def bind_sym_args(
     # Enforce strict parameter type compatibility.
     cur_path = path_cond
     typed_bound: dict[str, SymVal] = {}
-    from guarantees.analyzer.types import annotation_scope_id
+    from guarantees.analyzer.static_types import annotation_scope_id
 
     c_scope = callee_mod.scope if callee_mod is not None else None
     c_sid = annotation_scope_id(fn.node, c_scope)
@@ -3026,6 +3382,25 @@ def _record_float_obligations_for_value(
         )
 
 
+def _uf_scalar_sort_and_tag(typ: StaticType) -> tuple[Any, str] | None:
+    """Return ``(z3_sort, tag)`` for plain non-optional scalar/string types."""
+    z3 = require_z3()
+    if isinstance(typ, IntType):
+        return (z3.IntSort(), "int")
+    if isinstance(typ, BoolType):
+        return (z3.BoolSort(), "bool")
+    if isinstance(typ, FloatType):
+        return (fp64_sort(), "fp64")
+    if isinstance(typ, StrType):
+        return (z3.StringSort(), "str")
+    return None
+
+
+def _encode_uf_owner(owner: str) -> str:
+    """Injectively encode a callee identifier for use in canonical UF keys."""
+    return "".join(ch if ch.isalnum() else f"_{ord(ch):02x}_" for ch in owner)
+
+
 def summarize_contract_call(
     callee: ParsedFunction,
     bound: dict[str, SymVal],
@@ -3141,6 +3516,7 @@ def summarize_contract_call(
     is_read_only = any(
         g.kind in (GuaranteeKind.PURE, GuaranteeKind.READ_ONLY) for g in callee.guarantees
     )
+    did_havoc = False
     if not is_read_only:
         mut_params = [p for p, sv in bound.items() if is_mutable_container_type(sv.typ)]
         if mut_params:
@@ -3206,8 +3582,12 @@ def summarize_contract_call(
                         )
                         return None
                     caller_env[vname] = havoced
+                    did_havoc = True
+                    ctx.record_abstract_source(
+                        label, loc, f"call to `{label}` havocs mutable variable `{vname}`"
+                    )
 
-    from guarantees.analyzer.types import annotation_scope_id
+    from guarantees.analyzer.static_types import annotation_scope_id
 
     c_scope = callee_mod.scope if callee_mod is not None else None
     c_sid = annotation_scope_id(callee.node, c_scope)
@@ -3225,9 +3605,43 @@ def summarize_contract_call(
                 merged_o.update(collect_symval_origins(sv))
         ret_origins = frozenset(merged_o)
 
-    ret_sv = ctx.fresh_sym(
-        ctx.fresh_name(f"ret_{callee.name}"), ret_t, alias_origins=ret_origins
+    ret_sv: SymVal | None = None
+    is_deterministic = any(
+        g.kind in (GuaranteeKind.PURE, GuaranteeKind.DETERMINISTIC) for g in callee.guarantees
     )
+    ret_sort_tag = _uf_scalar_sort_and_tag(ret_t)
+    if is_deterministic and not did_havoc and ret_sort_tag is not None:
+        sig = callee.node.args
+        ordered_pnames = [
+            a.arg for a in (*sig.posonlyargs, *sig.args, *sig.kwonlyargs) if a.arg in bound
+        ]
+        arg_sorts: list[Any] = []
+        arg_tags: list[str] = []
+        arg_vals: list[Any] = []
+        all_scalar_args = len(ordered_pnames) == len(bound)
+        if all_scalar_args:
+            for pname in ordered_pnames:
+                asv = bound[pname]
+                st = _uf_scalar_sort_and_tag(flatten_optional_type(asv.typ))
+                if st is None:
+                    all_scalar_args = False
+                    break
+                arg_sorts.append(st[0])
+                arg_tags.append(st[1])
+                arg_vals.append(asv.val)
+        if all_scalar_args:
+            owner = _encode_uf_owner(stub_name or callee.canonical_name or label)
+            uf_key = f"__uf_call_{owner}__{'_'.join(arg_tags)}__{ret_sort_tag[1]}"
+            val = apply_canonical_uf(uf_key, arg_sorts, ret_sort_tag[0], arg_vals)
+            if isinstance(ret_t, StrType):
+                ret_sv = SymVal(typ=STR_T, val=val, length=z3.Length(val))
+            else:
+                ret_sv = SymVal(typ=ret_t, val=val)
+
+    if ret_sv is None:
+        ret_sv = ctx.fresh_sym(
+            ctx.fresh_name(f"ret_{callee.name}"), ret_t, alias_origins=ret_origins
+        )
     if ret_sv is None:
         ctx.add_unsupported(
             ReasonCode.UNSUPPORTED_CONSTRUCT,
@@ -3236,6 +3650,9 @@ def summarize_contract_call(
             "Use scalar, Optional, homogeneous list, dict, or fixed tuple return types.",
         )
         return None
+    ctx.record_abstract_source(
+        label, loc, f"call to `{label}` is summarized by its contract"
+    )
 
     # Assume postconditions ONLY when all callee @requires encoded and hold at this call site!
     if pre_all_encoded:

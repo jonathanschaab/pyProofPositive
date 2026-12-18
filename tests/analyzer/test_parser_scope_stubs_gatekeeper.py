@@ -1439,7 +1439,7 @@ def f(x: {ann_literal}) -> int:
 
 
 def test_string_forward_ref_positive_controls_and_literal_annotated_strings() -> None:
-    from guarantees.analyzer.types import IntType, UnknownType, parse_type_annotation
+    from guarantees.analyzer.static_types import IntType, UnknownType, parse_type_annotation
 
     clean_src = """
 from guarantees import no_raise
@@ -1502,7 +1502,7 @@ def f(x: int) -> int:
 
 
 def test_aliased_typing_imports_resolve_by_canonical_symbol() -> None:
-    from guarantees.analyzer.types import (
+    from guarantees.analyzer.static_types import (
         INT_T,
         STR_T,
         ListType,
@@ -1581,7 +1581,7 @@ def f(mode: Lit['len']) -> int:
 
 
 def test_top_type_distinguished_from_shadowed_and_unresolved_any() -> None:
-    from guarantees.analyzer.types import (
+    from guarantees.analyzer.static_types import (
         ANY_T,
         INT_T,
         OBJECT_T,
@@ -1698,7 +1698,7 @@ def f() -> list[int]:
 
 
 def test_parse_type_annotation_forwards_scope_to_shape_extraction() -> None:
-    from guarantees.analyzer.types import (
+    from guarantees.analyzer.static_types import (
         ANY_T,
         TensorType,
         annotation_scope_id,

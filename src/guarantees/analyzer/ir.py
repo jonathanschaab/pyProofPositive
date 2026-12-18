@@ -1,6 +1,6 @@
 """Typed Static Single Assignment (SSA) CFG intermediate representation.
 
-Static type definitions live in :mod:`guarantees.analyzer.types` and are
+Static type definitions live in :mod:`guarantees.analyzer.static_types` and are
 re-exported here so callers have a single IR import surface without duplicate
 type classes.
 """
@@ -18,7 +18,7 @@ from typing import Union
 from guarantees.analyzer.parser import ParsedFunction
 from guarantees.analyzer.results import SourceLocation
 from guarantees.analyzer.scope import collect_target_names
-from guarantees.analyzer.types import (
+from guarantees.analyzer.static_types import (
     ANY_T,
     BOOL_T,
     BYTES_T,

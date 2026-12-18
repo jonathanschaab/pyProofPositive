@@ -167,6 +167,14 @@ class ResolvedDecorator:
 
 
 @dataclass(frozen=True, slots=True)
+class StarImportRecord:
+    """Resolved target module and source span of a ``from ... import *`` statement."""
+
+    module: str | None
+    location: SourceLocation
+
+
+@dataclass(frozen=True, slots=True)
 class ScopeInfo:
     """Immutable binding table for a single lexical scope."""
 
@@ -186,6 +194,7 @@ class ScopeInfo:
     is_staticmethod: bool = False
     is_classmethod: bool = False
     qualname: str = ""
+    star_import_records: tuple[StarImportRecord, ...] = ()
 
 
 def _guarantees_decorator_attr(import_target: str | None) -> str | None:
@@ -233,6 +242,7 @@ class ModuleScope:
     lock_globals: frozenset[str]
     reentrant_lock_globals: frozenset[str]
     reentrant_self_attrs: Mapping[str, frozenset[str]]
+    mutated_globals: frozenset[str] = frozenset()
 
     def get_scope(self, node: ast.AST) -> ScopeInfo:
         return self.scopes[id(node)]
@@ -359,6 +369,8 @@ class ModuleScope:
             attr = rest[1]
             expect_decorators_prefix = True
         else:
+            return None
+        if attr not in GUARANTEE_DECORATOR_NAMES:
             return None
 
         chain = self.scope_chain(enclosing_scope_id)
@@ -491,7 +503,12 @@ class ModuleScope:
                 is_shadowed_builtin=name in SHADOWABLE_BUILTINS,
                 shadow_binding=latest if name in SHADOWABLE_BUILTINS else None,
             )
-        if name in mod.local_funcs and all(r.kind is BindingKind.DEF for r in recs) and len(recs) == 1:
+        if (
+            name in mod.local_funcs
+            and len(recs) == 1
+            and recs[0].kind is BindingKind.DEF
+            and name not in self.mutated_globals
+        ):
             return ResolvedRef(
                 canonical=f"{self.module_name}.{name}",
                 kind="local_func",
@@ -543,9 +560,30 @@ class ModuleScope:
                 return None
         return None
 
+    def is_class_binding_unambiguous(self, cls_qual: str) -> bool:
+        """Return True iff ``cls_qual`` and every enclosing class bind unambiguously to one class def."""
+        parts = cls_qual.split(".")
+        top = parts[0]
+        if top in self.mutated_globals:
+            return False
+        top_recs = self.module_scope().bindings.get(top, ())
+        if len(top_recs) != 1 or top_recs[0].kind is not BindingKind.CLASS:
+            return False
+        for i in range(1, len(parts)):
+            parent_qual = ".".join(parts[:i])
+            parent_sid = self.class_scope_ids.get(parent_qual)
+            if parent_sid is None:
+                return False
+            sub_recs = self.scopes[parent_sid].bindings.get(parts[i], ())
+            if len(sub_recs) != 1 or sub_recs[0].kind is not BindingKind.CLASS:
+                return False
+        return True
+
     def _unambiguous_class_method(self, base_type: str, attr: str) -> int | None:
         mid = self.class_methods.get((base_type, attr))
         if mid is None:
+            return None
+        if not self.is_class_binding_unambiguous(base_type):
             return None
         cls_sid = self.class_scope_ids.get(base_type)
         if cls_sid is not None:
@@ -715,6 +753,23 @@ def _lock_ctor_kind(node: ast.AST, import_aliases: Mapping[str, str]) -> str | N
     return None
 
 
+def _resolve_import_from_module(
+    module_name: str, level: int, rel_module: str | None
+) -> str | None:
+    """Resolve the target module path of a ``from ... import ...`` statement."""
+    if level == 0:
+        return rel_module
+    parts = module_name.split(".") if module_name and module_name != "__main__" else []
+    if len(parts) >= level:
+        base_parts = parts[: len(parts) - level]
+        if rel_module:
+            base_parts.extend(rel_module.split("."))
+        joined = ".".join(p for p in base_parts if p)
+        return joined or None
+    dots = "." * level
+    return f"{dots}{rel_module}" if rel_module else dots
+
+
 def _resolve_relative_import(module_name: str, level: int, rel_module: str | None, alias_name: str) -> str:
     if level == 0:
         return f"{rel_module}.{alias_name}" if rel_module else alias_name
@@ -820,6 +875,7 @@ class _MutableScope:
         self.free_vars: set[str] = set()
         self.import_aliases: dict[str, str] = {}
         self.star_imports: list[SourceLocation] = []
+        self.star_import_records: list[StarImportRecord] = []
         self.local_funcs: dict[str, int] = {}
         self.param_types: dict[str, str] = {}
         self.param_elem_types: dict[str, str] = {}
@@ -866,6 +922,7 @@ class _MutableScope:
             is_staticmethod=self.is_staticmethod,
             is_classmethod=self.is_classmethod,
             qualname=self.qualname,
+            star_import_records=tuple(self.star_import_records),
         )
 
 
@@ -912,6 +969,22 @@ class _ScopeBuilder:
                 break
             pid = psc.parent_id
 
+    def _resolves_to_global(self, name: str, scope: _MutableScope) -> bool:
+        """Return True iff binding ``name`` in non-module ``scope`` writes to module global scope."""
+        cur: _MutableScope | None = scope
+        while cur is not None and cur.scope_type != "module":
+            if name in cur.globals_declared:
+                return True
+            if name in cur.nonlocals_declared:
+                pid = cur.parent_id
+                cur = self.scopes[pid] if pid is not None else None
+                while cur is not None and cur.scope_type == "class":
+                    pid = cur.parent_id
+                    cur = self.scopes[pid] if pid is not None else None
+                continue
+            return False
+        return False
+
     def _bind_name(
         self,
         name: str,
@@ -930,7 +1003,7 @@ class _ScopeBuilder:
         assert self._mod_scope is not None
         rec = BindingRecord(name=name, kind=kind, location=self._loc(node), import_target=import_target)
 
-        if name in scope.globals_declared:
+        if scope.scope_type != "module" and self._resolves_to_global(name, scope):
             self.global_written_anywhere.add(name)
             self.module_const_candidates[name] = False
             self._mod_scope.add_binding(rec)
@@ -1058,7 +1131,14 @@ class _ScopeBuilder:
         if isinstance(stmt, ast.ImportFrom):
             for alias in stmt.names:
                 if alias.name == "*":
-                    scope.star_imports.append(self._loc(stmt))
+                    loc = self._loc(stmt)
+                    scope.star_imports.append(loc)
+                    resolved_mod = _resolve_import_from_module(
+                        self.module_name, stmt.level, stmt.module
+                    )
+                    scope.star_import_records.append(
+                        StarImportRecord(module=resolved_mod, location=loc)
+                    )
                     continue
                 local_name = alias.asname or alias.name
                 full = _resolve_relative_import(self.module_name, stmt.level, stmt.module, alias.name)
@@ -1128,7 +1208,10 @@ class _ScopeBuilder:
             for default in (*stmt.args.defaults, *(d for d in stmt.args.kw_defaults if d is not None)):
                 self._scan_expr_bindings(default, scope)
             self._bind_name(stmt.name, BindingKind.DEF, stmt, scope)
-            if stmt.name not in scope.globals_declared and stmt.name not in scope.nonlocals_declared:
+            if scope.scope_type == "module" or (
+                stmt.name not in scope.globals_declared
+                and stmt.name not in scope.nonlocals_declared
+            ):
                 scope.local_funcs[stmt.name] = id(stmt)
             if enclosing_class is not None:
                 self.class_methods[(enclosing_class, stmt.name)] = id(stmt)
@@ -1361,6 +1444,7 @@ class _ScopeBuilder:
             reentrant_self_attrs=MappingProxyType(
                 {cls: frozenset(attrs) for cls, attrs in self.reentrant_self_attrs.items()}
             ),
+            mutated_globals=frozenset(self.global_written_anywhere),
         )
 
 

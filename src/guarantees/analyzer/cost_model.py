@@ -9,7 +9,7 @@ from enum import Enum
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
-from guarantees.analyzer.types import (
+from guarantees.analyzer.static_types import (
     BoolType,
     BytesType,
     EmptyListType,

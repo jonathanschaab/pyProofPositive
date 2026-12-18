@@ -570,7 +570,7 @@ def _analyze_shapes(
     env: dict[str, tuple[Any, ...]] = {}
     param_shapes: dict[str, tuple[Any, ...]] = {}
 
-    from guarantees.analyzer.types import annotation_scope_id
+    from guarantees.analyzer.static_types import annotation_scope_id
 
     ann_sid = annotation_scope_id(fn.node, mod.scope)
     for arg in raw_args:

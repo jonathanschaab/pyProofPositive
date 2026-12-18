@@ -42,6 +42,7 @@ class CallGraph:
         deferred_edges: dict[str, tuple[CallSite, ...]] | None = None,
         canonical_collisions: dict[str, tuple[str, ...]] | None = None,
         canonical_to_key: dict[str, str] | None = None,
+        rebound_canonicals: frozenset[str] = frozenset(),
     ) -> None:
         self.functions = functions
         self.edges = edges
@@ -50,27 +51,51 @@ class CallGraph:
         self.canonical_to_key: dict[str, str] = canonical_to_key or {
             k: k for k in functions
         }
+        self.rebound_canonicals: frozenset[str] = rebound_canonicals
         self._sccs: list[tuple[str, ...]] | None = None
         self._sccs_with_deferred: list[tuple[str, ...]] | None = None
         self._scc_index: dict[str, tuple[str, ...]] = {}
 
     @classmethod
     def build(cls, modules: tuple[ParsedModule, ...] | list[ParsedModule]) -> CallGraph:
+        base_counts: dict[str, int] = {}
+        rebound_set: set[str] = set()
+        for mod in modules:
+            for fn in mod.functions:
+                base = fn.canonical_name
+                base_counts[base] = base_counts.get(base, 0) + 1
+                if fn.is_rebound_def:
+                    rebound_set.add(base)
+
         functions: dict[str, tuple[ParsedFunction, ParsedModule]] = {}
         id_to_key: dict[int, str] = {}
         by_canonical: dict[str, list[str]] = {}
         for mod in modules:
             for fn in mod.functions:
                 base = fn.canonical_name
-                key = base
-                if key in functions:
+                if (
+                    fn.is_rebound_def
+                    or fn.is_duplicate_def
+                    or base_counts[base] > 1
+                    or base in functions
+                ):
                     key = f"{base}@{fn.filename}:{fn.location.line}:{id(fn.node)}"
+                else:
+                    key = base
                 functions[key] = (fn, mod)
                 id_to_key[id(fn.node)] = key
                 by_canonical.setdefault(base, []).append(key)
 
         collisions = {c: tuple(ks) for c, ks in by_canonical.items() if len(ks) > 1}
-        canonical_to_key = {c: ks[-1] for c, ks in by_canonical.items() if len(ks) == 1}
+        rebound_canonicals = frozenset(rebound_set)
+        canonical_to_key = {
+            c: ks[-1]
+            for c, ks in by_canonical.items()
+            if len(ks) == 1
+            and c not in rebound_canonicals
+            and not functions[ks[0]][0].is_duplicate_def
+            and not functions[ks[0]][0].is_rebound_def
+        }
 
         edges: dict[str, tuple[CallSite, ...]] = {}
         deferred_edges: dict[str, tuple[CallSite, ...]] = {}
@@ -98,8 +123,11 @@ class CallGraph:
                 caller_key=key,
                 scope_id=id(fn.node),
                 mod=mod,
+                functions=functions,
                 id_to_key=id_to_key,
                 canonical_to_key=canonical_to_key,
+                rebound_canonicals=rebound_canonicals,
+                canonical_collisions=collisions,
                 awaited_call_ids=_find_awaited_call_ids(fn.node),
                 activated_deferred_ids=activated_ids,
                 eager_out=eager_sites,
@@ -113,6 +141,7 @@ class CallGraph:
             deferred_edges=deferred_edges,
             canonical_collisions=collisions,
             canonical_to_key=canonical_to_key,
+            rebound_canonicals=rebound_canonicals,
         )
 
     def key_for_function(self, fn: ParsedFunction) -> str:
@@ -137,12 +166,19 @@ class CallGraph:
         if ref.local_func_node_id is not None:
             local_fn = mod.functions_by_id.get(ref.local_func_node_id)
             if local_fn is not None:
+                if local_fn.is_rebound_def or local_fn.is_duplicate_def:
+                    return None
                 key = self.key_for_function(local_fn)
                 if key in self.functions:
                     return key
         if ref.canonical is not None:
-            mapped = self.canonical_to_key.get(ref.canonical, ref.canonical)
-            if mapped in self.functions:
+            if (
+                ref.canonical in self.rebound_canonicals
+                or ref.canonical in self.canonical_collisions
+            ):
+                return None
+            mapped = self.canonical_to_key.get(ref.canonical)
+            if mapped is not None and mapped in self.functions:
                 return mapped
         return None
 
@@ -542,8 +578,11 @@ def _collect_call_sites(
     caller_key: str,
     scope_id: int,
     mod: ParsedModule,
+    functions: dict[str, tuple[ParsedFunction, ParsedModule]],
     id_to_key: dict[int, str],
     canonical_to_key: dict[str, str],
+    rebound_canonicals: frozenset[str],
+    canonical_collisions: dict[str, tuple[str, ...]],
     awaited_call_ids: set[int],
     activated_deferred_ids: set[int],
     eager_out: list[CallSite],
@@ -570,9 +609,16 @@ def _collect_call_sites(
             ref = mod.scope.resolve_call(node.func, cur_sid)
             callee_key: str | None = None
             if ref.local_func_node_id is not None and ref.local_func_node_id in id_to_key:
-                callee_key = id_to_key[ref.local_func_node_id]
+                cand_key = id_to_key[ref.local_func_node_id]
+                cand_fn = functions[cand_key][0]
+                if not cand_fn.is_rebound_def and not cand_fn.is_duplicate_def:
+                    callee_key = cand_key
             elif ref.canonical is not None:
-                callee_key = canonical_to_key.get(ref.canonical, ref.canonical)
+                if (
+                    ref.canonical not in rebound_canonicals
+                    and ref.canonical not in canonical_collisions
+                ):
+                    callee_key = canonical_to_key.get(ref.canonical, ref.canonical)
             site = CallSite(
                 caller_key=caller_key,
                 callee_key=callee_key,

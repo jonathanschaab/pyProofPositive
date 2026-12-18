@@ -25,7 +25,7 @@ from guarantees.analyzer.backends.smt_single import (
 from guarantees.analyzer.ir import INT_T, NONE_T, OptionalType, TupleType
 from guarantees.analyzer.parser import parse_source
 from guarantees.analyzer.stubs import StubRegistry
-from guarantees.analyzer.types import (
+from guarantees.analyzer.static_types import (
     STR_T,
     BytesType,
     SequenceType,
@@ -338,9 +338,9 @@ def caller_after_impure_callee(xs: list[int]) -> int:
     assert masked.reason_code is ReasonCode.CALLEE_PRECONDITION_FAILED
 
     unguarded = find_check(rep, "ensures", function="caller_cannot_use_postcond_without_precond")
-    assert unguarded.outcome is Outcome.REFUTED
-    assert unguarded.proof_basis is ProofBasis.COUNTEREXAMPLE_SMT
-    assert unguarded.reason_code is ReasonCode.POSTCONDITION_FAILED
+    assert unguarded.outcome is Outcome.INCONCLUSIVE
+    assert unguarded.proof_basis is ProofBasis.UNPROVEN_SUBSET
+    assert unguarded.counterexample is None
 
     ok = find_check(rep, "ensures", function="caller_satisfies_precond")
     assert ok.outcome is Outcome.VERIFIED
@@ -348,9 +348,9 @@ def caller_after_impure_callee(xs: list[int]) -> int:
     assert ok.reason_code is None
 
     havoc = find_check(rep, "ensures", function="caller_after_impure_callee")
-    assert havoc.outcome is Outcome.REFUTED
-    assert havoc.proof_basis is ProofBasis.COUNTEREXAMPLE_SMT
-    assert havoc.reason_code is ReasonCode.POSTCONDITION_FAILED
+    assert havoc.outcome is Outcome.INCONCLUSIVE
+    assert havoc.proof_basis is ProofBasis.UNPROVEN_SUBSET
+    assert havoc.counterexample is None
 
 
 @pytest.mark.parametrize(
@@ -1013,9 +1013,9 @@ def dict_update_havocs_prior_entry() -> int:
     d.update({"b": 2})
     return d["a"]
 """,
-            Outcome.REFUTED,
-            ProofBasis.COUNTEREXAMPLE_SMT,
-            ReasonCode.POSTCONDITION_FAILED,
+            Outcome.INCONCLUSIVE,
+            ProofBasis.UNPROVEN_SUBSET,
+            ReasonCode.UNSUPPORTED_CONSTRUCT,
         ),
         (
             "assigned_append_mutates_list",

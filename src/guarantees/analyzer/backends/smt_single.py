@@ -8,7 +8,7 @@ and ``@no_nan_or_inf`` directly against :class:`guarantees.analyzer.ir.SSACFG`
 from __future__ import annotations
 
 import ast
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from types import MappingProxyType
@@ -21,6 +21,7 @@ from guarantees.analyzer.backends._smt_try_loop import (
     safe_solver_check,
 )
 from guarantees.analyzer.backends.smt_expr import (
+    AbstractSource,
     EncodeContext,
     FloatObligation,
     SafetyObligation,
@@ -46,6 +47,7 @@ from guarantees.analyzer.backends.smt_expr import (
     materialize_empty_dict,
     materialize_empty_list,
     merge_symvals,
+    pin_inputs_from_model,
     read_subscript_vals,
     require_z3,
     truthy_bool,
@@ -179,6 +181,7 @@ class ExecutionSummary:
     bmc_truncated: bool = False
     raises: list[SafetyObligation] = field(default_factory=list)
     may_raise_flags: list[Any] = field(default_factory=list)
+    abstract_sources: list[AbstractSource] = field(default_factory=list)
     unsupported: list[tuple[ReasonCode, str, SourceLocation, str]] = field(default_factory=list)
 
     @property
@@ -291,6 +294,7 @@ def execute_function_symbolic(
     obs_start = len(ctx.obligations)
     fp_start = len(ctx.float_obligations)
     flags_start = len(ctx.may_raise_flags)
+    abs_start = len(ctx.abstract_sources)
     unsup_start = len(ctx.unsupported)
     hints: list[Hint] = []
 
@@ -419,6 +423,7 @@ def execute_function_symbolic(
     run_obs = list(ctx.obligations[obs_start:])
     run_fps = list(ctx.float_obligations[fp_start:])
     run_flags = list(ctx.may_raise_flags[flags_start:])
+    run_abs = list(ctx.abstract_sources[abs_start:])
     run_unsup = list(ctx.unsupported[unsup_start:])
     for code, msg, loc, sugg in run_unsup:
         hints.append(Hint(code=code, message=msg, location=loc, suggestion=sugg))
@@ -437,6 +442,7 @@ def execute_function_symbolic(
         bmc_truncated=runner.bmc_truncated,
         raises=run_raises,
         may_raise_flags=run_flags,
+        abstract_sources=run_abs,
         unsupported=run_unsup,
     )
 
@@ -573,6 +579,212 @@ def check_requires_consistency(
 
 
 # ---------------------------------------------------------------------------
+# Definite-counterexample validation under over-approximation
+# ---------------------------------------------------------------------------
+
+
+class WitnessValidationStatus(str, Enum):
+    """Result of checking whether a SAT counterexample is definite under abstraction."""
+
+    DEFINITE = "definite"
+    OVERAPPROXIMATED = "overapproximated"
+
+
+@dataclass(frozen=True, slots=True)
+class WitnessValidationResult:
+    """Structured outcome from definite-counterexample validation."""
+
+    status: WitnessValidationStatus
+    hint: Hint | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _SummaryCheckOutcome:
+    """Result of checking one symbolic summary pass for ``@returns`` or ``@no_nan_or_inf``."""
+
+    result: CheckResult | None = None
+    need_bmc: bool = False
+    unknown_reason: tuple[ReasonCode, str] | None = None
+    overapprox_hints: tuple[Hint, ...] = ()
+
+
+def build_overapprox_hint(
+    abstract_sources: Sequence[AbstractSource],
+    location: SourceLocation,
+    *,
+    guarantee: str,
+) -> Hint:
+    """Build an inconclusive diagnostic hint naming the over-approximated call(s)."""
+    seen: list[str] = []
+    for src in abstract_sources:
+        if src.label not in seen:
+            seen.append(src.label)
+    shown = ", ".join(f"`{lbl}`" for lbl in seen[:4])
+    if len(seen) > 4:
+        shown = f"{shown} (+{len(seen) - 4} more)"
+    loc = (
+        abstract_sources[0].location
+        if abstract_sources and abstract_sources[0].location.line
+        else location
+    )
+    return Hint(
+        code=ReasonCode.UNSUPPORTED_CONSTRUCT,
+        message=(
+            f"Candidate counterexample for @{guarantee} depends on over-approximated "
+            f"call(s) ({shown}) and cannot be confirmed as a definite violation."
+        ),
+        location=loc,
+        suggestion=(
+            "Strengthen callee `@ensures`/`@returns` contracts or rewrite using "
+            "operations with exact SMT semantics."
+        ),
+    )
+
+
+def verify_definite_obligation_violation(
+    *,
+    axioms: Sequence[Any],
+    path_cond: Any,
+    trigger_cond: Any,
+    model: Any,
+    param_syms: Mapping[str, SymVal],
+    abstract_sources: Sequence[AbstractSource],
+    timeout_ms: int,
+    location: SourceLocation,
+    guarantee: str,
+    has_unsupported: bool = False,
+    bmc_truncated: bool = False,
+    disallowed_may_raise_conds: Sequence[Any] = (),
+) -> WitnessValidationResult:
+    """Confirm ``path_cond ∧ trigger_cond`` (or an uncaught disallowed exception) MUST hold at ``model``'s inputs."""
+    if not abstract_sources:
+        return WitnessValidationResult(WitnessValidationStatus.DEFINITE)
+    if has_unsupported or bmc_truncated:
+        return WitnessValidationResult(
+            WitnessValidationStatus.OVERAPPROXIMATED,
+            hint=build_overapprox_hint(abstract_sources, location, guarantee=guarantee),
+        )
+    pin_clauses = pin_inputs_from_model(model, param_syms)
+    if pin_clauses is None:
+        return WitnessValidationResult(
+            WitnessValidationStatus.OVERAPPROXIMATED,
+            hint=build_overapprox_hint(abstract_sources, location, guarantee=guarantee),
+        )
+    z3 = require_z3()
+    solver = make_solver(timeout_ms)
+    for ax in axioms:
+        solver.add(ax)
+    for pc in pin_clauses:
+        solver.add(pc)
+    for mr_cond in disallowed_may_raise_conds:
+        solver.add(z3.Not(mr_cond))
+    solver.add(z3.Not(conjoin(path_cond, trigger_cond)))
+    verdict, _, _ = safe_solver_check(solver, z3)
+    if verdict == z3.unsat:
+        return WitnessValidationResult(WitnessValidationStatus.DEFINITE)
+    return WitnessValidationResult(
+        WitnessValidationStatus.OVERAPPROXIMATED,
+        hint=build_overapprox_hint(abstract_sources, location, guarantee=guarantee),
+    )
+
+
+def verify_definite_return_violation(
+    *,
+    summary: ExecutionSummary,
+    violating_ret: ReturnOutcome,
+    violating_axioms: Sequence[Any],
+    violating_cond: Any,
+    model: Any,
+    param_syms: Mapping[str, SymVal],
+    abstract_sources: Sequence[AbstractSource],
+    timeout_ms: int,
+    location: SourceLocation,
+    guarantee: str,
+    build_path_satisfaction: Callable[[ReturnOutcome], tuple[Any, Sequence[Any]] | None],
+    extra_unsupported: bool = False,
+) -> WitnessValidationResult:
+    """Confirm NO admissible interpretation of abstract calls satisfies ``guarantee`` at ``model``'s inputs."""
+    if not abstract_sources:
+        return WitnessValidationResult(WitnessValidationStatus.DEFINITE)
+    if summary.unsupported or summary.bmc_truncated or extra_unsupported:
+        return WitnessValidationResult(
+            WitnessValidationStatus.OVERAPPROXIMATED,
+            hint=build_overapprox_hint(abstract_sources, location, guarantee=guarantee),
+        )
+    pin_clauses = pin_inputs_from_model(model, param_syms)
+    if pin_clauses is None:
+        return WitnessValidationResult(
+            WitnessValidationStatus.OVERAPPROXIMATED,
+            hint=build_overapprox_hint(abstract_sources, location, guarantee=guarantee),
+        )
+    z3 = require_z3()
+
+    if summary.may_raise_flags:
+        reach_solver = make_solver(timeout_ms)
+        for ax in violating_axioms:
+            reach_solver.add(ax)
+        for pc in pin_clauses:
+            reach_solver.add(pc)
+        reach_solver.add(violating_ret.path_cond)
+        reach_solver.add(violating_cond)
+        for flag in summary.may_raise_flags:
+            reach_solver.add(z3.Not(flag))
+        r_verdict, _, _ = safe_solver_check(reach_solver, z3)
+        if r_verdict != z3.sat:
+            return WitnessValidationResult(
+                WitnessValidationStatus.OVERAPPROXIMATED,
+                hint=build_overapprox_hint(abstract_sources, location, guarantee=guarantee),
+            )
+
+    # Confirm normal execution at pinned inputs must reach at least one return path
+    # (rather than escaping via an exception on an abstract branch).
+    no_ret_solver = make_solver(timeout_ms)
+    for ax in summary.axioms:
+        no_ret_solver.add(ax)
+    for pc in pin_clauses:
+        no_ret_solver.add(pc)
+    no_ret_solver.add(summary.precondition)
+    for flag in summary.may_raise_flags:
+        no_ret_solver.add(z3.Not(flag))
+    for r_j in summary.returns:
+        no_ret_solver.add(z3.Not(r_j.path_cond))
+    nr_verdict, _, _ = safe_solver_check(no_ret_solver, z3)
+    if nr_verdict != z3.unsat:
+        return WitnessValidationResult(
+            WitnessValidationStatus.OVERAPPROXIMATED,
+            hint=build_overapprox_hint(abstract_sources, location, guarantee=guarantee),
+        )
+
+    for r_j in summary.returns:
+        if z3.is_false(r_j.path_cond):
+            continue
+        sat_spec = build_path_satisfaction(r_j)
+        if sat_spec is None:
+            return WitnessValidationResult(
+                WitnessValidationStatus.OVERAPPROXIMATED,
+                hint=build_overapprox_hint(abstract_sources, location, guarantee=guarantee),
+            )
+        post_j, axioms_j = sat_spec
+        if z3.is_false(post_j):
+            continue
+        check_solver = make_solver(timeout_ms)
+        for ax in axioms_j:
+            check_solver.add(ax)
+        for pc in pin_clauses:
+            check_solver.add(pc)
+        check_solver.add(r_j.path_cond)
+        check_solver.add(post_j)
+        v_j, _, _ = safe_solver_check(check_solver, z3)
+        if v_j != z3.unsat:
+            return WitnessValidationResult(
+                WitnessValidationStatus.OVERAPPROXIMATED,
+                hint=build_overapprox_hint(abstract_sources, location, guarantee=guarantee),
+            )
+
+    return WitnessValidationResult(WitnessValidationStatus.DEFINITE)
+
+
+# ---------------------------------------------------------------------------
 # Single-run guarantee checkers
 # ---------------------------------------------------------------------------
 
@@ -628,6 +840,37 @@ def _eval_ensures_param_map(summary: ExecutionSummary, suffix: str) -> dict[str,
     }
 
 
+def _build_ensures_sat_spec(
+    fn: ParsedFunction,
+    mod: ParsedModule,
+    spec: ParsedGuarantee,
+    stubs: StubRegistry,
+    summary: ExecutionSummary,
+    base_env: Mapping[str, SymVal],
+    ret: ReturnOutcome,
+    *,
+    cached_ret: ReturnOutcome,
+    cached_pred: Any,
+    cached_axioms: Sequence[Any],
+) -> tuple[Any, Sequence[Any]] | None:
+    if ret is cached_ret:
+        return (cached_pred, cached_axioms)
+    assert spec.predicate_ast is not None
+    j_ctx = EncodeContext(
+        filename=fn.filename,
+        module=mod,
+        stubs=stubs,
+        caller=fn,
+        axioms=list(summary.axioms),
+    )
+    j_pred = encode_lambda_predicate(
+        spec.predicate_ast, {**base_env, "result": ret.val}, j_ctx, ret.path_cond
+    )
+    if j_pred is None or j_ctx.unsupported:
+        return None
+    return (j_pred, j_ctx.axioms)
+
+
 def _check_ensures_with_bmc_fallback(
     fn: ParsedFunction,
     mod: ParsedModule,
@@ -645,6 +888,7 @@ def _check_ensures_with_bmc_fallback(
     assert spec.predicate_ast is not None
     need_bmc = False
     unknown_reason: tuple[ReasonCode, str] | None = None
+    overapprox_hints: list[Hint] = []
     base_env = _eval_ensures_param_map(summary, active_cfg.rename_suffix)
 
     for ret in summary.returns:
@@ -682,6 +926,28 @@ def _check_ensures_with_bmc_fallback(
                 need_bmc = True
             else:
                 model = solver.model()
+                combined_abs = [*summary.abstract_sources, *ctx.abstract_sources]
+                val_res = verify_definite_return_violation(
+                    summary=summary,
+                    violating_ret=ret,
+                    violating_axioms=ctx.axioms,
+                    violating_cond=z3.Not(pred),
+                    model=model,
+                    param_syms=base_env,
+                    abstract_sources=combined_abs,
+                    timeout_ms=timeout_ms,
+                    location=ret.location,
+                    guarantee="ensures",
+                    build_path_satisfaction=lambda r_j, _ret=ret, _pred=pred, _ax=ctx.axioms: _build_ensures_sat_spec(
+                        fn, mod, spec, stubs, summary, base_env, r_j,
+                        cached_ret=_ret, cached_pred=_pred, cached_axioms=_ax,
+                    ),
+                    extra_unsupported=bool(ctx.unsupported),
+                )
+                if val_res.status is WitnessValidationStatus.OVERAPPROXIMATED:
+                    if val_res.hint is not None:
+                        overapprox_hints.append(val_res.hint)
+                    continue
                 inputs = extract_inputs(model, base_env)
                 rval = extract_symval(model, ret.val)
                 return CheckResult(
@@ -738,6 +1004,28 @@ def _check_ensures_with_bmc_fallback(
             verdict, _, _ = safe_solver_check(solver, z3)
             if verdict == z3.sat:
                 model = solver.model()
+                combined_abs = [*bmc.abstract_sources, *ctx.abstract_sources]
+                val_res = verify_definite_return_violation(
+                    summary=bmc,
+                    violating_ret=ret,
+                    violating_axioms=ctx.axioms,
+                    violating_cond=z3.Not(pred),
+                    model=model,
+                    param_syms=bmc_env,
+                    abstract_sources=combined_abs,
+                    timeout_ms=timeout_ms,
+                    location=ret.location,
+                    guarantee="ensures",
+                    build_path_satisfaction=lambda r_j, _ret=ret, _pred=pred, _ax=ctx.axioms: _build_ensures_sat_spec(
+                        fn, mod, spec, stubs, bmc, bmc_env, r_j,
+                        cached_ret=_ret, cached_pred=_pred, cached_axioms=_ax,
+                    ),
+                    extra_unsupported=bool(ctx.unsupported),
+                )
+                if val_res.status is WitnessValidationStatus.OVERAPPROXIMATED:
+                    if val_res.hint is not None:
+                        overapprox_hints.append(val_res.hint)
+                    continue
                 inputs = extract_inputs(model, bmc_env)
                 rval = extract_symval(model, ret.val)
                 return CheckResult(
@@ -761,7 +1049,7 @@ def _check_ensures_with_bmc_fallback(
                 fn,
                 "ensures",
                 spec.location,
-                summary.hints
+                _dedupe_hints([*overapprox_hints, *summary.hints])
                 or [
                     Hint(
                         code=ReasonCode.WEAK_INVARIANT,
@@ -772,6 +1060,10 @@ def _check_ensures_with_bmc_fallback(
                 ],
             )
 
+    if overapprox_hints:
+        return _inconclusive_from_hints(
+            fn, "ensures", spec.location, _dedupe_hints([*overapprox_hints, *summary.hints])
+        )
     if summary.hints:
         return _inconclusive_from_hints(fn, "ensures", spec.location, summary.hints)
     if unknown_reason is not None:
@@ -788,6 +1080,68 @@ def _check_ensures_with_bmc_fallback(
     )
 
 
+def _build_returns_sat_spec(
+    fn: ParsedFunction,
+    mod: ParsedModule,
+    spec: ParsedGuarantee,
+    stubs: StubRegistry,
+    summary: ExecutionSummary,
+    expected_t: StaticType | None,
+    ret: ReturnOutcome,
+) -> tuple[Any, Sequence[Any]] | None:
+    """Build ``(sat_cond, axioms)`` holding when ``ret`` satisfies ``@returns``."""
+    z3 = require_z3()
+    actual_sv = ret.val
+    actual_t = flatten_optional_type(actual_sv.typ)
+    conds: list[Any] = []
+    extra_axioms: list[Any] = list(summary.axioms)
+
+    if expected_t is not None:
+        exp_flat = flatten_optional_type(expected_t)
+        compat = strict_types_compatible(actual_t, exp_flat)
+        if (
+            compat is False
+            and isinstance(actual_t, OptionalType)
+            and not isinstance(exp_flat, OptionalType)
+            and strict_types_compatible(actual_t.inner, exp_flat) is True
+        ):
+            conds.append(z3.Not(actual_sv.is_none))
+            actual_sv = unwrap_opt(actual_sv)
+            actual_t = actual_sv.typ
+        elif compat is False:
+            return (z3.BoolVal(False), extra_axioms)
+        elif compat is None:
+            return None
+
+    if spec.returns_bounds:
+        bound_sv: SymVal | None = actual_sv
+        if isinstance(actual_t, OptionalType) and isinstance(
+            actual_t.inner, (IntType, FloatType)
+        ):
+            conds.append(z3.Not(actual_sv.is_none))
+            bound_sv = unwrap_opt(actual_sv)
+        elif not isinstance(actual_t, (IntType, FloatType)):
+            return (z3.BoolVal(False), extra_axioms)
+        if bound_sv is not None:
+            bctx = EncodeContext(filename=fn.filename, module=mod, stubs=stubs, caller=fn)
+            bconds = encode_returns_bounds(bound_sv, spec.returns_bounds, None, bctx)
+            if bctx.unsupported:
+                return None
+            extra_axioms.extend(bctx.axioms)
+            conds.extend(bconds)
+
+    if spec.returns_in_set is not None:
+        sctx = EncodeContext(filename=fn.filename, module=mod, stubs=stubs, caller=fn)
+        sconds = encode_returns_bounds(actual_sv, {}, spec.returns_in_set, sctx)
+        if sctx.unsupported:
+            return None
+        extra_axioms.extend(sctx.axioms)
+        conds.extend(sconds)
+
+    sat_cond = z3.And(*conds) if conds else z3.BoolVal(True)
+    return (sat_cond, extra_axioms)
+
+
 def _verify_returns_summary(
     fn: ParsedFunction,
     mod: ParsedModule,
@@ -799,12 +1153,43 @@ def _verify_returns_summary(
     suffix: str,
     *,
     allow_bmc_defer: bool,
-) -> tuple[CheckResult | None, bool, tuple[ReasonCode, str] | None]:
+) -> _SummaryCheckOutcome:
     """Shared verification pass over ``summary.returns`` for inductive and BMC runs."""
     z3 = require_z3()
     need_bmc = False
     unknown_reason: tuple[ReasonCode, str] | None = None
+    overapprox_hints: list[Hint] = []
     param_map = _eval_ensures_param_map(summary, suffix)
+
+    def _validate_ret(
+        ret: ReturnOutcome,
+        viol_axioms: Sequence[Any],
+        viol_cond: Any,
+        model: Any,
+        extra_abs: Sequence[AbstractSource] = (),
+        extra_unsup: bool = False,
+    ) -> bool:
+        val_res = verify_definite_return_violation(
+            summary=summary,
+            violating_ret=ret,
+            violating_axioms=viol_axioms,
+            violating_cond=viol_cond,
+            model=model,
+            param_syms=param_map,
+            abstract_sources=[*summary.abstract_sources, *extra_abs],
+            timeout_ms=timeout_ms,
+            location=ret.location,
+            guarantee="returns",
+            build_path_satisfaction=lambda r_j: _build_returns_sat_spec(
+                fn, mod, spec, stubs, summary, expected_t, r_j
+            ),
+            extra_unsupported=extra_unsup,
+        )
+        if val_res.status is WitnessValidationStatus.OVERAPPROXIMATED:
+            if val_res.hint is not None:
+                overapprox_hints.append(val_res.hint)
+            return False
+        return True
 
     for ret in summary.returns:
         actual_sv = ret.val
@@ -831,9 +1216,12 @@ def _verify_returns_summary(
                     if allow_bmc_defer and ret.from_inductive_loop:
                         need_bmc = True
                     else:
-                        inputs = extract_inputs(solver.model(), param_map)
-                        return (
-                            CheckResult(
+                        model = solver.model()
+                        if not _validate_ret(ret, summary.axioms, actual_sv.is_none, model):
+                            continue
+                        inputs = extract_inputs(model, param_map)
+                        return _SummaryCheckOutcome(
+                            result=CheckResult(
                                 function=fn.name,
                                 qualname=fn.qualname,
                                 guarantee="returns",
@@ -850,8 +1238,9 @@ def _verify_returns_summary(
                                     inputs=inputs, violating_value=None, branch_path=ret.branch_path
                                 ),
                             ),
-                            need_bmc,
-                            unknown_reason,
+                            need_bmc=need_bmc,
+                            unknown_reason=unknown_reason,
+                            overapprox_hints=tuple(overapprox_hints),
                         )
                 elif v == z3.unknown:
                     unknown_reason = (unk_rc or ReasonCode.SOLVER_UNKNOWN, unk_msg)
@@ -869,10 +1258,13 @@ def _verify_returns_summary(
                     if allow_bmc_defer and ret.from_inductive_loop:
                         need_bmc = True
                     else:
-                        inputs = extract_inputs(solver.model(), param_map)
-                        rval = extract_symval(solver.model(), actual_sv)
-                        return (
-                            CheckResult(
+                        model = solver.model()
+                        if not _validate_ret(ret, summary.axioms, z3.BoolVal(True), model):
+                            continue
+                        inputs = extract_inputs(model, param_map)
+                        rval = extract_symval(model, actual_sv)
+                        return _SummaryCheckOutcome(
+                            result=CheckResult(
                                 function=fn.name,
                                 qualname=fn.qualname,
                                 guarantee="returns",
@@ -889,8 +1281,9 @@ def _verify_returns_summary(
                                     inputs=inputs, violating_value=rval, branch_path=ret.branch_path
                                 ),
                             ),
-                            need_bmc,
-                            unknown_reason,
+                            need_bmc=need_bmc,
+                            unknown_reason=unknown_reason,
+                            overapprox_hints=tuple(overapprox_hints),
                         )
                 elif v == z3.unknown:
                     unknown_reason = (unk_rc or ReasonCode.SOLVER_UNKNOWN, unk_msg)
@@ -924,27 +1317,33 @@ def _verify_returns_summary(
                     if allow_bmc_defer and ret.from_inductive_loop:
                         need_bmc = True
                     else:
-                        inputs = extract_inputs(solver.model(), param_map)
-                        return (
-                            CheckResult(
-                                function=fn.name,
-                                qualname=fn.qualname,
-                                guarantee="returns",
-                                outcome=Outcome.REFUTED,
-                                proof_basis=ProofBasis.COUNTEREXAMPLE_SMT,
-                                reason_code=ReasonCode.RETURN_TYPE_MISMATCH,
-                                message=(
-                                    f"Refuted @returns: returned `None` which cannot satisfy "
-                                    f"numeric bounds on line {ret.location.line}."
+                        model = solver.model()
+                        if not _validate_ret(ret, summary.axioms, actual_sv.is_none, model):
+                            bound_sv = unwrap_opt(actual_sv)
+                            bound_path = conjoin(check_path, z3.Not(actual_sv.is_none))
+                        else:
+                            inputs = extract_inputs(model, param_map)
+                            return _SummaryCheckOutcome(
+                                result=CheckResult(
+                                    function=fn.name,
+                                    qualname=fn.qualname,
+                                    guarantee="returns",
+                                    outcome=Outcome.REFUTED,
+                                    proof_basis=ProofBasis.COUNTEREXAMPLE_SMT,
+                                    reason_code=ReasonCode.RETURN_TYPE_MISMATCH,
+                                    message=(
+                                        f"Refuted @returns: returned `None` which cannot satisfy "
+                                        f"numeric bounds on line {ret.location.line}."
+                                    ),
+                                    location=ret.location,
+                                    counterexample=Counterexample(
+                                        inputs=inputs, violating_value=None, branch_path=ret.branch_path
+                                    ),
                                 ),
-                                location=ret.location,
-                                counterexample=Counterexample(
-                                    inputs=inputs, violating_value=None, branch_path=ret.branch_path
-                                ),
-                            ),
-                            need_bmc,
-                            unknown_reason,
-                        )
+                                need_bmc=need_bmc,
+                                unknown_reason=unknown_reason,
+                                overapprox_hints=tuple(overapprox_hints),
+                            )
                 elif v == z3.unknown:
                     unknown_reason = (unk_rc or ReasonCode.SOLVER_UNKNOWN, unk_msg)
                 bound_sv = unwrap_opt(actual_sv)
@@ -959,28 +1358,31 @@ def _verify_returns_summary(
                     if allow_bmc_defer and ret.from_inductive_loop:
                         need_bmc = True
                     else:
-                        inputs = extract_inputs(solver.model(), param_map)
-                        rval = extract_symval(solver.model(), actual_sv)
-                        return (
-                            CheckResult(
-                                function=fn.name,
-                                qualname=fn.qualname,
-                                guarantee="returns",
-                                outcome=Outcome.REFUTED,
-                                proof_basis=ProofBasis.COUNTEREXAMPLE_SMT,
-                                reason_code=ReasonCode.RETURN_TYPE_MISMATCH,
-                                message=(
-                                    f"Refuted @returns: non-numeric return `{format_static_type(actual_t)}` "
-                                    f"cannot satisfy numeric bounds on line {ret.location.line}."
+                        model = solver.model()
+                        if _validate_ret(ret, summary.axioms, z3.BoolVal(True), model):
+                            inputs = extract_inputs(model, param_map)
+                            rval = extract_symval(model, actual_sv)
+                            return _SummaryCheckOutcome(
+                                result=CheckResult(
+                                    function=fn.name,
+                                    qualname=fn.qualname,
+                                    guarantee="returns",
+                                    outcome=Outcome.REFUTED,
+                                    proof_basis=ProofBasis.COUNTEREXAMPLE_SMT,
+                                    reason_code=ReasonCode.RETURN_TYPE_MISMATCH,
+                                    message=(
+                                        f"Refuted @returns: non-numeric return `{format_static_type(actual_t)}` "
+                                        f"cannot satisfy numeric bounds on line {ret.location.line}."
+                                    ),
+                                    location=ret.location,
+                                    counterexample=Counterexample(
+                                        inputs=inputs, violating_value=rval, branch_path=ret.branch_path
+                                    ),
                                 ),
-                                location=ret.location,
-                                counterexample=Counterexample(
-                                    inputs=inputs, violating_value=rval, branch_path=ret.branch_path
-                                ),
-                            ),
-                            need_bmc,
-                            unknown_reason,
-                        )
+                                need_bmc=need_bmc,
+                                unknown_reason=unknown_reason,
+                                overapprox_hints=tuple(overapprox_hints),
+                            )
                 elif v == z3.unknown:
                     unknown_reason = (unk_rc or ReasonCode.SOLVER_UNKNOWN, unk_msg)
                 bound_sv = None  # type: ignore[assignment]
@@ -993,7 +1395,8 @@ def _verify_returns_summary(
                         summary.hints.append(Hint(c, m, l, s))
                 for bcond in bconds:
                     solver = make_solver(timeout_ms)
-                    for ax in (*summary.axioms, *bctx.axioms):
+                    all_bax = (*summary.axioms, *bctx.axioms)
+                    for ax in all_bax:
                         solver.add(ax)
                     solver.add(bound_path)
                     solver.add(z3.Not(bcond))
@@ -1003,10 +1406,24 @@ def _verify_returns_summary(
                             need_bmc = True
                         else:
                             model = solver.model()
+                            viol_c = (
+                                conjoin(z3.Not(actual_sv.is_none), z3.Not(bcond))
+                                if isinstance(actual_t, OptionalType)
+                                else z3.Not(bcond)
+                            )
+                            if not _validate_ret(
+                                ret,
+                                all_bax,
+                                viol_c,
+                                model,
+                                extra_abs=bctx.abstract_sources,
+                                extra_unsup=bool(bctx.unsupported),
+                            ):
+                                continue
                             inputs = extract_inputs(model, param_map)
                             rval = extract_symval(model, bound_sv)
-                            return (
-                                CheckResult(
+                            return _SummaryCheckOutcome(
+                                result=CheckResult(
                                     function=fn.name,
                                     qualname=fn.qualname,
                                     guarantee="returns",
@@ -1022,8 +1439,9 @@ def _verify_returns_summary(
                                         inputs=inputs, violating_value=rval, branch_path=ret.branch_path
                                     ),
                                 ),
-                                need_bmc,
-                                unknown_reason,
+                                need_bmc=need_bmc,
+                                unknown_reason=unknown_reason,
+                                overapprox_hints=tuple(overapprox_hints),
                             )
                     elif v == z3.unknown:
                         unknown_reason = (unk_rc or ReasonCode.SOLVER_UNKNOWN, unk_msg)
@@ -1036,7 +1454,8 @@ def _verify_returns_summary(
                     summary.hints.append(Hint(c, m, l, s))
             for scond in sconds:
                 solver = make_solver(timeout_ms)
-                for ax in (*summary.axioms, *sctx.axioms):
+                all_sax = (*summary.axioms, *sctx.axioms)
+                for ax in all_sax:
                     solver.add(ax)
                 solver.add(check_path)
                 solver.add(z3.Not(scond))
@@ -1046,10 +1465,19 @@ def _verify_returns_summary(
                         need_bmc = True
                     else:
                         model = solver.model()
+                        if not _validate_ret(
+                            ret,
+                            all_sax,
+                            z3.Not(scond),
+                            model,
+                            extra_abs=sctx.abstract_sources,
+                            extra_unsup=bool(sctx.unsupported),
+                        ):
+                            continue
                         inputs = extract_inputs(model, param_map)
                         rval = extract_symval(model, actual_sv)
-                        return (
-                            CheckResult(
+                        return _SummaryCheckOutcome(
+                            result=CheckResult(
                                 function=fn.name,
                                 qualname=fn.qualname,
                                 guarantee="returns",
@@ -1065,13 +1493,19 @@ def _verify_returns_summary(
                                     inputs=inputs, violating_value=rval, branch_path=ret.branch_path
                                 ),
                             ),
-                            need_bmc,
-                            unknown_reason,
+                            need_bmc=need_bmc,
+                            unknown_reason=unknown_reason,
+                            overapprox_hints=tuple(overapprox_hints),
                         )
                 elif v == z3.unknown:
                     unknown_reason = (unk_rc or ReasonCode.SOLVER_UNKNOWN, unk_msg)
 
-    return (None, need_bmc, unknown_reason)
+    return _SummaryCheckOutcome(
+        result=None,
+        need_bmc=need_bmc,
+        unknown_reason=unknown_reason,
+        overapprox_hints=tuple(overapprox_hints),
+    )
 
 
 def check_returns(
@@ -1115,7 +1549,7 @@ def check_returns(
         max_paths=max_paths,
     )
 
-    refuted, need_bmc, unknown_reason = _verify_returns_summary(
+    ind_out = _verify_returns_summary(
         fn,
         mod,
         spec,
@@ -1126,10 +1560,11 @@ def check_returns(
         active_cfg.rename_suffix,
         allow_bmc_defer=True,
     )
-    if refuted is not None:
-        return refuted
+    if ind_out.result is not None:
+        return ind_out.result
+    overapprox_hints: list[Hint] = list(ind_out.overapprox_hints)
 
-    if need_bmc or _should_run_bmc(summary):
+    if ind_out.need_bmc or _should_run_bmc(summary):
         bmc = execute_function_symbolic(
             fn,
             mod,
@@ -1142,7 +1577,7 @@ def check_returns(
             workspace_funcs=workspace_funcs,
             max_paths=max_paths,
         )
-        bmc_ref, _, _ = _verify_returns_summary(
+        bmc_out = _verify_returns_summary(
             fn,
             mod,
             spec,
@@ -1153,14 +1588,15 @@ def check_returns(
             active_cfg.rename_suffix,
             allow_bmc_defer=False,
         )
-        if bmc_ref is not None:
-            return bmc_ref
-        if need_bmc:
+        if bmc_out.result is not None:
+            return bmc_out.result
+        overapprox_hints.extend(bmc_out.overapprox_hints)
+        if ind_out.need_bmc:
             return _inconclusive_from_hints(
                 fn,
                 "returns",
                 spec.location,
-                _dedupe_hints(summary.hints)
+                _dedupe_hints([*overapprox_hints, *summary.hints])
                 or [
                     Hint(
                         code=ReasonCode.WEAK_INVARIANT,
@@ -1171,10 +1607,14 @@ def check_returns(
                 ],
             )
 
+    if overapprox_hints:
+        return _inconclusive_from_hints(
+            fn, "returns", spec.location, _dedupe_hints([*overapprox_hints, *summary.hints])
+        )
     if summary.hints:
         return _inconclusive_from_hints(fn, "returns", spec.location, _dedupe_hints(summary.hints))
-    if unknown_reason is not None:
-        return _solver_unknown_result(fn, "returns", spec.location, unknown_reason)
+    if ind_out.unknown_reason is not None:
+        return _solver_unknown_result(fn, "returns", spec.location, ind_out.unknown_reason)
 
     return CheckResult(
         function=fn.name,
@@ -1191,6 +1631,7 @@ class _ObligationVerdictKind(str, Enum):
     SAFE = "safe"
     DEFINITE_REFUTED = "definite_refuted"
     MAY_RAISE = "may_raise"
+    OVERAPPROXIMATED = "overapproximated"
     INDUCTIVE_DEFER = "inductive_defer"
     UNKNOWN = "unknown"
 
@@ -1200,6 +1641,7 @@ class _ObligationVerdict:
     kind: _ObligationVerdictKind
     model: Any = None
     unknown_reason: tuple[ReasonCode, str] | None = None
+    hint: Hint | None = None
 
 
 def _may_raise_hint(ob: SafetyObligation) -> Hint:
@@ -1224,6 +1666,11 @@ def _check_no_raise_obligation(
     timeout_ms: int,
     *,
     defer_inductive: bool,
+    param_syms: Mapping[str, SymVal] | None = None,
+    abstract_sources: Sequence[AbstractSource] = (),
+    has_unsupported: bool = False,
+    bmc_truncated: bool = False,
+    disallowed_may_raise_conds: Sequence[Any] = (),
 ) -> _ObligationVerdict:
     z3 = require_z3()
     solver = make_solver(timeout_ms)
@@ -1243,6 +1690,7 @@ def _check_no_raise_obligation(
         return _ObligationVerdict(_ObligationVerdictKind.INDUCTIVE_DEFER)
     if ob.is_may_raise:
         return _ObligationVerdict(_ObligationVerdictKind.MAY_RAISE)
+    chosen_model: Any
     if may_raise_flags:
         def_solver = make_solver(timeout_ms)
         for ax in axioms:
@@ -1253,19 +1701,41 @@ def _check_no_raise_obligation(
             def_solver.add(z3.Not(flag))
         def_verdict, def_rc, def_msg = safe_solver_check(def_solver, z3)
         if def_verdict == z3.sat:
-            return _ObligationVerdict(
-                _ObligationVerdictKind.DEFINITE_REFUTED,
-                model=def_solver.model(),
-            )
-        if def_verdict == z3.unsat:
+            chosen_model = def_solver.model()
+        elif def_verdict == z3.unsat:
             return _ObligationVerdict(_ObligationVerdictKind.MAY_RAISE)
-        return _ObligationVerdict(
-            _ObligationVerdictKind.UNKNOWN,
-            unknown_reason=(def_rc or ReasonCode.SOLVER_UNKNOWN, def_msg),
+        else:
+            return _ObligationVerdict(
+                _ObligationVerdictKind.UNKNOWN,
+                unknown_reason=(def_rc or ReasonCode.SOLVER_UNKNOWN, def_msg),
+            )
+    else:
+        chosen_model = solver.model()
+
+    if abstract_sources and param_syms is not None:
+        val_res = verify_definite_obligation_violation(
+            axioms=axioms,
+            path_cond=ob.path_cond,
+            trigger_cond=ob.trigger_cond,
+            model=chosen_model,
+            param_syms=param_syms,
+            abstract_sources=abstract_sources,
+            timeout_ms=timeout_ms,
+            location=ob.location,
+            guarantee="no_raise",
+            has_unsupported=has_unsupported,
+            bmc_truncated=bmc_truncated,
+            disallowed_may_raise_conds=disallowed_may_raise_conds,
         )
+        if val_res.status is WitnessValidationStatus.OVERAPPROXIMATED:
+            return _ObligationVerdict(
+                _ObligationVerdictKind.OVERAPPROXIMATED,
+                hint=val_res.hint,
+            )
+
     return _ObligationVerdict(
         _ObligationVerdictKind.DEFINITE_REFUTED,
-        model=solver.model(),
+        model=chosen_model,
     )
 
 
@@ -1303,6 +1773,11 @@ def check_no_raise(
     need_bmc = False
     unknown_reason: tuple[ReasonCode, str] | None = None
     may_raise_hints: list[Hint] = []
+    disallowed_may_raise = [
+        conjoin(o.path_cond, o.trigger_cond)
+        for o in summary.obligations
+        if o.is_may_raise and not exception_is_covered(o.exc_type, allowed, class_bases=class_bases)
+    ]
 
     for ob in summary.obligations:
         if exception_is_covered(ob.exc_type, allowed, class_bases=class_bases):
@@ -1313,6 +1788,11 @@ def check_no_raise(
             summary.may_raise_flags,
             timeout_ms,
             defer_inductive=True,
+            param_syms=param_map,
+            abstract_sources=summary.abstract_sources,
+            has_unsupported=bool(summary.unsupported),
+            bmc_truncated=summary.bmc_truncated,
+            disallowed_may_raise_conds=disallowed_may_raise,
         )
         if res_v.kind is _ObligationVerdictKind.DEFINITE_REFUTED:
             inputs = extract_inputs(res_v.model, param_map)
@@ -1338,6 +1818,9 @@ def check_no_raise(
             need_bmc = True
         elif res_v.kind is _ObligationVerdictKind.MAY_RAISE:
             may_raise_hints.append(_may_raise_hint(ob))
+        elif res_v.kind is _ObligationVerdictKind.OVERAPPROXIMATED:
+            if res_v.hint is not None:
+                may_raise_hints.append(res_v.hint)
         elif res_v.kind is _ObligationVerdictKind.UNKNOWN:
             unknown_reason = res_v.unknown_reason
 
@@ -1356,6 +1839,11 @@ def check_no_raise(
         )
         bmc_map = _eval_ensures_param_map(bmc, active_cfg.rename_suffix)
         bmc_may_raise_hints: list[Hint] = []
+        bmc_disallowed_may_raise = [
+            conjoin(o.path_cond, o.trigger_cond)
+            for o in bmc.obligations
+            if o.is_may_raise and not exception_is_covered(o.exc_type, allowed, class_bases=class_bases)
+        ]
         for ob in bmc.obligations:
             if exception_is_covered(ob.exc_type, allowed, class_bases=class_bases):
                 continue
@@ -1365,6 +1853,11 @@ def check_no_raise(
                 bmc.may_raise_flags,
                 timeout_ms,
                 defer_inductive=False,
+                param_syms=bmc_map,
+                abstract_sources=bmc.abstract_sources,
+                has_unsupported=bool(bmc.unsupported),
+                bmc_truncated=bmc.bmc_truncated,
+                disallowed_may_raise_conds=bmc_disallowed_may_raise,
             )
             if res_v.kind is _ObligationVerdictKind.DEFINITE_REFUTED:
                 inputs = extract_inputs(res_v.model, bmc_map)
@@ -1388,6 +1881,9 @@ def check_no_raise(
                 )
             if res_v.kind is _ObligationVerdictKind.MAY_RAISE:
                 bmc_may_raise_hints.append(_may_raise_hint(ob))
+            elif res_v.kind is _ObligationVerdictKind.OVERAPPROXIMATED:
+                if res_v.hint is not None:
+                    bmc_may_raise_hints.append(res_v.hint)
         if bmc_may_raise_hints:
             may_raise_hints.extend(bmc_may_raise_hints)
         if need_bmc:
@@ -1537,10 +2033,11 @@ def _check_float_obligations(
     suffix: str,
     *,
     allow_bmc_defer: bool,
-) -> tuple[CheckResult | None, bool, tuple[ReasonCode, str] | None]:
+) -> _SummaryCheckOutcome:
     z3 = require_z3()
     need_bmc = False
     unknown_reason: tuple[ReasonCode, str] | None = None
+    overapprox_hints: list[Hint] = []
     param_map = _eval_ensures_param_map(summary, suffix)
 
     for fcheck in _all_float_checks(summary):
@@ -1560,14 +2057,31 @@ def _check_float_obligations(
                 need_bmc = True
             else:
                 model = solver.model()
+                val_res = verify_definite_obligation_violation(
+                    axioms=summary.axioms,
+                    path_cond=fcheck.path_cond,
+                    trigger_cond=bad_cond,
+                    model=model,
+                    param_syms=param_map,
+                    abstract_sources=summary.abstract_sources,
+                    timeout_ms=timeout_ms,
+                    location=fcheck.location,
+                    guarantee="no_nan_or_inf",
+                    has_unsupported=bool(summary.unsupported),
+                    bmc_truncated=summary.bmc_truncated,
+                )
+                if val_res.status is WitnessValidationStatus.OVERAPPROXIMATED:
+                    if val_res.hint is not None:
+                        overapprox_hints.append(val_res.hint)
+                    continue
                 inputs = extract_inputs(model, param_map)
                 bad = (
                     extract_symval(model, SymVal(typ=FloatType(), val=fcheck.fp_val))
                     if fcheck.fp_val is not None
                     else "NaN/Inf"
                 )
-                return (
-                    CheckResult(
+                return _SummaryCheckOutcome(
+                    result=CheckResult(
                         function=fn.name,
                         qualname=fn.qualname,
                         guarantee="no_nan_or_inf",
@@ -1583,12 +2097,18 @@ def _check_float_obligations(
                             inputs=inputs, violating_value=bad, branch_path=fcheck.branch_path
                         ),
                     ),
-                    need_bmc,
-                    unknown_reason,
+                    need_bmc=need_bmc,
+                    unknown_reason=unknown_reason,
+                    overapprox_hints=tuple(overapprox_hints),
                 )
         elif verdict == z3.unknown:
             unknown_reason = (unk_rc or ReasonCode.SOLVER_UNKNOWN, unk_msg)
-    return (None, need_bmc, unknown_reason)
+    return _SummaryCheckOutcome(
+        result=None,
+        need_bmc=need_bmc,
+        unknown_reason=unknown_reason,
+        overapprox_hints=tuple(overapprox_hints),
+    )
 
 
 def check_no_nan_or_inf(
@@ -1619,13 +2139,14 @@ def check_no_nan_or_inf(
         max_paths=max_paths,
     )
 
-    refuted, need_bmc, unknown_reason = _check_float_obligations(
+    ind_out = _check_float_obligations(
         fn, summary, timeout_ms, active_cfg.rename_suffix, allow_bmc_defer=True
     )
-    if refuted is not None:
-        return refuted
+    if ind_out.result is not None:
+        return ind_out.result
+    overapprox_hints: list[Hint] = list(ind_out.overapprox_hints)
 
-    if need_bmc or _should_run_bmc(summary):
+    if ind_out.need_bmc or _should_run_bmc(summary):
         bmc = execute_function_symbolic(
             fn,
             mod,
@@ -1638,17 +2159,18 @@ def check_no_nan_or_inf(
             workspace_funcs=workspace_funcs,
             max_paths=max_paths,
         )
-        bmc_ref, _, _ = _check_float_obligations(
+        bmc_out = _check_float_obligations(
             fn, bmc, timeout_ms, active_cfg.rename_suffix, allow_bmc_defer=False
         )
-        if bmc_ref is not None:
-            return bmc_ref
-        if need_bmc:
+        if bmc_out.result is not None:
+            return bmc_out.result
+        overapprox_hints.extend(bmc_out.overapprox_hints)
+        if ind_out.need_bmc:
             return _inconclusive_from_hints(
                 fn,
                 "no_nan_or_inf",
                 spec.location,
-                summary.hints
+                _dedupe_hints([*overapprox_hints, *summary.hints])
                 or [
                     Hint(
                         code=ReasonCode.WEAK_INVARIANT,
@@ -1659,10 +2181,14 @@ def check_no_nan_or_inf(
                 ],
             )
 
+    if overapprox_hints:
+        return _inconclusive_from_hints(
+            fn, "no_nan_or_inf", spec.location, _dedupe_hints([*overapprox_hints, *summary.hints])
+        )
     if summary.hints:
         return _inconclusive_from_hints(fn, "no_nan_or_inf", spec.location, summary.hints)
-    if unknown_reason is not None:
-        return _solver_unknown_result(fn, "no_nan_or_inf", spec.location, unknown_reason)
+    if ind_out.unknown_reason is not None:
+        return _solver_unknown_result(fn, "no_nan_or_inf", spec.location, ind_out.unknown_reason)
 
     return CheckResult(
         function=fn.name,

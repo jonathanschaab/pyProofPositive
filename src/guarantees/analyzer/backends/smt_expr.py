@@ -85,6 +85,31 @@ def solver_unknown_reason(solver: Any) -> ReasonCode:
     return ReasonCode.SOLVER_UNKNOWN
 
 
+def canonical_uf(key: str, arg_sorts: Sequence[Any], ret_sort: Any) -> Any:
+    """Return a canonical Z3 uninterpreted function (or 0-ary constant) for ``key``.
+
+    Because Z3 identifies declarations by name and signature within its context,
+    calling ``canonical_uf`` with the same ``key`` and sorts across function
+    bodies, postconditions, and self-composed runs produces the exact same
+    declaration so congruence ``x == y => uf(x) == uf(y)`` holds automatically.
+    """
+    z3 = require_z3()
+    safe = "".join(ch if (ch.isalnum() or ch == "_") else f"_x{ord(ch):02x}_" for ch in key)
+    if not arg_sorts:
+        return z3.Const(safe, ret_sort)
+    return z3.Function(safe, *arg_sorts, ret_sort)
+
+
+def apply_canonical_uf(
+    key: str, arg_sorts: Sequence[Any], ret_sort: Any, args: Sequence[Any]
+) -> Any:
+    """Apply a canonical Z3 uninterpreted function (or return the 0-ary constant)."""
+    decl = canonical_uf(key, arg_sorts, ret_sort)
+    if not arg_sorts:
+        return decl
+    return decl(*args)
+
+
 def fp64_sort() -> Any:
     z3 = require_z3()
     return z3.FPSort(11, 53)
@@ -349,6 +374,15 @@ class FloatObligation:
     trigger_cond: Any = None
 
 
+@dataclass(frozen=True, slots=True)
+class AbstractSource:
+    """Over-approximated call, uninterpreted function, or havoced mutation."""
+
+    label: str
+    location: SourceLocation
+    reason: str
+
+
 def is_fatal_obligation(ob: SafetyObligation) -> bool:
     """Return True when ``ob`` deterministically raises whenever ``ob.path_cond`` holds."""
     z3 = require_z3()
@@ -396,6 +430,8 @@ class EncodeContext:
     obligations: list[SafetyObligation] = field(default_factory=list)
     float_obligations: list[FloatObligation] = field(default_factory=list)
     may_raise_flags: list[Any] = field(default_factory=list)
+    abstract_sources: list[AbstractSource] = field(default_factory=list)
+    emitted_uf_axioms: set[str] = field(default_factory=set)
     unsupported: list[tuple[ReasonCode, str, SourceLocation, str]] = field(default_factory=list)
     inline_depth: int = 0
     inline_limit: int = 6
@@ -427,6 +463,13 @@ class EncodeContext:
         self, code: ReasonCode, msg: str, loc: SourceLocation, suggestion: str
     ) -> None:
         self.unsupported.append((code, msg, loc, suggestion))
+
+    def record_abstract_source(
+        self, label: str, location: SourceLocation, reason: str
+    ) -> None:
+        self.abstract_sources.append(
+            AbstractSource(label=label, location=location, reason=reason)
+        )
 
     def record_obligation(
         self,
@@ -3318,3 +3361,108 @@ def _extract_fp64(ev: Any) -> float:
 
 def extract_inputs(model: Any, param_syms: dict[str, SymVal]) -> dict[str, Any]:
     return {name: extract_symval(model, sv) for name, sv in param_syms.items()}
+
+
+def _pin_symval_from_model(
+    model: Any,
+    sv: SymVal,
+    out: list[Any],
+    *,
+    max_list_len: int = 12,
+) -> bool:
+    """Append exact Z3 equality constraints pinning ``sv`` to its value in ``model``.
+
+    Returns False when ``sv`` cannot be pinned exactly (fail closed).
+    """
+    z3 = require_z3()
+    typ = flatten_optional_type(sv.typ)
+    if isinstance(typ, (NoneType, EmptyListType, EmptyDictType)):
+        return True
+    if isinstance(typ, OptionalType):
+        is_none_ev = model.eval(sv.is_none, model_completion=True)
+        if z3.is_true(is_none_ev):
+            out.append(sv.is_none)
+            return True
+        if z3.is_false(is_none_ev):
+            out.append(z3.Not(sv.is_none))
+            return _pin_symval_from_model(
+                model, unwrap_opt(sv), out, max_list_len=max_list_len
+            )
+        return False
+    if isinstance(typ, IntType):
+        ev = model.eval(sv.val, model_completion=True)
+        if not z3.is_int_value(ev):
+            return False
+        out.append(sv.val == ev)
+        return True
+    if isinstance(typ, BoolType):
+        ev = model.eval(sv.val, model_completion=True)
+        if z3.is_true(ev):
+            out.append(sv.val)
+            return True
+        if z3.is_false(ev):
+            out.append(z3.Not(sv.val))
+            return True
+        return False
+    if isinstance(typ, FloatType):
+        ev = model.eval(sv.val, model_completion=True)
+        if not z3.is_fp_value(ev):
+            return False
+        out.append(sv.val == fp_val_from_python(_extract_fp64(ev)))
+        return True
+    if isinstance(typ, StrType):
+        ev = model.eval(sv.val, model_completion=True)
+        if not z3.is_string_value(ev):
+            return False
+        out.append(sv.val == ev)
+        return True
+    if isinstance(typ, TupleType) and not typ.homogeneous:
+        for elem in sv.tuple_elems:
+            if not _pin_symval_from_model(model, elem, out, max_list_len=max_list_len):
+                return False
+        return True
+    if isinstance(typ, ListType):
+        len_ev = model.eval(sv.length, model_completion=True)
+        if not z3.is_int_value(len_ev):
+            return False
+        n = len_ev.as_long()
+        if n < 0 or n > max_list_len:
+            return False
+        out.append(sv.length == z3.IntVal(n))
+        for i in range(n):
+            elem_sv = make_elem_symval(typ.elem, z3.Select(sv.val, z3.IntVal(i)))
+            if not _pin_symval_from_model(model, elem_sv, out, max_list_len=max_list_len):
+                return False
+        return True
+    if isinstance(typ, DictType):
+        len_ev = model.eval(sv.length, model_completion=True)
+        if not z3.is_int_value(len_ev):
+            return False
+        n = len_ev.as_long()
+        if n != 0:
+            return False
+        out.append(sv.length == z3.IntVal(0))
+        if sv.has_key is not None:
+            ksort = z3_sort_for_scalar(typ.key)
+            if ksort is None:
+                return False
+            out.append(sv.has_key == z3.K(ksort, z3.BoolVal(False)))
+        return True
+    return False
+
+
+def pin_inputs_from_model(
+    model: Any,
+    param_syms: Mapping[str, SymVal],
+    *,
+    max_list_len: int = 12,
+) -> list[Any] | None:
+    """Return exact Z3 constraints pinning all parameters in ``param_syms`` to ``model``.
+
+    Returns ``None`` if any parameter cannot be pinned exactly.
+    """
+    clauses: list[Any] = []
+    for sv in param_syms.values():
+        if not _pin_symval_from_model(model, sv, clauses, max_list_len=max_list_len):
+            return None
+    return clauses
