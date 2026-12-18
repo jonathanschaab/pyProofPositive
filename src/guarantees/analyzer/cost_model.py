@@ -517,6 +517,20 @@ CALLBACK_KWARGS: Mapping[str, frozenset[str]] = MappingProxyType(
     }
 )
 
+
+
+def callback_kwargs_for(canonical_name: str | None) -> frozenset[str]:
+    """Return callback keyword names for ``canonical_name`` under either ``builtins.`` spelling."""
+    if not canonical_name:
+        return frozenset()
+    short = canonical_name.removeprefix("builtins.")
+    return (
+        CALLBACK_KWARGS.get(canonical_name, frozenset())
+        | CALLBACK_KWARGS.get(short, frozenset())
+        | CALLBACK_KWARGS.get(f"builtins.{short}", frozenset())
+    )
+
+
 # Derived legacy mapping for callers expecting canonical -> BigO when statically bounded.
 PRIMITIVE_TIME_COSTS: dict[str, BigO] = {
     k: spec.bound for k, spec in PRIMITIVE_COST_SPECS.items() if spec.bound is not None

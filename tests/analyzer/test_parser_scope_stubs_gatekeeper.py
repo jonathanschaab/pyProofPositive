@@ -1761,15 +1761,15 @@ def f(x: Annotated[Any, Shape(2, 3)]) -> Annotated[Any, Shape(2, 3)]:
         ("sys.exit()", Outcome.VERIFIED, None),
         ("sys.exit(0)", Outcome.VERIFIED, None),
         ('sys.exit("boom")', Outcome.VERIFIED, None),
-        ("sys.exit(code=0)", Outcome.REFUTED, "TypeError"),
-        ("sys.exit(status=0)", Outcome.REFUTED, "TypeError"),
+        ("sys.exit(code=0)", Outcome.INCONCLUSIVE, None),
+        ("sys.exit(status=0)", Outcome.INCONCLUSIVE, None),
     ],
     ids=[
         "zero_args",
         "positional_int",
         "positional_str",
-        "keyword_code_refuted",
-        "keyword_status_refuted",
+        "keyword_code_inconclusive",
+        "keyword_status_inconclusive",
     ],
 )
 def test_sys_exit_stub_is_positional_only_with_optional_default(
@@ -1788,6 +1788,9 @@ def f() -> None:
     if expected_exc is not None:
         assert res.counterexample is not None
         assert res.counterexample.exception_type == expected_exc
+    if expected_outcome is Outcome.INCONCLUSIVE:
+        assert res.reason_code is ReasonCode.UNSUPPORTED_CONSTRUCT
+        assert res.counterexample is None
 
 
 @pytest.mark.parametrize(
@@ -1840,10 +1843,12 @@ def test_zero_arg_builtin_constructor_stubs_bind_without_missing_arg_error(
     assert ctx.obligations == []
 
 
-def test_bundled_stubs_load_without_diagnostics_and_reject_posonly_kwargs() -> None:
+def test_bundled_stubs_load_without_diagnostics_and_special_builtin_rejects_posonly_kwargs() -> None:
     reg = StubRegistry.load()
     assert reg.diagnostics == ()
 
+    # `math.sqrt` is a hand-modeled builtin whose keyword rejection matches CPython exactly,
+    # so `math.sqrt(x=4.0)` is a definite TypeError (unlike approximate stub signatures).
     src = """
 import math
 from guarantees import no_raise
@@ -1876,6 +1881,13 @@ def f() -> float:
         ("re.sub", 'sub("a", "b", "aa", count=1, flags=0)', True),
         ("os.getenv", 'getenv("K", "default")', True),
         ("builtins.round", "round(number=3.5, ndigits=1)", True),
+        ("builtins.range", "range(3)", True),
+        ("builtins.range", "range(1, 3)", True),
+        ("builtins.range", "range(0, 10, 2)", True),
+        ("builtins.range", "range(0, 10, 2, 1)", False),
+        ("json.dumps", "dumps([1], indent=2, allow_nan=False, sort_keys=True)", True),
+        ("json.loads", 'loads("[]", strict=False)', True),
+        ("json.loads", 'loads("[]", bogus=1)', False),
     ],
     ids=[
         "pow_two_pos",
@@ -1893,12 +1905,19 @@ def f() -> float:
         "re_sub_count_flags_kw",
         "os_getenv_default",
         "round_keywords",
+        "range_one_arg",
+        "range_two_arg",
+        "range_three_arg",
+        "range_four_arg_rejected",
+        "json_dumps_keyword_options",
+        "json_loads_strict",
+        "json_loads_unknown_kw_rejected",
     ],
 )
 def test_stdlib_stub_argument_binding_matches_cpython_signatures(
     canonical: str, call_src: str, expect_bound: bool
 ) -> None:
-    from guarantees.analyzer.backends._smt_calls import bind_sym_args
+    from guarantees.analyzer.backends._smt_calls import ArityMismatchPolicy, bind_sym_args
     from guarantees.analyzer.backends.smt_expr import EncodeContext, encode_expr, require_z3
 
     z3 = require_z3()
@@ -1935,18 +1954,20 @@ def test_stdlib_stub_argument_binding_matches_cpython_signatures(
         ("caller",),
         record_checks=True,
         env={},
+        arity_mismatch=ArityMismatchPolicy.UNSUPPORTED,
     )
+    assert ctx.obligations == []
     if expect_bound:
         assert bound is not None
-        assert ctx.obligations == []
+        assert not ctx.unsupported
     else:
         assert bound is None
-        assert any(ob.exc_type == "TypeError" for ob in ctx.obligations)
+        assert any(code is ReasonCode.UNSUPPORTED_CONSTRUCT for code, *_ in ctx.unsupported)
 
 
 def test_pow_three_arg_call_reaches_contract_instead_of_unconditional_type_error() -> None:
-    # With only TypeError allowed, an arity mismatch short-circuits as an unconditional
-    # TypeError (VERIFIED), whereas a valid 3-arg call reaches pow's exception contract.
+    # A valid 3-arg call reaches pow's exception contract; an unbindable 4-arg call is
+    # reported as INCONCLUSIVE rather than as an unconditional TypeError.
     three_arg_src = """
 from guarantees import no_raise
 
@@ -1967,7 +1988,8 @@ def f() -> None:
     pow(2, 3, 5, 7)
 """
     four_arg = find_check(analyze_source(four_arg_src), "no_raise", function="f")
-    assert four_arg.outcome is Outcome.VERIFIED
+    assert four_arg.outcome is Outcome.INCONCLUSIVE
+    assert four_arg.reason_code is ReasonCode.UNSUPPORTED_CONSTRUCT
 
     all_allowed_src = """
 from guarantees import no_raise
@@ -2073,3 +2095,178 @@ def test_re_stubs_declare_value_error_for_int_digit_limit(
     with_allowed = find_check(analyze_source(src_allowed), "no_raise", function="f")
     assert with_allowed.outcome is allowed_outcome
     assert with_allowed.reason_code is allowed_reason
+
+
+def _no_raise_src(imports: str, allowed: str, body: str) -> str:
+    return f"{imports}from guarantees import no_raise\n\n@no_raise(allowed=({allowed}))\n{body}"
+
+
+@pytest.mark.parametrize(
+    ("imports", "allowed", "body", "expected_outcome", "expected_reason", "expected_exc"),
+    [
+        (
+            "",
+            "TypeError,",
+            "def f(x: int) -> int:\n    r = range(1, 3)\n    return 1 // x\n",
+            Outcome.REFUTED,
+            ReasonCode.UNHANDLED_RAISE,
+            "ValueError",
+        ),
+        (
+            "",
+            "TypeError,",
+            "def f(x: int) -> int:\n    r = range(0, 10, 2)\n    return 1 // x\n",
+            Outcome.REFUTED,
+            ReasonCode.UNHANDLED_RAISE,
+            "ValueError",
+        ),
+        (
+            "",
+            "TypeError, OSError, UnicodeEncodeError, ValueError",
+            "def f(x: int) -> int:\n    print(1, 2)\n    return 1 // x\n",
+            Outcome.INCONCLUSIVE,
+            ReasonCode.STAR_ARGS,
+            None,
+        ),
+        (
+            "import json\n",
+            "TypeError,",
+            "def f(v: float) -> str:\n    return json.dumps(v, allow_nan=False)\n",
+            Outcome.REFUTED,
+            ReasonCode.UNHANDLED_RAISE,
+            "ValueError",
+        ),
+        (
+            "import json\n",
+            "TypeError, ValueError, RecursionError",
+            "def f() -> str:\n    return json.dumps([1], indent=2, sort_keys=True)\n",
+            Outcome.VERIFIED,
+            None,
+            None,
+        ),
+        (
+            "import json\n",
+            "TypeError, ValueError, RecursionError",
+            "def f() -> str:\n    return json.dumps([1], default=repr)\n",
+            Outcome.INCONCLUSIVE,
+            ReasonCode.UNSUPPORTED_CONSTRUCT,
+            None,
+        ),
+        (
+            "import json\n",
+            "TypeError,",
+            "def f(s: str) -> object:\n    return json.loads(s, strict=False)\n",
+            Outcome.REFUTED,
+            ReasonCode.UNHANDLED_RAISE,
+            "ValueError",
+        ),
+        (
+            "import json\n",
+            "TypeError, ValueError, RecursionError",
+            "def f(s: str) -> object:\n    return json.loads(s, object_hook=dict)\n",
+            Outcome.INCONCLUSIVE,
+            ReasonCode.UNSUPPORTED_CONSTRUCT,
+            None,
+        ),
+        (
+            "import json\n",
+            "TypeError, ValueError, RecursionError",
+            "def f(s: str) -> object:\n    return json.loads(s, bogus=1)\n",
+            Outcome.INCONCLUSIVE,
+            ReasonCode.UNSUPPORTED_CONSTRUCT,
+            None,
+        ),
+    ],
+    ids=[
+        "range_two_arg_reaches_contract",
+        "range_three_arg_reaches_contract",
+        "print_variadic_fails_closed",
+        "json_dumps_allow_nan_false_value_error",
+        "json_dumps_supported_keywords_verified",
+        "json_dumps_default_callback_inconclusive",
+        "json_loads_strict_kw_value_error",
+        "json_loads_object_hook_callback_inconclusive",
+        "json_loads_unknown_kw_inconclusive",
+    ],
+)
+def test_stub_calls_do_not_collapse_valid_forms_into_unconditional_type_error(
+    imports: str,
+    allowed: str,
+    body: str,
+    expected_outcome: Outcome,
+    expected_reason: ReasonCode | None,
+    expected_exc: str | None,
+) -> None:
+    res = find_check(analyze_source(_no_raise_src(imports, allowed, body)), "no_raise", function="f")
+    assert res.outcome is expected_outcome
+    assert res.reason_code is expected_reason
+    if expected_exc is None:
+        assert res.counterexample is None or res.counterexample.exception_type != "TypeError"
+    else:
+        assert res.counterexample is not None
+        assert res.counterexample.exception_type == expected_exc
+
+
+def test_workspace_function_arity_mismatch_still_raises_type_error() -> None:
+    src = _no_raise_src(
+        "",
+        "ZeroDivisionError,",
+        "def f() -> int:\n    return g(1, 2)\n\n"
+        "@no_raise\ndef g(a: int) -> int:\n    return a\n",
+    )
+    res = find_check(analyze_source(src), "no_raise", function="f")
+    assert res.outcome is Outcome.REFUTED
+    assert res.counterexample is not None
+    assert res.counterexample.exception_type == "TypeError"
+
+
+@pytest.mark.parametrize(
+    ("override_name", "override_src"),
+    [
+        (
+            "builtins.list.guarantees.pyi",
+            "@impure\n@no_io\n@terminates\n@no_raise(allowed=(MemoryError,))\n@complexity(O(\"n\"))\n"
+            "def append(self, item: object, /) -> None: ...\n",
+        ),
+        (
+            "list.guarantees.pyi",
+            "@impure\n@no_io\n@terminates\n@no_raise(allowed=(MemoryError,))\n@complexity(O(\"n\"))\n"
+            "def append(self, item: object, /) -> None: ...\n",
+        ),
+        (
+            "builtins.guarantees.pyi",
+            "class list:\n    @impure\n    @no_io\n    @terminates\n    @no_raise(allowed=(MemoryError,))\n"
+            "    @complexity(O(\"n\"))\n    def append(self, item: object, /) -> None: ...\n",
+        ),
+    ],
+    ids=["builtins_list_module", "list_module", "builtins_class_list"],
+)
+def test_cli_container_override_wins_for_every_alias_spelling(
+    tmp_path: Path, override_name: str, override_src: str
+) -> None:
+    (tmp_path / override_name).write_text(override_src, encoding="utf-8")
+    reg = StubRegistry.load(cli_dirs=(tmp_path,))
+    short = reg.lookup("list.append")
+    qualified = reg.lookup("builtins.list.append")
+    assert short is not None and qualified is not None
+    assert short is qualified
+    assert short.precedence_tier == "cli"
+    assert any("MemoryError" in g.allowed_exceptions for g in short.get(GuaranteeKind.NO_RAISE))
+
+
+@pytest.mark.parametrize(
+    "override_name",
+    ["builtins.list.guarantees.pyi", "list.guarantees.pyi"],
+    ids=["builtins_list_module", "list_module"],
+)
+def test_malformed_cli_container_override_blocks_every_alias_spelling(
+    tmp_path: Path, override_name: str
+) -> None:
+    (tmp_path / override_name).write_text(
+        "@requires(1)\ndef append(self, item: object, /) -> None: ...\n", encoding="utf-8"
+    )
+    reg = StubRegistry.load(cli_dirs=(tmp_path,))
+    assert reg.lookup("list.append") is None
+    assert reg.lookup("builtins.list.append") is None
+    assert reg.invalid_reason("list.append") is not None
+    assert reg.invalid_reason("builtins.list.append") is not None

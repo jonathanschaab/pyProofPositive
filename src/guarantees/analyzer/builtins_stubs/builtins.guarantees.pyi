@@ -52,7 +52,7 @@ def sorted(iterable: object, /) -> list: ...
 @terminates
 @no_raise(allowed=(ValueError, TypeError))
 @complexity(O("1"))
-def range(stop: int, /) -> object: ...
+def range(start_or_stop: int, stop: int | None = None, step: int = 1, /) -> object: ...
 
 @pure
 @terminates
@@ -201,7 +201,13 @@ def hash(x: object, /) -> int: ...
 @sink("io")
 @terminates
 @no_raise(allowed=(OSError, UnicodeEncodeError, ValueError, TypeError))
-def print(value: object = "", /) -> None: ...
+def print(
+    *values: object,
+    sep: str | None = " ",
+    end: str | None = "\n",
+    file: object = None,
+    flush: bool = False,
+) -> None: ...
 
 @io
 @blocking

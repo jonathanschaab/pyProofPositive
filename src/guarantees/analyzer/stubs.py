@@ -11,6 +11,25 @@ from guarantees.specs import GuaranteeKind
 
 _LOG = logging.getLogger(__name__)
 _BUILTINS_STUBS_DIR = Path(__file__).parent / "builtins_stubs"
+_CONTAINER_TYPES: frozenset[str] = frozenset({"list", "dict", "set", "str", "tuple", "bytes"})
+
+
+def _registry_key(name: str) -> str:
+    """Normalize a stub or module name to a single registry key.
+
+    Builtin container methods have two spellings (``list.append`` and
+    ``builtins.list.append``); both map to the ``builtins.``-qualified form so
+    precedence is decided once per method regardless of which spelling a stub
+    file or caller uses.
+    """
+    head = name.split(".", 1)[0]
+    return f"builtins.{name}" if head in _CONTAINER_TYPES else name
+
+
+def _name_prefixes(key: str) -> list[str]:
+    """Return ``key`` and each enclosing dotted prefix, innermost first."""
+    parts = key.split(".")
+    return [".".join(parts[:end]) for end in range(len(parts), 0, -1)]
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,14 +132,11 @@ class StubRegistry:
             _LOG.info(msg)
             self._diagnostics.append(msg)
             file_msgs.append(msg)
-        container_mods = ("list", "dict", "set", "str", "tuple", "bytes")
         if file_msgs:
             # Block this module from silently falling back to lower-precedence stubs
             # (e.g. a syntax-invalid CLI `math.guarantees.pyi` must shadow bundled math).
             file_reason = "; ".join(file_msgs)
-            self._invalid_modules.setdefault(parsed.module_name, file_reason)
-            if parsed.module_name in container_mods:
-                self._invalid_modules.setdefault(f"builtins.{parsed.module_name}", file_reason)
+            self._invalid_modules.setdefault(_registry_key(parsed.module_name), file_reason)
             for fn in parsed.functions:
                 for diag in fn.diagnostics:
                     msg = (
@@ -162,57 +178,26 @@ class StubRegistry:
             )
             if self._module_invalid_reason(canonical) is not None:
                 continue
-            if canonical not in self._entries:
-                self._entries[canonical] = entry
-            # Keep builtin container aliases consistent between `list.m` and `builtins.list.m`.
-            if parsed.module_name == "builtins" and "." in fn.qualname:
-                if fn.qualname not in self._entries and self._module_invalid_reason(fn.qualname) is None:
-                    self._entries[fn.qualname] = entry
-            elif parsed.module_name in container_mods:
-                b_key = f"builtins.{canonical}"
-                if b_key not in self._entries and self._module_invalid_reason(b_key) is None:
-                    self._entries[b_key] = entry
+            # One registry key per method: `list.append`, `builtins.list.append`, and a
+            # `builtins.list` module stub all resolve to the same highest-precedence entry.
+            self._entries.setdefault(_registry_key(canonical), entry)
 
     def _module_blocked(self, module_name: str) -> bool:
-        if module_name in self._invalid_modules:
-            return True
-        if module_name in ("list", "dict", "set", "str", "tuple", "bytes"):
-            return "builtins" in self._invalid_modules or f"builtins.{module_name}" in self._invalid_modules
-        return False
+        return any(p in self._invalid_modules for p in _name_prefixes(_registry_key(module_name)))
 
     def _module_invalid_reason(self, canonical_name: str | None) -> str | None:
         if not canonical_name or not self._invalid_modules:
             return None
-        parts = canonical_name.split(".")
-        for end in range(len(parts) - 1, 0, -1):
-            prefix = ".".join(parts[:end])
+        for prefix in _name_prefixes(_registry_key(canonical_name))[1:]:
             reason = self._invalid_modules.get(prefix)
             if reason is not None:
                 return reason
-        if not canonical_name.startswith("builtins."):
-            head = parts[0]
-            if head in ("list", "dict", "set", "str", "tuple", "bytes") and "builtins" in self._invalid_modules:
-                return self._invalid_modules["builtins"]
-        else:
-            short = canonical_name[len("builtins.") :]
-            short_parts = short.split(".")
-            for end in range(len(short_parts) - 1, 0, -1):
-                prefix = ".".join(short_parts[:end])
-                reason = self._invalid_modules.get(prefix)
-                if reason is not None:
-                    return reason
         return None
 
     def _resolve(self, canonical_name: str | None) -> StubEntry | None:
         if not canonical_name:
             return None
-        direct = self._entries.get(canonical_name)
-        if direct is not None:
-            return direct
-        if not canonical_name.startswith("builtins."):
-            return self._entries.get(f"builtins.{canonical_name}")
-        short = canonical_name[len("builtins.") :]
-        return self._entries.get(short)
+        return self._entries.get(_registry_key(canonical_name))
 
     def lookup(self, canonical_name: str | None) -> StubEntry | None:
         """Return the trusted stub for ``canonical_name``, or ``None`` if absent or invalid."""

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 from collections.abc import Mapping
+from enum import Enum
 from typing import Any
 
 from guarantees.analyzer.backends.smt_expr import (
@@ -61,6 +62,7 @@ from guarantees.analyzer.ir import (
     parse_type_annotation,
     strict_types_compatible,
 )
+from guarantees.analyzer.cost_model import callback_kwargs_for
 from guarantees.analyzer.lowering import MUTATING_CONTAINER_METHODS
 from guarantees.analyzer.parser import ParsedFunction, ParsedModule
 from guarantees.analyzer.results import ReasonCode, SourceLocation
@@ -408,6 +410,25 @@ def encode_call(
             allow_kw=True,
         ):
             return None
+        cb_names = callback_kwargs_for(stub.canonical_name)
+        cb_kw = next(
+            (
+                kw
+                for kw in node.keywords
+                if kw.arg in cb_names
+                and not (isinstance(kw.value, ast.Constant) and kw.value.value is None)
+            ),
+            None,
+        )
+        if cb_kw is not None:
+            ctx.add_unsupported(
+                ReasonCode.UNSUPPORTED_CONSTRUCT,
+                f"Callback keyword `{cb_kw.arg}=` in `{ast.unparse(node)}` invokes caller-supplied code "
+                "outside the stub contract.",
+                cb_kw,
+                f"Remove the `{cb_kw.arg}=` callback or verify it with an explicit loop.",
+            )
+            return None
         eval_res = _eval_call_args_and_kwargs(
             node, env, ctx, path_cond, branch_path, record_checks, inline_fn_cb
         )
@@ -429,6 +450,7 @@ def encode_call(
             pos_nodes=pos_nodes,
             kw_nodes=kw_nodes,
             callee_mod=None,
+            arity_mismatch=ArityMismatchPolicy.UNSUPPORTED,
         )
         if bound_res is None:
             return None
@@ -2718,6 +2740,20 @@ def _encode_math_builtin(
     return None
 
 
+class ArityMismatchPolicy(Enum):
+    """How ``bind_sym_args`` treats calls that do not bind to the callee's declared signature.
+
+    ``RAISE_TYPE_ERROR`` applies to workspace functions, whose source signature is the
+    ground truth, so a binding failure is a definite ``TypeError``. ``UNSUPPORTED``
+    applies to trusted ``.guarantees.pyi`` stubs, whose signatures may approximate
+    overloads, variadics, or keyword options; a mismatch is reported as an unsupported
+    construct (``INCONCLUSIVE``) instead of an assumed ``TypeError``.
+    """
+
+    RAISE_TYPE_ERROR = "raise_type_error"
+    UNSUPPORTED = "unsupported"
+
+
 def bind_sym_args(
     fn: ParsedFunction,
     pos_args: list[SymVal],
@@ -2734,11 +2770,25 @@ def bind_sym_args(
     pos_nodes: list[ast.expr] | None = None,
     kw_nodes: dict[str, ast.expr] | None = None,
     callee_mod: ParsedModule | None = None,
+    arity_mismatch: ArityMismatchPolicy = ArityMismatchPolicy.RAISE_TYPE_ERROR,
 ) -> tuple[dict[str, SymVal], dict[str, ast.expr], Any] | None:
     """Bind call arguments strictly following Python's ``inspect.Signature.bind`` rules."""
     z3 = require_z3()
     loc = SourceLocation.from_node(ctx.filename, call_node)
     sig = fn.node.args
+
+    def _reject_binding(msg: str) -> None:
+        if arity_mismatch is ArityMismatchPolicy.UNSUPPORTED:
+            ctx.add_unsupported(
+                ReasonCode.UNSUPPORTED_CONSTRUCT,
+                f"Call `{ast.unparse(call_node)}` does not match the declared stub signature of "
+                f"`{fn.qualname}` ({msg}).",
+                call_node,
+                f"Extend the `{fn.qualname}` stub signature to cover this call form.",
+            )
+        elif record_checks:
+            _record_type_error(ctx, path_cond, loc, f"TypeError: {msg}", branch_path, env)
+
     if sig.vararg is not None or sig.kwarg is not None:
         ctx.add_unsupported(
             ReasonCode.STAR_ARGS,
@@ -2778,15 +2828,9 @@ def bind_sym_args(
             default_by_name[karg.arg] = kd_expr
 
     if len(pos_args) > len(all_pos):
-        if record_checks:
-            _record_type_error(
-                ctx,
-                path_cond,
-                loc,
-                f"TypeError: `{fn.qualname}` takes {len(all_pos)} positional arguments but {len(pos_args)} were given",
-                branch_path,
-                env,
-            )
+        _reject_binding(
+            f"`{fn.qualname}` takes {len(all_pos)} positional arguments but {len(pos_args)} were given"
+        )
         return None
 
     raw_bound: dict[str, SymVal] = {}
@@ -2799,37 +2843,13 @@ def bind_sym_args(
 
     for k, sv in kw_args.items():
         if k in posonly_names:
-            if record_checks:
-                _record_type_error(
-                    ctx,
-                    path_cond,
-                    loc,
-                    f"TypeError: `{fn.qualname}` got positional-only argument `{k}` passed as keyword",
-                    branch_path,
-                    env,
-                )
+            _reject_binding(f"`{fn.qualname}` got positional-only argument `{k}` passed as keyword")
             return None
         if k not in regular_names and k not in kwonly_names:
-            if record_checks:
-                _record_type_error(
-                    ctx,
-                    path_cond,
-                    loc,
-                    f"TypeError: `{fn.qualname}` got an unexpected keyword argument `{k}`",
-                    branch_path,
-                    env,
-                )
+            _reject_binding(f"`{fn.qualname}` got an unexpected keyword argument `{k}`")
             return None
         if k in raw_bound:
-            if record_checks:
-                _record_type_error(
-                    ctx,
-                    path_cond,
-                    loc,
-                    f"TypeError: `{fn.qualname}` got multiple values for argument `{k}`",
-                    branch_path,
-                    env,
-                )
+            _reject_binding(f"`{fn.qualname}` got multiple values for argument `{k}`")
             return None
         raw_bound[k] = sv
         if kw_nodes is not None and k in kw_nodes:
@@ -2841,15 +2861,7 @@ def bind_sym_args(
         if pname in raw_bound:
             continue
         if pname not in default_by_name:
-            if record_checks:
-                _record_type_error(
-                    ctx,
-                    path_cond,
-                    loc,
-                    f"TypeError: `{fn.qualname}` missing required argument `{pname}`",
-                    branch_path,
-                    env,
-                )
+            _reject_binding(f"`{fn.qualname}` missing required argument `{pname}`")
             return None
         d_expr = default_by_name[pname]
         if isinstance(d_expr, ast.Constant) and d_expr.value is Ellipsis:
