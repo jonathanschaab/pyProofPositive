@@ -523,7 +523,7 @@ def f(s: str) -> str:
     return re.sub("(a)", "b", s)
 """,
             ReasonCode.UNHANDLED_RAISE,
-            "re.PatternError",
+            "re.error",
         ),
         (
             """

@@ -1057,13 +1057,13 @@ def test_malformed_stub_override_shadows_lower_precedence_stub(tmp_path: Path) -
     ("allowed", "outcome", "reason", "expected_exc"),
     [
         (
-            "re.PatternError, TypeError, ValueError, OverflowError, RecursionError",
+            "re.error, TypeError, ValueError, OverflowError, RecursionError",
             Outcome.INCONCLUSIVE,
             ReasonCode.UNHANDLED_RAISE,
             "IndexError",
         ),
         (
-            "re.PatternError, TypeError, ValueError, IndexError, OverflowError, RecursionError",
+            "re.error, TypeError, ValueError, IndexError, OverflowError, RecursionError",
             Outcome.VERIFIED,
             None,
             None,
@@ -1095,7 +1095,7 @@ def test_re_sub_stub_declares_unknown_group_index_error(
         (
             "re.match",
             "return re.match(pat, s) is not None",
-            "re.PatternError, TypeError, ValueError, RecursionError",
+            "re.error, TypeError, ValueError, RecursionError",
             "bool",
             Outcome.INCONCLUSIVE,
             ReasonCode.UNSUPPORTED_CONSTRUCT,
@@ -1103,7 +1103,7 @@ def test_re_sub_stub_declares_unknown_group_index_error(
         (
             "re.search",
             "return re.search(pat, s) is not None",
-            "re.PatternError, TypeError, ValueError, RecursionError",
+            "re.error, TypeError, ValueError, RecursionError",
             "bool",
             Outcome.INCONCLUSIVE,
             ReasonCode.UNSUPPORTED_CONSTRUCT,
@@ -1111,7 +1111,7 @@ def test_re_sub_stub_declares_unknown_group_index_error(
         (
             "re.sub",
             'return re.sub(pat, "x", s)',
-            "re.PatternError, TypeError, ValueError, IndexError, RecursionError",
+            "re.error, TypeError, ValueError, IndexError, RecursionError",
             "str",
             Outcome.VERIFIED,
             None,
@@ -1163,7 +1163,7 @@ def test_re_stubs_declare_overflow_error_for_large_quantifiers(
         (
             "re.match",
             "return re.match(pat, s) is not None",
-            "re.PatternError, TypeError, ValueError, OverflowError",
+            "re.error, TypeError, ValueError, OverflowError",
             "bool",
             Outcome.INCONCLUSIVE,
             ReasonCode.UNSUPPORTED_CONSTRUCT,
@@ -1171,7 +1171,7 @@ def test_re_stubs_declare_overflow_error_for_large_quantifiers(
         (
             "re.search",
             "return re.search(pat, s) is not None",
-            "re.PatternError, TypeError, ValueError, OverflowError",
+            "re.error, TypeError, ValueError, OverflowError",
             "bool",
             Outcome.INCONCLUSIVE,
             ReasonCode.UNSUPPORTED_CONSTRUCT,
@@ -1179,7 +1179,7 @@ def test_re_stubs_declare_overflow_error_for_large_quantifiers(
         (
             "re.sub",
             'return re.sub(pat, "x", s)',
-            "re.PatternError, TypeError, ValueError, IndexError, OverflowError",
+            "re.error, TypeError, ValueError, IndexError, OverflowError",
             "str",
             Outcome.VERIFIED,
             None,
@@ -2045,7 +2045,7 @@ def f(s: str) -> str:
         (
             "re.match",
             "return re.match(pat, s) is not None",
-            "re.PatternError, TypeError, OverflowError, RecursionError",
+            "re.error, TypeError, OverflowError, RecursionError",
             "bool",
             Outcome.INCONCLUSIVE,
             ReasonCode.UNSUPPORTED_CONSTRUCT,
@@ -2053,7 +2053,7 @@ def f(s: str) -> str:
         (
             "re.search",
             "return re.search(pat, s) is not None",
-            "re.PatternError, TypeError, OverflowError, RecursionError",
+            "re.error, TypeError, OverflowError, RecursionError",
             "bool",
             Outcome.INCONCLUSIVE,
             ReasonCode.UNSUPPORTED_CONSTRUCT,
@@ -2061,7 +2061,7 @@ def f(s: str) -> str:
         (
             "re.sub",
             'return re.sub(pat, "x", s)',
-            "re.PatternError, TypeError, IndexError, OverflowError, RecursionError",
+            "re.error, TypeError, IndexError, OverflowError, RecursionError",
             "str",
             Outcome.VERIFIED,
             None,

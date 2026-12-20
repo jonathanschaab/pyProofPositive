@@ -2654,7 +2654,27 @@ def _encode_math_builtin(
         )
         return SymVal(typ=INT_T, val=r)
 
-    if len(node.args) != 1:
+    if canon == "math.log":
+        if len(node.args) == 2:
+            ctx.add_unsupported(
+                ReasonCode.UNSUPPORTED_CONSTRUCT,
+                f"2-argument `math.log(x, base)` is not modeled in SMT (`{ast.unparse(node)}`).",
+                node,
+                "Rewrite `math.log(x, base)` using 1-argument `math.log(x)` or handle exceptions explicitly.",
+            )
+            return None
+        if len(node.args) != 1:
+            if record_checks:
+                _record_type_error(
+                    ctx,
+                    path_cond,
+                    loc,
+                    "TypeError: `math.log` takes 1 or 2 arguments",
+                    branch_path,
+                    env,
+                )
+            return None
+    elif len(node.args) != 1:
         if record_checks:
             _record_type_error(
                 ctx, path_cond, loc, f"TypeError: `{canon}` takes exactly 1 argument", branch_path, env
@@ -3098,6 +3118,17 @@ def _encode_str_repr_call(
 
     is_const, cval = _const_scalar_for_str(arg_node)
     if is_const:
+        if type(cval) is int and abs(cval) >= _INT_STR_DIGITS_MIN_OVERFLOW:
+            return _encode_str_repr_symval(
+                canon,
+                SymVal(typ=INT_T, val=z3.IntVal(cval)),
+                loc,
+                env,
+                ctx,
+                path_cond,
+                branch_path,
+                record_checks,
+            )
         if type(cval) is float and record_checks:
             ctx.float_obligations.append(
                 FloatObligation(

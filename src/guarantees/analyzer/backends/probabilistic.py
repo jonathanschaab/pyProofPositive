@@ -996,6 +996,12 @@ def _stmts_may_raise_at_runtime(
                 return True
             if _expr_may_raise(node.value, ltypes, bound):
                 return True
+            val_t = _infer_expr_type_flow(node.value, mod, fn_sid, cfg, ltypes)
+            if not isinstance(
+                val_t,
+                (ListType, EmptyListType, TupleType, StrType, BytesType, SequenceType),
+            ):
+                return True
             for bound_expr in (node.slice.lower, node.slice.upper, node.slice.step):
                 if bound_expr is not None:
                     if _expr_may_raise(bound_expr, ltypes, bound):

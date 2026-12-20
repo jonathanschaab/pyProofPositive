@@ -1632,7 +1632,7 @@ def _stmts_alloc_impl(
             skip_call_ids=skip_call_ids,
         )
 
-    for stmt in stmts:
+    for stmt_idx, stmt in enumerate(stmts):
         if isinstance(stmt, (ast.Pass, ast.Global, ast.Nonlocal)):
             continue
         if isinstance(stmt, (ast.Break, ast.Continue)):
@@ -2211,6 +2211,23 @@ def _stmts_alloc_impl(
                     return None
                 tb_b, t_st, t_out_pc, t_term = tr
                 eb_b, e_st, e_out_pc, e_term = er
+                rem = stmts[stmt_idx + 1 :]
+                if t_term != e_term and rem:
+                    if t_term:
+                        rr = _sub(rem, e_st, e_out_pc)
+                        if rr is None:
+                            return None
+                        rem_b, rem_st, rem_pc, rem_term = rr
+                        up = up + z3.If(cond_b, tb_b.upper, eb_b.upper + rem_b.upper)
+                        lo = lo + z3.If(cond_b, tb_b.lower, eb_b.lower + rem_b.lower)
+                    else:
+                        rr = _sub(rem, t_st, t_out_pc)
+                        if rr is None:
+                            return None
+                        rem_b, rem_st, rem_pc, rem_term = rr
+                        up = up + z3.If(cond_b, tb_b.upper + rem_b.upper, eb_b.upper)
+                        lo = lo + z3.If(cond_b, tb_b.lower + rem_b.lower, eb_b.lower)
+                    return (_AllocBound(up, lo), rem_st, rem_pc, rem_term)
                 up = up + z3.If(cond_b, tb_b.upper, eb_b.upper)
                 lo = lo + z3.If(cond_b, tb_b.lower, eb_b.lower)
                 if t_term and e_term:
@@ -2228,6 +2245,26 @@ def _stmts_alloc_impl(
                     return None
                 tb_b, _, _, t_term = tr
                 eb_b, _, _, e_term = er
+                rem = stmts[stmt_idx + 1 :]
+                if t_term != e_term and rem:
+                    mv = collect_modified_vars(
+                        [stmt],
+                        alias_map=build_alias_map(cur.env, fn.node.body, include_syntactic=True),
+                        callee_mutates_arg=callee_mut,
+                    )
+                    cont_st = cur.copy()
+                    _havoc_mem_state(cont_st, mv)
+                    rr = _sub(rem, cont_st, cur_pc)
+                    if rr is None:
+                        return None
+                    rem_b, rem_st, rem_pc, rem_term = rr
+                    if t_term:
+                        up = up + _z3_max(tb_b.upper, eb_b.upper + rem_b.upper)
+                        lo = lo + _z3_min(tb_b.lower, eb_b.lower + rem_b.lower)
+                    else:
+                        up = up + _z3_max(tb_b.upper + rem_b.upper, eb_b.upper)
+                        lo = lo + _z3_min(tb_b.lower + rem_b.lower, eb_b.lower)
+                    return (_AllocBound(up, lo), rem_st, rem_pc, rem_term)
                 up = up + _z3_max(tb_b.upper, eb_b.upper)
                 lo = lo + (_z3_min(tb_b.lower, eb_b.lower) if stmt.orelse else zero)
                 if t_term and e_term:

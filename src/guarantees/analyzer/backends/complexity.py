@@ -14,6 +14,7 @@ from guarantees.analyzer.backends.smt_expr import (
     SymVal,
     conjoin,
     const_int,
+    encode_expr,
     flatten_optional_type,
     make_solver,
     require_z3,
@@ -4549,6 +4550,7 @@ def _infer_stmts_impl(
     pre_ctx: EncodeContext | None,
     param_syms: Mapping[str, SymVal] | None,
     pre: Any,
+    modified_vars: AbstractSet[str] = frozenset(),
 ) -> _StmtFlowResult | None:
     fn_sid = id(fn.node)
     alias_map = build_alias_map({}, fn.node.body, include_syntactic=True)
@@ -4558,6 +4560,9 @@ def _infer_stmts_impl(
     sizes = dict(cur_sizes)
     types = dict(cur_types)
     static_types = dict(cur_static_types)
+    cur_pre = pre
+    cur_unbounded = unbounded_vars
+    modified_names: set[str] = set(modified_vars)
 
     def _invalidate_aliases(rn: str) -> None:
         for al in _alias_peers(rn, alias_map, include_self=False):
@@ -4613,7 +4618,7 @@ def _infer_stmts_impl(
             skip_call_ids=skip_call_ids,
             scope_id=fn_sid,
             target_vars=target_vars,
-            unbounded_vars=unbounded_vars,
+            unbounded_vars=cur_unbounded,
             timeout_ms=min(timeout_ms, 2_000),
             bmc_depth=min(bmc_depth, 8),
             cfgs=cfgs,
@@ -4737,6 +4742,7 @@ def _infer_stmts_impl(
         s_in: dict[str, BigO | None],
         t_in: dict[str, str],
         st_in: dict[str, StaticType],
+        extra_modified: AbstractSet[str] = frozenset(),
     ) -> _StmtFlowResult | None:
         return _infer_stmts_impl(
             stmts=sub_stmts,
@@ -4756,10 +4762,11 @@ def _infer_stmts_impl(
             active=active,
             skip_call_ids=skip_call_ids,
             target_vars=target_vars,
-            unbounded_vars=unbounded_vars,
+            unbounded_vars=cur_unbounded,
             pre_ctx=pre_ctx,
             param_syms=param_syms,
-            pre=pre,
+            pre=cur_pre,
+            modified_vars=modified_names | extra_modified if extra_modified else modified_names,
         )
 
     for stmt in stmts:
@@ -4774,12 +4781,14 @@ def _infer_stmts_impl(
                     sizes[nm] = None
                     types.pop(nm, None)
                     static_types.pop(nm, None)
+                    modified_names.add(nm)
             continue
         if _TYPE_ALIAS_NODE is not None and isinstance(stmt, _TYPE_ALIAS_NODE):
             if isinstance(stmt.name, ast.Name):
                 sizes[stmt.name.id] = None
                 types.pop(stmt.name.id, None)
                 static_types.pop(stmt.name.id, None)
+                modified_names.add(stmt.name.id)
             continue
         if isinstance(stmt, ast.Expr):
             if isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str):
@@ -5430,6 +5439,35 @@ def _infer_stmts_impl(
                 static_types = {
                     k: v for k, v in br.static_types.items() if er.static_types.get(k) == v
                 }
+            if br.terminated != er.terminated:
+                cond_b = None
+                test_has_walrus = any(isinstance(n, ast.NamedExpr) for n in ast.walk(stmt.test))
+                if not test_has_walrus and pre_ctx is not None and param_syms is not None:
+                    test_mod = collect_modified_vars(
+                        [ast.Expr(value=stmt.test)],
+                        alias_map=alias_map,
+                        callee_mutates_arg=callee_mut,
+                    )
+                    clean_param_syms = {
+                        k: v for k, v in param_syms.items() if k not in modified_names and k not in test_mod
+                    }
+                    unsup_b = len(pre_ctx.unsupported)
+                    axioms_b = len(pre_ctx.axioms)
+                    tsv = encode_expr(stmt.test, clean_param_syms, pre_ctx, cur_pre, record_checks=False)
+                    ok = tsv is not None and len(pre_ctx.unsupported) == unsup_b
+                    del pre_ctx.unsupported[unsup_b:]
+                    if ok and tsv is not None:
+                        cond_b = truthy_bool(tsv)
+                    if cond_b is None:
+                        del pre_ctx.axioms[axioms_b:]
+                if cond_b is not None:
+                    z3 = require_z3()
+                    surv_pre = conjoin(cur_pre, z3.Not(cond_b) if br.terminated else cond_b)
+                    cur_pre = surv_pre
+                    assert pre_ctx is not None and param_syms is not None
+                    cur_unbounded = _compute_unbounded_params(param_syms, cur_pre, pre_ctx.axioms, timeout_ms)
+                else:
+                    cur_unbounded = frozenset()
         elif isinstance(stmt, ast.For):
             ic = _ec(stmt.iter)
             if ic is None:
@@ -5449,11 +5487,11 @@ def _infer_stmts_impl(
                 stmt.iter,
                 size_map,
                 sizes,
-                unbounded_vars,
+                cur_unbounded,
                 mod,
                 fn_sid,
                 param_syms=param_syms,
-                pre=pre,
+                pre=cur_pre,
                 pre_ctx=pre_ctx,
                 timeout_ms=timeout_ms,
             )
@@ -5511,10 +5549,11 @@ def _infer_stmts_impl(
                 skip_call_ids=skip_call_ids,
                 scope_id=fn_sid,
                 target_vars=target_vars,
-                unbounded_vars=unbounded_vars,
+                unbounded_vars=cur_unbounded,
                 cfgs=cfgs,
             )
-            br = _sub(stmt.body, dict(loop_sizes), dict(loop_types), dict(loop_st))
+            loop_mod = collect_modified_vars([stmt], alias_map=alias_map, callee_mutates_arg=callee_mut)
+            br = _sub(stmt.body, dict(loop_sizes), dict(loop_types), dict(loop_st), extra_modified=loop_mod)
             if tgt_c is None or br is None:
                 return None
             try:
@@ -5562,7 +5601,7 @@ def _infer_stmts_impl(
                 hints=hints,
                 cfg=cfg,
                 cfgs=cfgs,
-                unbounded_vars=unbounded_vars,
+                unbounded_vars=cur_unbounded,
             )
             if w_iters is None:
                 return None
@@ -5595,7 +5634,7 @@ def _infer_stmts_impl(
                 skip_call_ids=skip_call_ids,
                 scope_id=fn_sid,
                 target_vars=target_vars,
-                unbounded_vars=unbounded_vars,
+                unbounded_vars=cur_unbounded,
                 cfgs=cfgs,
             )
             _apply_named_exprs(
@@ -5604,7 +5643,8 @@ def _infer_stmts_impl(
                 target_types=loop_types,
                 target_st=loop_st,
             )
-            br = _sub(stmt.body, dict(loop_sizes), dict(loop_types), dict(loop_st))
+            w_mod = collect_modified_vars([stmt], alias_map=alias_map, callee_mutates_arg=callee_mut)
+            br = _sub(stmt.body, dict(loop_sizes), dict(loop_types), dict(loop_st), extra_modified=w_mod)
             if test_c is None or br is None:
                 return None
             try:
@@ -5729,7 +5769,7 @@ def _infer_stmts_impl(
                         skip_call_ids=skip_call_ids,
                         scope_id=fn_sid,
                         target_vars=target_vars,
-                        unbounded_vars=unbounded_vars,
+                        unbounded_vars=cur_unbounded,
                         cfgs=cfgs,
                     )
                     if gc is None:
@@ -5805,6 +5845,10 @@ def _infer_stmts_impl(
                 )
             )
             return None
+
+        modified_names.update(
+            collect_modified_vars([stmt], alias_map=alias_map, callee_mutates_arg=callee_mut)
+        )
 
     return _StmtFlowResult(CostBound(upper, lower), sizes, types, static_types, False)
 

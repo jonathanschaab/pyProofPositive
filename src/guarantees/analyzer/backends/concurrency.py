@@ -1624,7 +1624,10 @@ def check_thread_safe_all(
 
     # Step 5: Compute shared-state consistency (including unsynchronized peer writers & accurate witnesses).
     inconsistent_vars: dict[str, tuple[SharedAccess, ...]] = {}
+    dynamic_writer_vars: dict[str, tuple[SharedAccess, ...]] = {}
     for var_name, acc_list in var_accesses.items():
+        if any(a.under_dynamic_lock for a in acc_list) and any(a.is_write for a in acc_list):
+            dynamic_writer_vars[var_name] = tuple(a for a in acc_list if a.under_dynamic_lock)
         concrete = [a for a in acc_list if not a.under_dynamic_lock]
         if not concrete or not any(a.is_write for a in concrete):
             continue
@@ -1838,6 +1841,52 @@ def check_thread_safe_all(
                         message=f"Lock expression `{expr_txt}` could not be proven a static threading mutex.",
                         location=loc,
                         suggestion="Use a module-level or `self.<lock>` `threading.Lock` or `threading.RLock` directly in `with lock:`.",
+                    ),
+                ),
+            )
+            continue
+
+        peer_dyn = next(
+            (
+                (v, dyn_accs)
+                for v, dyn_accs in dynamic_writer_vars.items()
+                if any(a.var_name == v for a in data.accesses)
+            ),
+            None,
+        )
+        if peer_dyn is not None:
+            v, dyn_accs = peer_dyn
+            peer_acc = next((a for a in dyn_accs if a.is_write), dyn_accs[0])
+            own_loc = next(
+                (a.location for a in data.accesses if a.var_name == v),
+                peer_acc.location,
+            )
+            results[key] = CheckResult(
+                function=fn.name,
+                qualname=fn.qualname,
+                guarantee="thread_safe",
+                outcome=Outcome.INCONCLUSIVE,
+                proof_basis=ProofBasis.UNPROVEN_SUBSET,
+                reason_code=ReasonCode.DYNAMIC_LOCK,
+                message=(
+                    f"Cannot verify @thread_safe: shared state `{v}` is accessed under a "
+                    f"dynamic lock in peer `{peer_acc.func_qualname}` "
+                    f"(line {peer_acc.location.line})."
+                ),
+                location=own_loc,
+                hints=(
+                    Hint(
+                        code=ReasonCode.DYNAMIC_LOCK,
+                        message=(
+                            f"Peer access to shared state `{v}` in `{peer_acc.func_qualname}` "
+                            f"(line {peer_acc.location.line}) uses a lock that could not be "
+                            f"statically resolved."
+                        ),
+                        location=peer_acc.location,
+                        suggestion=(
+                            "Guard all accesses to shared state with the same statically "
+                            "resolved `threading.Lock` or `threading.RLock`."
+                        ),
                     ),
                 ),
             )
@@ -3937,9 +3986,15 @@ def _analyze_fn_concurrency(
                         else:
                             with_dyn.add(ins.with_id)
                     if ins.optional_var is not None:
+                        # threading.Lock/RLock.__enter__() returns bool (True), not the lock object.
+                        as_rhs: ast.expr = (
+                            ast.Constant(value=True)
+                            if (not ins.is_async and lks and _DYNAMIC_SENTINEL not in lks)
+                            else ins.context_expr
+                        )
                         _record_unpack_target(
                             ins.optional_var,
-                            ins.context_expr,
+                            as_rhs,
                             min_d,
                             max_d,
                             lock_al,

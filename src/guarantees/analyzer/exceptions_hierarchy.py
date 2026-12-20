@@ -9,7 +9,7 @@ _EXCEPTION_ALIASES: dict[str, str] = {
     "IOError": "OSError",
     "EnvironmentError": "OSError",
     "WindowsError": "OSError",
-    "re.error": "re.PatternError",
+    "re.PatternError": "re.error",
     "socket.error": "OSError",
     "socket.timeout": "TimeoutError",
 }
@@ -87,7 +87,7 @@ _EXCEPTION_PARENTS: dict[str, tuple[str, ...]] = {
     "ResourceWarning": ("Warning",),
     "UnicodeWarning": ("Warning",),
     # Common stdlib exceptions referenced by bundled stubs
-    "re.PatternError": ("Exception",),
+    "re.error": ("Exception",),
     "json.JSONDecodeError": ("ValueError",),
     "sqlite3.Error": ("Exception",),
     "sqlite3.DatabaseError": ("sqlite3.Error",),
