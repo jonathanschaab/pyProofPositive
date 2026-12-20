@@ -1,6 +1,7 @@
 """Bundled guarantees stubs for math."""
 
 @pure
+@non_blocking
 @terminates
 @requires(lambda x: x >= 0)
 @no_raise(allowed=(ValueError, OverflowError, TypeError))
@@ -9,24 +10,28 @@
 def sqrt(x: float, /) -> float: ...
 
 @pure
+@non_blocking
 @terminates
 @no_raise(allowed=(ValueError, OverflowError, TypeError))
 @complexity(O("1"))
 def floor(x: float, /) -> int: ...
 
 @pure
+@non_blocking
 @terminates
 @no_raise(allowed=(ValueError, OverflowError, TypeError))
 @complexity(O("1"))
 def ceil(x: float, /) -> int: ...
 
 @pure
+@non_blocking
 @terminates
 @no_raise(allowed=(OverflowError, TypeError))
 @complexity(O("1"))
 def fabs(x: float, /) -> float: ...
 
 @pure
+@non_blocking
 @terminates
 @requires(lambda x: x > 0)
 @no_raise(allowed=(ValueError, ZeroDivisionError, OverflowError, TypeError))
@@ -34,6 +39,7 @@ def fabs(x: float, /) -> float: ...
 def log(x: float, /) -> float: ...
 
 @pure
+@non_blocking
 @terminates
 @requires(lambda x: x > 0)
 @no_raise(allowed=(ValueError, OverflowError, TypeError))
@@ -41,36 +47,42 @@ def log(x: float, /) -> float: ...
 def log2(x: float, /) -> float: ...
 
 @pure
+@non_blocking
 @terminates
 @no_raise(allowed=(OverflowError, TypeError))
 @complexity(O("1"))
 def isnan(x: float, /) -> bool: ...
 
 @pure
+@non_blocking
 @terminates
 @no_raise(allowed=(OverflowError, TypeError))
 @complexity(O("1"))
 def isinf(x: float, /) -> bool: ...
 
 @pure
+@non_blocking
 @terminates
 @no_raise(allowed=(OverflowError, TypeError))
 @complexity(O("1"))
 def isfinite(x: float, /) -> bool: ...
 
 @pure
+@non_blocking
 @terminates
 @no_raise(allowed=(ValueError, OverflowError, TypeError))
 @complexity(O("1"))
 def sin(x: float, /) -> float: ...
 
 @pure
+@non_blocking
 @terminates
 @no_raise(allowed=(ValueError, OverflowError, TypeError))
 @complexity(O("1"))
 def cos(x: float, /) -> float: ...
 
 @pure
+@non_blocking
 @terminates
 @no_raise(allowed=(OverflowError, TypeError))
 @complexity(O("1"))

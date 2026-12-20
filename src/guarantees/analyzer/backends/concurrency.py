@@ -318,6 +318,383 @@ def _is_known_immutable_type(raw_type: str | None) -> bool:
     return base in _IMMUTABLE_PRIMITIVE_TYPES
 
 
+_IMMUTABLE_RETURNING_BUILTINS: frozenset[str] = frozenset(
+    {
+        "builtins.len",
+        "builtins.int",
+        "builtins.float",
+        "builtins.bool",
+        "builtins.str",
+        "builtins.bytes",
+        "builtins.tuple",
+        "builtins.frozenset",
+    }
+)
+
+
+def _is_literal_immutable_expr(expr: ast.AST) -> bool:
+    """Return True for literal or pure-operator expressions that yield immutable values."""
+    if isinstance(expr, ast.Constant):
+        return True
+    if isinstance(expr, ast.UnaryOp) and isinstance(
+        expr.op, (ast.UAdd, ast.USub, ast.Invert, ast.Not)
+    ):
+        return _is_literal_immutable_expr(expr.operand)
+    if isinstance(expr, ast.Tuple):
+        return all(_is_literal_immutable_expr(e) for e in expr.elts)
+    if isinstance(expr, ast.BinOp):
+        return _is_literal_immutable_expr(expr.left) and _is_literal_immutable_expr(expr.right)
+    return False
+
+
+_IMMUTABLE_BINOPS = (
+    ast.Add,
+    ast.Sub,
+    ast.Mult,
+    ast.Div,
+    ast.FloorDiv,
+    ast.Mod,
+    ast.Pow,
+    ast.LShift,
+    ast.RShift,
+    ast.BitOr,
+    ast.BitXor,
+    ast.BitAnd,
+)
+
+_IMMUTABLE_BUILTIN_SHORT_NAMES: frozenset[str] = frozenset(
+    name.removeprefix("builtins.") for name in _IMMUTABLE_RETURNING_BUILTINS
+)
+
+
+def _is_immutable_rebind_expr(
+    expr: ast.AST,
+    self_name: str,
+    known_imm_names: frozenset[str] = frozenset(),
+) -> bool:
+    """Return True when a rebind of ``self_name`` preserves an immutable value."""
+    if isinstance(expr, ast.Name):
+        return expr.id == self_name or expr.id in known_imm_names
+    if isinstance(expr, ast.Constant):
+        return True
+    if isinstance(expr, ast.UnaryOp) and isinstance(
+        expr.op, (ast.UAdd, ast.USub, ast.Invert, ast.Not)
+    ):
+        return _is_immutable_rebind_expr(expr.operand, self_name, known_imm_names)
+    if isinstance(expr, ast.Tuple):
+        return all(_is_immutable_rebind_expr(e, self_name, known_imm_names) for e in expr.elts)
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, _IMMUTABLE_BINOPS):
+        return _is_immutable_rebind_expr(
+            expr.left, self_name, known_imm_names
+        ) and _is_immutable_rebind_expr(expr.right, self_name, known_imm_names)
+    if isinstance(expr, ast.Compare):
+        return True
+    if isinstance(expr, ast.BoolOp):
+        return all(_is_immutable_rebind_expr(v, self_name, known_imm_names) for v in expr.values)
+    if isinstance(expr, ast.IfExp):
+        return _is_immutable_rebind_expr(
+            expr.body, self_name, known_imm_names
+        ) and _is_immutable_rebind_expr(expr.orelse, self_name, known_imm_names)
+    if (
+        isinstance(expr, ast.Call)
+        and isinstance(expr.func, ast.Name)
+        and expr.func.id in _IMMUTABLE_BUILTIN_SHORT_NAMES
+    ):
+        return True
+    return False
+
+
+def _collect_local_immutable_names(fn_node: ast.FunctionDef | ast.AsyncFunctionDef) -> frozenset[str]:
+    """Compute local variable and parameter names in ``fn_node`` proven to hold immutable values."""
+    param_imm: set[str] = set()
+    param_all: set[str] = set()
+    all_args = [
+        *fn_node.args.posonlyargs,
+        *fn_node.args.args,
+        *fn_node.args.kwonlyargs,
+    ]
+    for arg in all_args:
+        param_all.add(arg.arg)
+        if arg.annotation is not None and _is_known_immutable_type(ast.unparse(arg.annotation)):
+            param_imm.add(arg.arg)
+
+    shadowed_builtins: set[str] = param_all & _IMMUTABLE_BUILTIN_SHORT_NAMES
+    bindings: dict[str, list[ast.expr | tuple[str, ...]]] = {}
+    declared_nonlocal_or_global: set[str] = set()
+
+    def _add_binding(name: str, val: ast.expr | tuple[str, ...]) -> None:
+        bindings.setdefault(name, []).append(val)
+        if name in _IMMUTABLE_BUILTIN_SHORT_NAMES:
+            shadowed_builtins.add(name)
+
+    def _walk_body(nodes: Sequence[ast.stmt]) -> None:
+        for stmt in nodes:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                _add_binding(stmt.name, ("unknown",))
+                continue
+            if isinstance(stmt, (ast.Global, ast.Nonlocal)):
+                declared_nonlocal_or_global.update(stmt.names)
+                continue
+            if isinstance(stmt, ast.Assign):
+                if len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+                    _add_binding(stmt.targets[0].id, stmt.value)
+                else:
+                    for t in stmt.targets:
+                        for tname, _ in collect_target_names(t):
+                            _add_binding(tname, ("unknown",))
+                continue
+            if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+                if stmt.value is not None:
+                    _add_binding(stmt.target.id, stmt.value)
+                elif not _is_known_immutable_type(ast.unparse(stmt.annotation)):
+                    _add_binding(stmt.target.id, ("unknown",))
+                continue
+            if isinstance(stmt, ast.AugAssign) and isinstance(stmt.target, ast.Name):
+                if isinstance(stmt.op, _IMMUTABLE_BINOPS):
+                    _add_binding(stmt.target.id, stmt.value)
+                else:
+                    _add_binding(stmt.target.id, ("unknown",))
+                continue
+            if isinstance(stmt, (ast.For, ast.AsyncFor)):
+                is_range = (
+                    isinstance(stmt.iter, ast.Call)
+                    and isinstance(stmt.iter.func, ast.Name)
+                    and stmt.iter.func.id == "range"
+                )
+                if is_range and isinstance(stmt.target, ast.Name):
+                    _add_binding(stmt.target.id, ast.Constant(value=0))
+                else:
+                    for tname, _ in collect_target_names(stmt.target):
+                        _add_binding(tname, ("unknown",))
+                _walk_body(stmt.body)
+                _walk_body(stmt.orelse)
+                continue
+            if isinstance(stmt, ast.If):
+                _walk_body(stmt.body)
+                _walk_body(stmt.orelse)
+                continue
+            if isinstance(stmt, ast.While):
+                _walk_body(stmt.body)
+                _walk_body(stmt.orelse)
+                continue
+            if isinstance(stmt, (ast.With, ast.AsyncWith)):
+                for item in stmt.items:
+                    if item.optional_vars is not None:
+                        for tname, _ in collect_target_names(item.optional_vars):
+                            _add_binding(tname, ("unknown",))
+                _walk_body(stmt.body)
+                continue
+            if isinstance(stmt, ast.Try):
+                _walk_body(stmt.body)
+                for h in stmt.handlers:
+                    if h.name is not None:
+                        _add_binding(h.name, ("unknown",))
+                    _walk_body(h.body)
+                _walk_body(stmt.orelse)
+                _walk_body(stmt.finalbody)
+                continue
+            if isinstance(stmt, ast.Match):
+                for case in stmt.cases:
+                    _walk_body(case.body)
+                continue
+            if hasattr(ast, "TryStar") and isinstance(stmt, ast.TryStar):
+                _walk_body(stmt.body)
+                for h in stmt.handlers:
+                    if h.name is not None:
+                        _add_binding(h.name, ("unknown",))
+                    _walk_body(h.body)
+                _walk_body(stmt.orelse)
+                _walk_body(stmt.finalbody)
+
+    _walk_body(fn_node.body)
+
+    def _entry_is_imm(
+        entry: ast.expr | tuple[str, ...], self_name: str, cur_imm: frozenset[str]
+    ) -> bool:
+        if isinstance(entry, tuple):
+            return False
+        if (
+            isinstance(entry, ast.Call)
+            and isinstance(entry.func, ast.Name)
+            and entry.func.id in shadowed_builtins
+        ):
+            return False
+        return _is_immutable_rebind_expr(entry, self_name, cur_imm)
+
+    known: set[str] = set(param_imm - set(bindings.keys()))
+    # Include annotated params only if all in-body rebinds also preserve immutability.
+    candidates: set[str] = (param_imm | set(bindings.keys())) - declared_nonlocal_or_global
+    # Any unannotated parameter cannot be proven immutable even if locally overwritten later.
+    candidates -= param_all - param_imm
+    changed = True
+    while changed:
+        changed = False
+        frozen = frozenset(known)
+        for name in candidates - known:
+            bs = bindings.get(name, [])
+            if not bs:
+                continue
+            has_base = any(
+                not isinstance(b, ast.Name) or b.id != name for b in bs
+            ) or name in param_imm
+            if has_base and all(_entry_is_imm(b, name, frozen) for b in bs):
+                known.add(name)
+                changed = True
+    return frozenset(known)
+
+
+def _is_global_init_immutable(name: str, mod: ParsedModule) -> bool:
+    """Return True when module-level binding ``name`` is initialized to (and only rebound as) an immutable value."""
+    if mod.tree is None:
+        return False
+    saw_assign = False
+    for stmt in mod.tree.body:
+        if isinstance(stmt, ast.Assign):
+            hits = False
+            for t in stmt.targets:
+                if isinstance(t, ast.Name) and t.id == name:
+                    hits = True
+                elif any(tname == name for tname, _ in collect_target_names(t)):
+                    return False
+            if hits:
+                saw_assign = True
+                if not _is_literal_immutable_expr(stmt.value):
+                    return False
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.target.id == name:
+            saw_assign = True
+            if stmt.value is not None:
+                if not _is_literal_immutable_expr(stmt.value):
+                    return False
+            elif not _is_known_immutable_type(ast.unparse(stmt.annotation)):
+                return False
+        elif isinstance(stmt, ast.AugAssign) and isinstance(stmt.target, ast.Name) and stmt.target.id == name:
+            if not _is_literal_immutable_expr(stmt.value):
+                return False
+        elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and stmt.name == name:
+            return False
+    if not saw_assign:
+        return False
+    for node in ast.walk(mod.tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        declares_global = any(
+            isinstance(sub, ast.Global) and name in sub.names for sub in ast.walk(node)
+        )
+        if not declares_global:
+            continue
+        local_imm = _collect_local_immutable_names(node)
+        for sub in ast.walk(node):
+            if isinstance(sub, ast.Assign):
+                if any(tname == name for t in sub.targets for tname, _ in collect_target_names(t)):
+                    if not (
+                        len(sub.targets) == 1
+                        and isinstance(sub.targets[0], ast.Name)
+                        and _is_immutable_rebind_expr(sub.value, name, local_imm)
+                    ):
+                        return False
+            elif isinstance(sub, ast.AnnAssign) and isinstance(sub.target, ast.Name) and sub.target.id == name:
+                if sub.value is not None and not _is_immutable_rebind_expr(sub.value, name, local_imm):
+                    return False
+            elif isinstance(sub, ast.AugAssign) and isinstance(sub.target, ast.Name) and sub.target.id == name:
+                if not isinstance(sub.op, _IMMUTABLE_BINOPS) or not _is_immutable_rebind_expr(
+                    sub.value, name, local_imm
+                ):
+                    return False
+    return True
+
+
+def _find_class_def(body: Sequence[ast.stmt], qual_name: str) -> ast.ClassDef | None:
+    parts = qual_name.split(".")
+    cur_body = body
+    found: ast.ClassDef | None = None
+    for part in parts:
+        found = next(
+            (s for s in cur_body if isinstance(s, ast.ClassDef) and s.name == part),
+            None,
+        )
+        if found is None:
+            return None
+        cur_body = found.body
+    return found
+
+
+def _is_class_attr_immutable(
+    cls_pair: tuple[str, str],
+    attr: str,
+    mutex_index: _WorkspaceMutexIndex,
+) -> bool:
+    """Return True when class/instance attribute ``attr`` is annotated immutable or only assigned immutable values."""
+    cmod = mutex_index.modules_by_name.get(cls_pair[0])
+    if cmod is None or cmod.tree is None:
+        return False
+    cls_node = _find_class_def(cmod.tree.body, cls_pair[1])
+    if cls_node is None:
+        return False
+    saw_evidence = False
+    for member in cls_node.body:
+        if isinstance(member, ast.AnnAssign) and isinstance(member.target, ast.Name) and member.target.id == attr:
+            if _is_known_immutable_type(ast.unparse(member.annotation)):
+                saw_evidence = True
+            elif member.value is None:
+                return False
+            if member.value is not None:
+                if not _is_literal_immutable_expr(member.value):
+                    return False
+                saw_evidence = True
+        elif isinstance(member, ast.Assign):
+            for t in member.targets:
+                if isinstance(t, ast.Name) and t.id == attr:
+                    if not _is_literal_immutable_expr(member.value):
+                        return False
+                    saw_evidence = True
+                elif any(tname == attr for tname, _ in collect_target_names(t)):
+                    return False
+        elif isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            local_imm = _collect_local_immutable_names(member)
+            for sub in ast.walk(member):
+                if isinstance(sub, ast.Assign):
+                    for t in sub.targets:
+                        if isinstance(t, ast.Attribute) and t.attr == attr:
+                            if not _is_immutable_rebind_expr(sub.value, "", local_imm):
+                                # Allow `self.attr = self.attr + x` / `other.attr = other.attr + x`
+                                recv_id = t.value.id if isinstance(t.value, ast.Name) else None
+                                if not (
+                                    recv_id is not None
+                                    and isinstance(sub.value, ast.BinOp)
+                                    and isinstance(sub.value.op, _IMMUTABLE_BINOPS)
+                                    and (
+                                        (
+                                            isinstance(sub.value.left, ast.Attribute)
+                                            and sub.value.left.attr == attr
+                                            and _is_immutable_rebind_expr(sub.value.right, "", local_imm)
+                                        )
+                                        or (
+                                            isinstance(sub.value.right, ast.Attribute)
+                                            and sub.value.right.attr == attr
+                                            and _is_immutable_rebind_expr(sub.value.left, "", local_imm)
+                                        )
+                                    )
+                                ):
+                                    return False
+                            saw_evidence = True
+                elif isinstance(sub, ast.AnnAssign) and isinstance(sub.target, ast.Attribute) and sub.target.attr == attr:
+                    if _is_known_immutable_type(ast.unparse(sub.annotation)):
+                        saw_evidence = True
+                    elif sub.value is None:
+                        return False
+                    if sub.value is not None:
+                        if not _is_immutable_rebind_expr(sub.value, "", local_imm):
+                            return False
+                        saw_evidence = True
+                elif isinstance(sub, ast.AugAssign) and isinstance(sub.target, ast.Attribute) and sub.target.attr == attr:
+                    if not isinstance(sub.op, _IMMUTABLE_BINOPS) or not _is_immutable_rebind_expr(
+                        sub.value, "", local_imm
+                    ):
+                        return False
+                    saw_evidence = True
+    return saw_evidence
+
+
 def _format_lock_label(lock_id: str) -> str:
     parts = _instance_lock_parts(lock_id)
     if parts is not None and parts[1].startswith("<caller:") and parts[1].endswith(">"):
@@ -1634,6 +2011,78 @@ def _analyze_fn_concurrency(
                 return (f"{cls_fq}.{attr}", (cls_fq, root))
         return None
 
+    global_imm_cache: dict[str, bool] = {}
+    class_attr_imm_cache: dict[tuple[str, str, str], bool] = {}
+
+    def _is_expr_known_immutable(expr: ast.AST, scope_obj: ModuleScope, scope_id: int) -> bool:
+        if isinstance(expr, ast.Constant):
+            return True
+        if isinstance(expr, ast.Tuple):
+            return all(_is_expr_known_immutable(e, scope_obj, scope_id) for e in expr.elts)
+        if isinstance(expr, ast.Call):
+            cref = scope_obj.resolve_call(expr.func, scope_id)
+            return not cref.is_shadowed_builtin and cref.canonical in _IMMUTABLE_RETURNING_BUILTINS
+        if isinstance(expr, ast.UnaryOp):
+            if isinstance(expr.op, ast.Not):
+                return True
+            return _is_expr_known_immutable(expr.operand, scope_obj, scope_id)
+        if isinstance(expr, ast.Compare):
+            return True
+        if isinstance(expr, ast.BoolOp):
+            return all(_is_expr_known_immutable(v, scope_obj, scope_id) for v in expr.values)
+        if isinstance(expr, ast.BinOp):
+            return _is_expr_known_immutable(
+                expr.left, scope_obj, scope_id
+            ) and _is_expr_known_immutable(expr.right, scope_obj, scope_id)
+        if isinstance(expr, ast.IfExp):
+            return _is_expr_known_immutable(
+                expr.body, scope_obj, scope_id
+            ) and _is_expr_known_immutable(expr.orelse, scope_obj, scope_id)
+        if isinstance(expr, ast.NamedExpr):
+            return _is_expr_known_immutable(expr.value, scope_obj, scope_id)
+        if isinstance(expr, ast.Attribute):
+            cls_pair: tuple[str, str] | None = None
+            attr_name = expr.attr
+            if isinstance(expr.value, ast.Name):
+                root = expr.value.id
+                if root == "self" and fn.has_implicit_receiver() and fn.enclosing_class is not None:
+                    cls_pair = (mod.module_name, fn.enclosing_class)
+                else:
+                    nref = scope_obj.resolve_name(root, scope_id)
+                    raw_t = scope_obj._lookup_receiver_type(root, nref, scope_id)
+                    cls_pair = _normalize_class_type(raw_t, scope_obj, scope_id, mod.module_name)
+                    if (
+                        cls_pair is None
+                        and nref.kind == "param"
+                        and fn.has_implicit_receiver()
+                        and fn.enclosing_class is not None
+                        and raw_t is None
+                    ):
+                        cls_pair = (mod.module_name, fn.enclosing_class)
+            if cls_pair is not None:
+                ckey = (cls_pair[0], cls_pair[1], attr_name)
+                cached_a = class_attr_imm_cache.get(ckey)
+                if cached_a is None:
+                    cached_a = _is_class_attr_immutable(cls_pair, attr_name, mutex_index)
+                    class_attr_imm_cache[ckey] = cached_a
+                return cached_a
+            return False
+        if isinstance(expr, ast.Name):
+            if expr.id in scope_obj.immutable_constants:
+                return True
+            nref = scope_obj.resolve_name(expr.id, scope_id)
+            raw_t = scope_obj._lookup_receiver_type(expr.id, nref, scope_id)
+            if _is_known_immutable_type(raw_t):
+                return True
+            if nref.kind == "global" and raw_t is None:
+                cached = global_imm_cache.get(expr.id)
+                if cached is None:
+                    cached = _is_global_init_immutable(expr.id, mod)
+                    global_imm_cache[expr.id] = cached
+                return cached
+            return False
+        return False
+
     def _expr_shared_origins(
         expr: ast.AST, shared_aliases: Mapping[str, frozenset[str]], scope_id: int
     ) -> frozenset[str]:
@@ -1706,7 +2155,7 @@ def _analyze_fn_concurrency(
                     else:
                         lock_al.pop(name, None)
                     new_sh = _expr_shared_origins(rhs_expr, shared_al, scope_id)
-                    if new_sh:
+                    if new_sh and not _is_expr_known_immutable(rhs_expr, scope, scope_id):
                         shared_al[name] = new_sh
                     else:
                         shared_al.pop(name, None)
@@ -1834,14 +2283,14 @@ def _analyze_fn_concurrency(
                 else:
                     lock_al.pop(name, None)
                 ns = _expr_shared_origins(rhs_expr, shared_al, scope_id)
-                if ns:
+                if ns and not _is_expr_known_immutable(rhs_expr, scope, scope_id):
                     shared_al[name] = ns
                 else:
                     shared_al.pop(name, None)
             elif rhs_expr is not None and is_element_bind:
                 lock_al.pop(name, None)
                 ns = _expr_shared_origins(rhs_expr, shared_al, scope_id)
-                if ns:
+                if ns and not _is_expr_known_immutable(rhs_expr, scope, scope_id):
                     shared_al[name] = ns
                 else:
                     shared_al.pop(name, None)
@@ -1925,9 +2374,11 @@ def _analyze_fn_concurrency(
             return False
         if isinstance(expr, ast.Name):
             if isinstance(expr.ctx, ast.Load) and not is_call_target:
-                # Only record a direct read when `expr.id` is itself a shared global/nonlocal/import,
-                # not a local snapshot binding (e.g. `val = counter` or synthetic `__ret_0`).
-                if expr.id not in shared_al:
+                if expr.id in shared_al:
+                    if not expr.id.startswith("__ret_"):
+                        for sh in sorted(shared_al[expr.id]):
+                            _record_access(sh, must, _loc(expr), is_write=False, under_dyn=under_dyn)
+                else:
                     for sh in sorted(_shared_targets_of_name(expr.id, {}, scope_id)):
                         _record_access(sh, must, _loc(expr), is_write=False, under_dyn=under_dyn)
             return False
@@ -2639,7 +3090,7 @@ def _analyze_fn_concurrency(
                         if nl:
                             lock_al[ins.target.name] = nl
                         ns = _expr_shared_origins(ins.expr, shared_al, sid)
-                        if ns:
+                        if ns and not _is_expr_known_immutable(ins.expr, scope, sid):
                             shared_al[ins.target.name] = ns
                     continue
                 if isinstance(ins, UnpackAssignInstr):
@@ -2792,7 +3243,7 @@ def _analyze_fn_concurrency(
                             c_la[bv.name] = subj_lks
                         else:
                             c_la.pop(bv.name, None)
-                        if subj_sh:
+                        if subj_sh and not _is_expr_known_immutable(ins.subject, scope, sid):
                             c_sa[bv.name] = subj_sh
                         else:
                             c_sa.pop(bv.name, None)

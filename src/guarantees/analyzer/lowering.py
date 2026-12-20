@@ -1472,11 +1472,12 @@ class _SSABuilder:
                 iter_args = pos_args
                 bad_kw = has_kw_unpack or (bool(node.keywords) and not spec.accepts_entry_kwargs)
                 bad_dict_arity = canon in ("dict.update", "builtins.dict.update") and len(iter_args) > 1
+                arg_bound = spec.bound.format_inner()
                 if spec.size_source == "self_plus_all_args" and recv is not None:
-                    _emit_tick("n", recv)
+                    _emit_tick(arg_bound, recv)
                 for arg in iter_args:
                     is_star = isinstance(arg, ast.Starred)
-                    _emit_tick("unknown" if is_star else "n", None if is_star else arg, is_unknown=is_star)
+                    _emit_tick("unknown" if is_star else arg_bound, None if is_star else arg, is_unknown=is_star)
                 if bad_kw or bad_dict_arity or (spec.size_source == "self_plus_all_args" and recv is None):
                     _emit_tick("unknown", is_unknown=True)
                 elif spec.size_source == "all_args" and not iter_args:

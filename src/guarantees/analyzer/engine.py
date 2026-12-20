@@ -144,6 +144,20 @@ _RELATIONAL_CALLEE_DEPS: frozenset[GuaranteeKind] = _SMT_CALLEE_DEPS | frozenset
     }
 )
 
+_SMT_SUMMARIZING_CALLER_KINDS: frozenset[GuaranteeKind] = frozenset(
+    {
+        GuaranteeKind.REQUIRES,
+        GuaranteeKind.ENSURES,
+        GuaranteeKind.RETURNS,
+        GuaranteeKind.NO_RAISE,
+        GuaranteeKind.NO_NAN_OR_INF,
+        GuaranteeKind.IDEMPOTENT,
+        GuaranteeKind.MONOTONIC,
+        GuaranteeKind.ANTI_MONOTONIC,
+        GuaranteeKind.ROUNDTRIP,
+    }
+)
+
 # Data-driven assume-guarantee contract dependency table:
 # maps each caller GuaranteeKind to the set of callee GuaranteeKinds whose
 # declared contracts Stage 4 backends may assume when verifying the caller.
@@ -785,12 +799,33 @@ def _collect_relied_upon_callees(
     return tuple(ordered)
 
 
+def _build_scc_map(callgraph: CallGraph) -> dict[str, frozenset[str]]:
+    """Map each call-graph key to its strongly connected component (including deferred edges)."""
+    scc_of: dict[str, frozenset[str]] = {}
+    for comp in callgraph.tarjan_scc(include_deferred=True):
+        comp_set = frozenset(comp)
+        for member in comp:
+            scc_of[member] = comp_set
+    return scc_of
+
+
+def _in_same_recursive_scc(
+    caller_key: str,
+    callee_key: str,
+    scc_of: Mapping[str, frozenset[str]],
+    callgraph: CallGraph,
+) -> bool:
+    """Return True iff ``caller_key`` and ``callee_key`` belong to the same recursive cycle."""
+    return callee_key in scc_of.get(caller_key, ()) and callgraph.is_recursive(caller_key)
+
+
 def _plan_analysis_targets(
     valid_modules: list[ParsedModule],
     callgraph: CallGraph,
     cfg: AnalyzerConfig,
 ) -> _AnalysisPlan:
     """Compute requested checks and the transitive closure of relied-upon workspace callee checks."""
+    scc_of = _build_scc_map(callgraph)
     only_kind_set: frozenset[GuaranteeKind] | None = (
         frozenset(GuaranteeKind(name) for name in cfg.only_guarantees)
         if cfg.only_guarantees
@@ -887,6 +922,12 @@ def _plan_analysis_targets(
                 g.kind for g in callee_fn.guarantees if g.kind not in METADATA_ONLY_KINDS
             )
             matched = callee_declared & dep_kinds
+            if (
+                caller_kind in _SMT_SUMMARIZING_CALLER_KINDS
+                and GuaranteeKind.TERMINATES in callee_declared
+                and _in_same_recursive_scc(caller_key, callee_key, scc_of, callgraph)
+            ):
+                matched = matched | frozenset({GuaranteeKind.TERMINATES})
             if matched:
                 ck_set = needed_kinds.setdefault(callee_key, set())
                 for ck in matched:
@@ -955,6 +996,7 @@ def _downgrade_unverified_callee_contracts(
     callgraph: CallGraph,
 ) -> None:
     """Fixed-point assume-guarantee pass downgrading callers of unverified workspace callees."""
+    scc_of = _build_scc_map(callgraph)
     gk_failures: dict[str, _CalleeFailure] = dict(gatekeeper_failures)
     gk_changed = True
     while gk_changed:
@@ -1012,12 +1054,56 @@ def _downgrade_unverified_callee_contracts(
             for callee_key in callees:
                 if callee_key not in callgraph.functions:
                     continue
+                if (
+                    callee_key == caller_key
+                    and caller_kind not in _SMT_SUMMARIZING_CALLER_KINDS
+                ):
+                    continue
                 callee_fn, _ = callgraph.functions[callee_key]
 
                 gk_fail = gk_failures.get(callee_key)
                 if gk_fail is not None and callee_key != caller_key:
                     _record_failure(gk_fail)
                     continue
+
+                if caller_kind in _SMT_SUMMARIZING_CALLER_KINDS and _in_same_recursive_scc(
+                    caller_key, callee_key, scc_of, callgraph
+                ):
+                    term_specs = callee_fn.get_guarantees(GuaranteeKind.TERMINATES)
+                    if not term_specs:
+                        _record_failure(
+                            _CalleeFailure(
+                                callee_qualname=callee_fn.qualname,
+                                guarantee_label=GuaranteeKind.TERMINATES.value,
+                                outcome=Outcome.INCONCLUSIVE,
+                                reason_code=ReasonCode.UNVERIFIED_CALLEE_CONTRACT,
+                                location=callee_fn.location,
+                            )
+                        )
+                    else:
+                        term_results = by_key_kind.get((callee_key, GuaranteeKind.TERMINATES), ())
+                        if not term_results:
+                            _record_failure(
+                                _CalleeFailure(
+                                    callee_qualname=callee_fn.qualname,
+                                    guarantee_label=GuaranteeKind.TERMINATES.value,
+                                    outcome=Outcome.INCONCLUSIVE,
+                                    reason_code=ReasonCode.UNVERIFIED_CALLEE_CONTRACT,
+                                    location=term_specs[0].location,
+                                )
+                            )
+                        else:
+                            for tr in term_results:
+                                if tr.outcome is not Outcome.VERIFIED:
+                                    _record_failure(
+                                        _CalleeFailure(
+                                            callee_qualname=tr.qualname,
+                                            guarantee_label=tr.guarantee,
+                                            outcome=tr.outcome,
+                                            reason_code=tr.reason_code,
+                                            location=tr.location,
+                                        )
+                                    )
 
                 if not relied_kinds:
                     continue

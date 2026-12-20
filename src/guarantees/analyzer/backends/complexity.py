@@ -2665,6 +2665,39 @@ def infer_expr_complexity(
                     )
                     return None
 
+            if pspec.size_source == "all_args":
+                if node.keywords and not pspec.accepts_entry_kwargs:
+                    _note(
+                        ReasonCode.COMPLEXITY_UNPROVEN,
+                        f"Could not determine operand size for `{ast.unparse(node)}` on line {node.lineno}.",
+                        node,
+                        "Ensure the receiver or input argument derives from statically sized parameters.",
+                    )
+                    return None
+                short_canon = canon.removeprefix("builtins.")
+                is_iter_builtin = canon in _ITERABLE_ARG0_BUILTINS or short_canon in _ITERABLE_ARG0_BUILTINS
+                mapped = BigO.constant()
+                for arg in pos_args:
+                    s_arg = (
+                        iter_size_bigo(arg, size_map, var_sizes=cur_sizes, mod=mod, scope_id=cur_sid)
+                        if is_iter_builtin
+                        else expr_size_bigo(arg, size_map, var_sizes=cur_sizes, mod=mod, scope_id=cur_sid)
+                    )
+                    if s_arg is None:
+                        _note(
+                            ReasonCode.COMPLEXITY_UNPROVEN,
+                            f"Could not determine operand size for `{ast.unparse(node)}` on line {node.lineno}.",
+                            node,
+                            "Ensure the receiver or input argument derives from statically sized parameters.",
+                        )
+                        return None
+                    inst = _substitute_bigo(pspec.bound, {"n": s_arg})
+                    if inst is None:
+                        return None
+                    mapped = mapped.add(inst)
+                up = up.add(mapped)
+                return CostBound(up, lo)
+
             op_sz = _primitive_operand_size(
                 canon=canon,
                 spec=pspec,

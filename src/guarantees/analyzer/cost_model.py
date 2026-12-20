@@ -98,7 +98,7 @@ class PrimitiveCostSpec:
     - ``"const"``: constant independent of operand sizes
     - ``"self"``: method receiver (``recv.method(...)``)
     - ``"arg0"``: first positional argument (``fn(x, ...)``)
-    - ``"all_args"``: sum of all positional iterable arguments (``s.update(a, b, ...)``)
+    - ``"all_args"``: sum of ``bound`` instantiated over each positional argument size (e.g. ``s.difference_update(a, b, ...)``, ``math.gcd(a, b, ...)``)
     - ``"numeric_sum"``: ``O(n)`` on ``arg0`` only when ``start`` (default ``0``) and iterable elements are provably numeric (``int``/``float``/``bool``); sequence concatenation (e.g. ``sum(xs, [])``) is unmodeled
     - ``"arg0_or_const"``: ``O(1)`` for 2+ scalar args (``min(a, b)``), ``arg0`` for 1-arg iterable
     - ``"self_plus_arg0"``: sum of receiver and first arg sizes
@@ -479,7 +479,7 @@ PRIMITIVE_COST_SPECS: dict[str, PrimitiveCostSpec] = {
     "math.sin": PrimitiveCostSpec(O("1"), "const"),
     "math.cos": PrimitiveCostSpec(O("1"), "const"),
     "math.exp": PrimitiveCostSpec(O("1"), "const"),
-    "math.gcd": PrimitiveCostSpec(O("log n"), "arg0", arg0_optional=True),
+    "math.gcd": PrimitiveCostSpec(O("log n"), "all_args", arg0_optional=True),
     # random / re / time
     "random.random": PrimitiveCostSpec(O("1"), "const"),
     "random.randint": PrimitiveCostSpec(O("1"), "const"),

@@ -1,6 +1,7 @@
 """Bundled guarantees stubs for Python builtins and core container methods."""
 
 @pure
+@non_blocking
 @terminates
 @no_raise(allowed=(TypeError, OverflowError))
 @complexity(O("1"))
@@ -8,6 +9,7 @@
 def len(obj: object, /) -> int: ...
 
 @pure
+@non_blocking
 @terminates
 @no_raise(allowed=(TypeError,))
 @complexity(O("1"))
@@ -49,24 +51,28 @@ def any(iterable: object, /) -> bool: ...
 def sorted(iterable: object, /) -> list: ...
 
 @pure
+@non_blocking
 @terminates
 @no_raise(allowed=(ValueError, TypeError))
 @complexity(O("1"))
 def range(start_or_stop: int, stop: int | None = None, step: int = 1, /) -> object: ...
 
 @pure
+@non_blocking
 @terminates
 @no_raise(allowed=(TypeError,))
 @complexity(O("1"))
 def enumerate(iterable: object, start: int = 0) -> object: ...
 
 @pure
+@non_blocking
 @terminates
 @no_raise(allowed=(TypeError, ValueError))
 @complexity(O("1"))
 def zip(a: object, b: object) -> object: ...
 
 @pure
+@non_blocking
 @terminates
 @no_raise(allowed=(TypeError,))
 @complexity(O("1"))
@@ -85,6 +91,7 @@ def int(x: object = 0, /) -> int: ...
 def float(x: object = 0.0, /) -> float: ...
 
 @pure
+@non_blocking
 @terminates
 @no_raise
 @complexity(O("1"))
@@ -127,18 +134,21 @@ def set(iterable: object = (), /) -> set: ...
 def frozenset(iterable: object = (), /) -> frozenset: ...
 
 @pure
+@non_blocking
 @terminates
 @no_raise(allowed=(TypeError,))
 @complexity(O("1"))
 def isinstance(obj: object, cls: object, /) -> bool: ...
 
 @pure
+@non_blocking
 @terminates
 @no_raise(allowed=(TypeError,))
 @complexity(O("1"))
 def issubclass(cls: object, parent: object, /) -> bool: ...
 
 @pure
+@non_blocking
 @terminates
 @no_raise(allowed=(ValueError, OverflowError, TypeError))
 @complexity(O("1"))
@@ -150,18 +160,21 @@ def round(number: float, ndigits: int | None = None) -> object: ...
 def pow(base: object, exp: object, mod: object = None) -> object: ...
 
 @pure
+@non_blocking
 @terminates
 @no_raise(allowed=(ZeroDivisionError, OverflowError, TypeError))
 @complexity(O("1"))
 def divmod(a: int, b: int, /) -> tuple: ...
 
 @pure
+@non_blocking
 @terminates
 @no_raise(allowed=(TypeError,))
 @complexity(O("1"))
 def ord(c: str, /) -> int: ...
 
 @pure
+@non_blocking
 @terminates
 @no_raise(allowed=(ValueError, OverflowError, TypeError))
 @complexity(O("1"))
@@ -175,6 +188,7 @@ def chr(i: int, /) -> str: ...
 def repr(x: object, /) -> str: ...
 
 @pure
+@non_blocking
 @terminates
 @no_raise
 @complexity(O("1"))
@@ -306,24 +320,28 @@ class list:
 
 class dict:
     @pure
+    @non_blocking
     @terminates
     @no_raise(allowed=(TypeError,))
     @complexity(O("1"))
     def get(self, key: object, default: object = None, /) -> object: ...
 
     @pure
+    @non_blocking
     @terminates
     @no_raise
     @complexity(O("1"))
     def keys(self, /) -> object: ...
 
     @pure
+    @non_blocking
     @terminates
     @no_raise
     @complexity(O("1"))
     def values(self, /) -> object: ...
 
     @pure
+    @non_blocking
     @terminates
     @no_raise
     @complexity(O("1"))

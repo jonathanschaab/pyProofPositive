@@ -658,20 +658,25 @@ def _build_wrapper(
             arg_map, _ = _run_pre(args, kwargs)
 
             async def _agen() -> Any:
-                pending: GuaranteeViolationError | None = None
                 agen = orig(*args, **kwargs)
                 try:
-                    async for item in agen:
+                    while True:
+                        pending: GuaranteeViolationError | None = None
+                        try:
+                            item = await agen.__anext__()
+                        except StopAsyncIteration:
+                            return
+                        except GeneratorExit:
+                            raise
+                        except BaseException as exc:  # noqa: BLE001
+                            pending = _check_exc(exc, arg_map)
+                            if pending is None:
+                                raise
+                        if pending is not None:
+                            raise pending
                         yield item
-                except GeneratorExit:
+                finally:
                     await agen.aclose()
-                    raise
-                except BaseException as exc:  # noqa: BLE001
-                    pending = _check_exc(exc, arg_map)
-                    if pending is None:
-                        raise
-                if pending is not None:
-                    raise pending
 
             return _agen()
 

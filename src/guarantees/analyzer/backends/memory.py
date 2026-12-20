@@ -3793,7 +3793,11 @@ def _expr_alloc_bytes(
                 if canon in ("builtins.set", "builtins.frozenset"):
                     add_u = mem.set_header_bytes + cnt * (mem.set_entry_bytes + extra_elem)
                     return _AllocBound(tu + add_u, tl + mem.set_header_bytes)
-                add_u, add_l = _dict_table_z3_bounds(cnt + len(node.keywords), mem, z3)
+                add_u, _ = _dict_table_z3_bounds(cnt + len(node.keywords), mem, z3)
+                if node.keywords:
+                    _, add_l = _dict_table_z3_bounds(z3.IntVal(len(node.keywords)), mem, z3)
+                else:
+                    add_l = mem.dict_empty_bytes
                 return _AllocBound(tu + add_u, tl + add_l)
             return None
 

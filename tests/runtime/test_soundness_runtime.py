@@ -143,11 +143,106 @@ def test_no_raise_async_generator_aclose_runs_cleanup_without_violation() -> Non
     assert cleaned is True
 
 
+def test_no_raise_async_generator_task_cancel_at_yield_propagates_and_cleans_up() -> None:
+    cleaned = False
+    ready = asyncio.Event()
+
+    @no_raise()
+    async def agen():
+        nonlocal cleaned
+        try:
+            yield 1
+            yield 2
+        finally:
+            cleaned = True
+
+    wrapped = enforce_runtime(agen)
+
+    async def _run() -> None:
+        g = wrapped()
+
+        async def _consume() -> None:
+            try:
+                async for item in g:
+                    assert item == 1
+                    ready.set()
+                    await asyncio.sleep(10)
+            finally:
+                await g.aclose()
+
+        task = asyncio.create_task(_consume())
+        await ready.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(_run())
+    assert cleaned is True
+
+
+def test_no_raise_async_generator_athrow_cancelled_at_yield_propagates_and_cleans_up() -> None:
+    cleaned = False
+
+    @no_raise()
+    async def agen():
+        nonlocal cleaned
+        try:
+            yield 1
+            yield 2
+        finally:
+            cleaned = True
+
+    wrapped = enforce_runtime(agen)
+
+    async def _run() -> None:
+        g = wrapped()
+        assert await g.__anext__() == 1
+        with pytest.raises(asyncio.CancelledError):
+            await g.athrow(asyncio.CancelledError("cancelled"))
+
+    asyncio.run(_run())
+    assert cleaned is True
+
+
+def test_no_raise_async_generator_break_and_aclose_runs_cleanup() -> None:
+    cleaned = False
+
+    @no_raise()
+    async def agen():
+        nonlocal cleaned
+        try:
+            yield 1
+            yield 2
+            yield 3
+        finally:
+            cleaned = True
+
+    wrapped = enforce_runtime(agen)
+
+    async def _run() -> list[int]:
+        seen: list[int] = []
+        g = wrapped()
+        async for item in g:
+            seen.append(item)
+            break
+        await g.aclose()
+        return seen
+
+    assert asyncio.run(_run()) == [1]
+    assert cleaned is True
+
+
 def test_no_raise_async_generator_still_catches_disallowed_exception() -> None:
+    cleaned = False
+
     @no_raise()
     async def bad_agen():
-        yield 1
-        raise ValueError("disallowed")
+        nonlocal cleaned
+        try:
+            yield 1
+            raise ValueError("disallowed")
+        finally:
+            cleaned = True
 
     wrapped = enforce_runtime(bad_agen)
 
@@ -159,6 +254,7 @@ def test_no_raise_async_generator_still_catches_disallowed_exception() -> None:
         assert exc_info.value.guarantee == "no_raise"
 
     asyncio.run(_run())
+    assert cleaned is True
 
 
 def test_no_raise_sync_passes_through_keyboard_interrupt() -> None:

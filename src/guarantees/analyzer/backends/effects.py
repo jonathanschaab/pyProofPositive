@@ -910,6 +910,19 @@ def _is_yielding_stub(stub: StubEntry) -> bool:
     return stub.function.is_async or stub.canonical_name in _YIELDING_ASYNC_STUBS
 
 
+def _stub_is_o1_complexity(stub: StubEntry) -> bool:
+    """Return True when a stub explicitly declares a constant O(1) complexity bound."""
+    bounds = [
+        g.complexity_bound
+        for g in stub.get(GuaranteeKind.COMPLEXITY)
+        if g.complexity_bound is not None
+    ]
+    return bool(bounds) and all(
+        bound.terms and all(term.is_constant() for term in bound.terms)
+        for bound in bounds
+    )
+
+
 def _expr_contains_any_call(node: ast.AST | None, call_ids: frozenset[int]) -> bool:
     if node is None or not call_ids:
         return False
@@ -3418,11 +3431,14 @@ class _FnEffectAnalyzer:
         # Per-guarantee implication rules:
         # @pure => @read_only, @no_io, @deterministic
         # @read_only => @no_io
+        # @pure + @complexity(O("1")) (without @blocking/@io) => @non_blocking
         has_pure = stub.has(GuaranteeKind.PURE)
         has_ro = has_pure or stub.has(GuaranteeKind.READ_ONLY)
         has_no_io = has_ro or stub.has(GuaranteeKind.NO_IO)
         has_det = has_pure or stub.has(GuaranteeKind.DETERMINISTIC)
-        has_nb = stub.has(GuaranteeKind.NON_BLOCKING)
+        has_nb = stub.has(GuaranteeKind.NON_BLOCKING) or (
+            has_pure and not has_blocking and not has_io and _stub_is_o1_complexity(stub)
+        )
 
         is_recv_only = skip_impure and cname in _RECEIVER_ONLY_MUTATORS
 

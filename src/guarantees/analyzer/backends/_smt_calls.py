@@ -3576,6 +3576,19 @@ def summarize_contract_call(
         )
         return None
 
+    if (
+        stub_name is None
+        and callee is ctx.caller
+        and not callee.get_guarantees(GuaranteeKind.TERMINATES)
+    ):
+        ctx.add_unsupported(
+            ReasonCode.UNSUPPORTED_CONSTRUCT,
+            f"Recursive contract assumption on `{callee.qualname}` requires a verified `@terminates` guarantee.",
+            call_node,
+            "Add `@terminates` with `# decreases: ...` to the recursive function.",
+        )
+        return None
+
     # Encode all callee @requires preconditions inside the callee's own scope.
     pre_clauses: list[Any] = []
     pre_all_encoded = True

@@ -432,21 +432,27 @@ def encode(x: int) -> int:
 
 def test_mutual_recursion_verified_scc_stays_verified_and_refuted_member_downgrades_peer() -> None:
     good_src = """
-from guarantees import no_raise
+from guarantees import no_raise, terminates
 
+@terminates
 @no_raise
 def is_even(n: int) -> bool:
+    # decreases: n
     if n <= 0:
         return True
     return is_odd(n - 1)
 
+@terminates
 @no_raise
 def is_odd(n: int) -> bool:
+    # decreases: n
     if n <= 0:
         return False
     return is_even(n - 1)
 """
     rep_good = analyze_source(good_src)
+    assert find_check(rep_good, "terminates", function="is_even").outcome is Outcome.VERIFIED
+    assert find_check(rep_good, "terminates", function="is_odd").outcome is Outcome.VERIFIED
     assert find_check(rep_good, "no_raise", function="is_even").outcome is Outcome.VERIFIED
     assert find_check(rep_good, "no_raise", function="is_odd").outcome is Outcome.VERIFIED
 

@@ -1996,6 +1996,20 @@ def encode_binop_vals(
             )
             return None
         if isinstance(op, (ast.LShift, ast.RShift)):
+            shift = const_int(right_node)
+            if shift is not None and shift < 0:
+                if record_checks:
+                    ctx.record_obligation(
+                        exc_type="ValueError",
+                        reason_code=ReasonCode.DOMAIN_ERROR,
+                        path_cond=op_path,
+                        trigger_cond=z3.BoolVal(True),
+                        location=loc,
+                        message=f"ValueError: negative shift count on line {loc.line}",
+                        branch_path=branch_path,
+                        env=env,
+                    )
+                return None
             if record_checks:
                 ctx.record_obligation(
                     exc_type="ValueError",
@@ -2007,7 +2021,6 @@ def encode_binop_vals(
                     branch_path=branch_path,
                     env=env,
                 )
-            shift = const_int(right_node)
             if shift is not None and 0 <= shift <= 62:
                 factor = 1 << shift
                 if isinstance(op, ast.LShift):
