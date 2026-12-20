@@ -1142,8 +1142,8 @@ def crash_div_zero_return_secret_side_channel(secret: int) -> int:
     return 0
 """,
             Outcome.REFUTED,
-            ProofBasis.COUNTEREXAMPLE_STATIC,
-            ReasonCode.IMPLICIT_SECRET_LEAK,
+            ProofBasis.COUNTEREXAMPLE_SMT,
+            ReasonCode.SECRET_LEAK,
         ),
         (
             "no_leak",
@@ -1157,8 +1157,8 @@ def crash_div_by_secret_side_channel(secret: int) -> int:
     return 0
 """,
             Outcome.REFUTED,
-            ProofBasis.COUNTEREXAMPLE_STATIC,
-            ReasonCode.IMPLICIT_SECRET_LEAK,
+            ProofBasis.COUNTEREXAMPLE_SMT,
+            ReasonCode.SECRET_LEAK,
         ),
         (
             "no_leak",
@@ -1438,7 +1438,8 @@ def fault_branch(secret: int, xs: list[int]) -> int:
 """
     res = find_check(analyze_source(src), "no_leak", function="fault_branch")
     assert res.outcome is Outcome.REFUTED
-    assert res.reason_code is ReasonCode.IMPLICIT_SECRET_LEAK
+    assert res.proof_basis is ProofBasis.COUNTEREXAMPLE_SMT
+    assert res.reason_code is ReasonCode.SECRET_LEAK
 
 
 def test_refine_no_leak_smt_catches_exception_side_channel_directly() -> None:

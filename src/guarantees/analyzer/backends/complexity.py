@@ -5668,11 +5668,18 @@ def _infer_stmts_impl(
             else:
                 sizes, types, static_types = loop_sizes, loop_types, loop_st
         elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+            with_mod: set[str] = set()
             for item in stmt.items:
                 cc = _ec(item.context_expr)
                 if cc is None:
                     return None
                 upper, lower = upper.add(cc.upper), lower.add(cc.lower)
+                with_mod |= _collect_walrus_targets(item.context_expr)
+                with_mod |= collect_modified_vars(
+                    [ast.Expr(item.context_expr)],
+                    alias_map=alias_map,
+                    callee_mutates_arg=callee_mut,
+                )
                 _apply_named_exprs(item.context_expr)
                 if item.optional_vars is not None:
                     tc = _target_cost(item.optional_vars)
@@ -5680,10 +5687,11 @@ def _infer_stmts_impl(
                         return None
                     upper, lower = upper.add(tc.upper), lower.add(tc.lower)
                     for nm, _ in collect_target_names(item.optional_vars):
+                        with_mod.add(nm)
                         sizes[nm] = None
                         types.pop(nm, None)
                         static_types.pop(nm, None)
-            wr = _sub(stmt.body, sizes, types, static_types)
+            wr = _sub(stmt.body, sizes, types, static_types, extra_modified=with_mod)
             if wr is None:
                 return None
             sizes, types, static_types = wr.sizes, wr.types, wr.static_types
@@ -5695,31 +5703,47 @@ def _infer_stmts_impl(
             if br is None:
                 return None
             upper = upper.add(br.bound.upper)
+            try_body_mod = set(
+                collect_modified_vars(
+                    stmt.body,
+                    alias_map=alias_map,
+                    callee_mutates_arg=callee_mut,
+                )
+            )
             exc_sizes = dict(sizes)
             for nm in collect_modified_vars(stmt.body):
                 exc_sizes[nm] = None
             merged_sizes = br.sizes if not br.terminated else dict(exc_sizes)
             for h in stmt.handlers:
+                h_mod = set(try_body_mod)
                 if h.type is not None:
                     htc = _ec(h.type)
                     if htc is None:
                         return None
                     upper = upper.add(htc.upper)
+                    h_mod |= _collect_walrus_targets(h.type)
                 h_sz = dict(exc_sizes)
                 h_tp = dict(types)
                 h_st = dict(static_types)
                 if h.name is not None:
+                    h_mod.add(h.name)
                     h_sz[h.name] = None
                     h_tp.pop(h.name, None)
                     h_st.pop(h.name, None)
-                hr = _sub(h.body, h_sz, h_tp, h_st)
+                hr = _sub(h.body, h_sz, h_tp, h_st, extra_modified=h_mod)
                 if hr is None:
                     return None
                 upper = upper.add(hr.bound.upper)
                 if not hr.terminated:
                     merged_sizes = _merge_var_sizes(merged_sizes, hr.sizes)
             if stmt.orelse and not br.terminated:
-                orr = _sub(stmt.orelse, dict(br.sizes), dict(br.types), dict(br.static_types))
+                orr = _sub(
+                    stmt.orelse,
+                    dict(br.sizes),
+                    dict(br.types),
+                    dict(br.static_types),
+                    extra_modified=try_body_mod,
+                )
                 if orr is None:
                     return None
                 upper = upper.add(orr.bound.upper)
@@ -5727,10 +5751,22 @@ def _infer_stmts_impl(
                     merged_sizes = _merge_var_sizes(merged_sizes, orr.sizes)
             sizes = merged_sizes
             if stmt.finalbody:
+                pre_fin_mod = set(
+                    collect_modified_vars(
+                        [*stmt.body, *stmt.orelse, *(s for h in stmt.handlers for s in h.body)],
+                        alias_map=alias_map,
+                        callee_mutates_arg=callee_mut,
+                    )
+                ) | {h.name for h in stmt.handlers if h.name is not None}
+                for h in stmt.handlers:
+                    if h.type is not None:
+                        pre_fin_mod |= _collect_walrus_targets(h.type)
                 fin_in = dict(sizes)
                 for nm in collect_modified_vars([stmt]):
                     fin_in[nm] = None
-                fr = _sub(stmt.finalbody, fin_in, dict(types), dict(static_types))
+                fr = _sub(
+                    stmt.finalbody, fin_in, dict(types), dict(static_types), extra_modified=pre_fin_mod
+                )
                 if fr is None:
                     return None
                 sizes, types, static_types = fr.sizes, fr.types, fr.static_types
@@ -5743,13 +5779,22 @@ def _infer_stmts_impl(
             if sc is None:
                 return None
             upper, lower = upper.add(sc.upper), lower.add(sc.lower)
+            subj_mod = _collect_walrus_targets(stmt.subject) | set(
+                collect_modified_vars(
+                    [ast.Expr(stmt.subject)],
+                    alias_map=alias_map,
+                    callee_mutates_arg=callee_mut,
+                )
+            )
             _apply_named_exprs(stmt.subject)
             case_sizes: list[dict[str, BigO | None]] = []
             for case in stmt.cases:
+                c_mod = set(subj_mod)
                 c_sz = dict(sizes)
                 c_tp = dict(types)
                 c_st = dict(static_types)
                 for pname, _ in collect_pattern_names(case.pattern):
+                    c_mod.add(pname)
                     c_sz[pname] = None
                     c_tp.pop(pname, None)
                     c_st.pop(pname, None)
@@ -5775,6 +5820,12 @@ def _infer_stmts_impl(
                     if gc is None:
                         return None
                     upper = upper.add(gc.upper)
+                    c_mod |= _collect_walrus_targets(case.guard)
+                    c_mod |= collect_modified_vars(
+                        [ast.Expr(case.guard)],
+                        alias_map=alias_map,
+                        callee_mutates_arg=callee_mut,
+                    )
                     _apply_named_exprs(
                         case.guard,
                         target_sizes=c_sz,
@@ -5782,7 +5833,7 @@ def _infer_stmts_impl(
                         target_st=c_st,
                     )
                     _apply_named_exprs(case.guard, conditional=True)
-                cr = _sub(case.body, c_sz, c_tp, c_st)
+                cr = _sub(case.body, c_sz, c_tp, c_st, extra_modified=c_mod)
                 if cr is None:
                     return None
                 upper = upper.add(cr.bound.upper)

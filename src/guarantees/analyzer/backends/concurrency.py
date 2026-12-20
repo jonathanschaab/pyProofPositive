@@ -729,6 +729,12 @@ def _collect_local_immutable_names(
         for ne in collect_walrus_targets(expr):
             _add_binding(ne.target.id, ne.value)
 
+    def _collect_nested_nonlocals(stmts: Sequence[ast.stmt]) -> None:
+        for nested_stmt in stmts:
+            for node in ast.walk(nested_stmt):
+                if isinstance(node, ast.Nonlocal):
+                    declared_nonlocal_or_global.update(node.names)
+
     def _walk_body(nodes: Sequence[ast.stmt]) -> None:
         for stmt in nodes:
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -738,6 +744,7 @@ def _collect_local_immutable_names(
                     _scan_expr_walrus(d)
                 for d in stmt.args.kw_defaults:
                     _scan_expr_walrus(d)
+                _collect_nested_nonlocals(stmt.body)
                 _add_binding(stmt.name, ("unknown",))
                 continue
             if isinstance(stmt, ast.ClassDef):
@@ -747,6 +754,7 @@ def _collect_local_immutable_names(
                     _scan_expr_walrus(base)
                 for kw in stmt.keywords:
                     _scan_expr_walrus(kw.value)
+                _collect_nested_nonlocals(stmt.body)
                 _add_binding(stmt.name, ("unknown",))
                 continue
             if isinstance(stmt, (ast.Global, ast.Nonlocal)):
@@ -1394,7 +1402,196 @@ def _is_class_attr_immutable(
                     ):
                         return False
                     saw_evidence = True
-    return saw_evidence
+    if not saw_evidence:
+        return False
+    return _no_external_mutable_attr_writes(cls_node, cmod, attr, mutex_index)
+
+
+def _is_unrelated_class(
+    other_cls: ast.ClassDef,
+    omod: ParsedModule,
+    target_cls: ast.ClassDef,
+    target_mod: ParsedModule,
+    local_classes: Mapping[str, list[ast.ClassDef]],
+    visited: set[int] | None = None,
+) -> bool:
+    """Return True if ``other_cls`` is provably not ``target_cls`` or a subclass of it."""
+    if other_cls is target_cls:
+        return False
+    if omod is target_mod and other_cls.name == target_cls.name:
+        return False
+    seen = set() if visited is None else visited
+    if id(other_cls) in seen:
+        return False
+    seen.add(id(other_cls))
+    oscope = omod.scope
+    mod_bindings = oscope.module_scope().bindings if oscope is not None else None
+    for base in other_cls.bases:
+        if not isinstance(base, ast.Name):
+            return False
+        if base.id == target_cls.name:
+            return False
+        if base.id == "object":
+            if mod_bindings is not None and mod_bindings.get("object"):
+                return False
+            continue
+        candidates = local_classes.get(base.id)
+        if not candidates or len(candidates) != 1:
+            return False
+        base_cls = candidates[0]
+        if base_cls is target_cls:
+            return False
+        if not _is_unrelated_class(base_cls, omod, target_cls, target_mod, local_classes, seen):
+            return False
+    return True
+
+
+def _no_external_mutable_attr_writes(
+    cls_node: ast.ClassDef,
+    cmod: ParsedModule,
+    attr: str,
+    mutex_index: _WorkspaceMutexIndex,
+) -> bool:
+    """Return True if no code outside ``cls_node`` across the workspace mutably writes or deletes ``.<attr>``."""
+    for omod in mutex_index.modules_by_name.values():
+        if omod.tree is None:
+            continue
+        oscope = omod.scope
+        mod_sid = oscope.module_scope_id if oscope is not None else None
+        local_classes: dict[str, list[ast.ClassDef]] = {}
+        for stmt in omod.tree.body:
+            if isinstance(stmt, ast.ClassDef):
+                local_classes.setdefault(stmt.name, []).append(stmt)
+
+        def _check_node(
+            node: ast.AST,
+            cur_sid: int | None,
+            unrelated_self_ok: bool,
+        ) -> bool:
+            if node is cls_node:
+                return True
+            if isinstance(node, ast.ClassDef):
+                for dec in node.decorator_list:
+                    if not _check_node(dec, cur_sid, unrelated_self_ok):
+                        return False
+                for base in node.bases:
+                    if not _check_node(base, cur_sid, unrelated_self_ok):
+                        return False
+                for kw in node.keywords:
+                    if not _check_node(kw.value, cur_sid, unrelated_self_ok):
+                        return False
+                cls_is_unrelated = _is_unrelated_class(
+                    node, omod, cls_node, cmod, local_classes
+                )
+                next_sid = (
+                    id(node)
+                    if oscope is not None and id(node) in oscope.scopes
+                    else cur_sid
+                )
+                for member in node.body:
+                    if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        is_staticmethod = any(
+                            isinstance(d, ast.Name) and d.id == "staticmethod"
+                            for d in member.decorator_list
+                        )
+                        pos_args = (*member.args.posonlyargs, *member.args.args)
+                        member_self_ok = (
+                            cls_is_unrelated
+                            and not is_staticmethod
+                            and bool(pos_args)
+                            and pos_args[0].arg == "self"
+                        )
+                        m_sid = (
+                            id(member)
+                            if oscope is not None and id(member) in oscope.scopes
+                            else next_sid
+                        )
+                        for dec in member.decorator_list:
+                            if not _check_node(dec, next_sid, False):
+                                return False
+                        for d in (*member.args.defaults, *member.args.kw_defaults):
+                            if d is not None and not _check_node(d, next_sid, False):
+                                return False
+                        for s in member.body:
+                            if not _check_node(s, m_sid, member_self_ok):
+                                return False
+                    else:
+                        if not _check_node(member, next_sid, False):
+                            return False
+                return True
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                all_param_names = {
+                    *(a.arg for a in node.args.posonlyargs),
+                    *(a.arg for a in node.args.args),
+                    *(a.arg for a in node.args.kwonlyargs),
+                }
+                if node.args.vararg is not None:
+                    all_param_names.add(node.args.vararg.arg)
+                if node.args.kwarg is not None:
+                    all_param_names.add(node.args.kwarg.arg)
+                next_self_ok = unrelated_self_ok and ("self" not in all_param_names)
+                next_sid = (
+                    id(node)
+                    if oscope is not None and id(node) in oscope.scopes
+                    else cur_sid
+                )
+                for dec in node.decorator_list:
+                    if not _check_node(dec, cur_sid, unrelated_self_ok):
+                        return False
+                for d in (*node.args.defaults, *node.args.kw_defaults):
+                    if d is not None and not _check_node(d, cur_sid, unrelated_self_ok):
+                        return False
+                for s in node.body:
+                    if not _check_node(s, next_sid, next_self_ok):
+                        return False
+                return True
+            if isinstance(node, ast.Assign):
+                if not _check_node(node.value, cur_sid, unrelated_self_ok):
+                    return False
+                rhs_imm = _is_literal_immutable_expr(
+                    node.value, scope=oscope, scope_id=cur_sid
+                )
+                for t in node.targets:
+                    if isinstance(t, ast.Attribute) and t.attr == attr:
+                        if unrelated_self_ok and isinstance(t.value, ast.Name) and t.value.id == "self":
+                            continue
+                        if not rhs_imm:
+                            return False
+                        if not _check_node(t.value, cur_sid, unrelated_self_ok):
+                            return False
+                    else:
+                        if not _check_node(t, cur_sid, unrelated_self_ok):
+                            return False
+                return True
+            if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Attribute) and node.target.attr == attr:
+                if node.value is not None and not _check_node(node.value, cur_sid, unrelated_self_ok):
+                    return False
+                if unrelated_self_ok and isinstance(node.target.value, ast.Name) and node.target.value.id == "self":
+                    return True
+                if node.value is None:
+                    if not _is_known_immutable_type(ast.unparse(node.annotation)):
+                        return False
+                elif not _is_literal_immutable_expr(
+                    node.value, scope=oscope, scope_id=cur_sid
+                ):
+                    return False
+                return _check_node(node.target.value, cur_sid, unrelated_self_ok)
+            if (
+                isinstance(node, ast.Attribute)
+                and node.attr == attr
+                and isinstance(node.ctx, (ast.Store, ast.Del))
+            ):
+                if unrelated_self_ok and isinstance(node.value, ast.Name) and node.value.id == "self":
+                    return True
+                return False
+            for child in ast.iter_child_nodes(node):
+                if not _check_node(child, cur_sid, unrelated_self_ok):
+                    return False
+            return True
+
+        if not _check_node(omod.tree, mod_sid, False):
+            return False
+    return True
 
 
 def _format_lock_label(lock_id: str) -> str:
@@ -1678,7 +1875,11 @@ def check_thread_safe_all(
     dynamic_writer_vars: dict[str, tuple[SharedAccess, ...]] = {}
     for var_name, acc_list in var_accesses.items():
         if any(a.under_dynamic_lock for a in acc_list) and any(a.is_write for a in acc_list):
-            dynamic_writer_vars[var_name] = tuple(a for a in acc_list if a.under_dynamic_lock)
+            all_common = set(acc_list[0].held_locks)
+            for a in acc_list[1:]:
+                all_common &= a.held_locks
+            if not all_common:
+                dynamic_writer_vars[var_name] = tuple(a for a in acc_list if a.under_dynamic_lock)
         concrete = [a for a in acc_list if not a.under_dynamic_lock]
         if not concrete or not any(a.is_write for a in concrete):
             continue
@@ -4046,12 +4247,7 @@ def _analyze_fn_concurrency(
                     if not (lks and _DYNAMIC_SENTINEL not in lks and ins.optional_var is None):
                         if not (not lks or _DYNAMIC_SENTINEL in lks):
                             _route_exception(None, ins.location, _snapshot())
-                    if ins.is_async:
-                        _route_exception(None, ins.location, _snapshot())
-                        _record_dyn(ast.unparse(ins.context_expr), ins.location)
-                        if not is_known_non_mutex:
-                            with_dyn.add(ins.with_id)
-                    elif not lks or _DYNAMIC_SENTINEL in lks:
+                    if ins.is_async or not lks or _DYNAMIC_SENTINEL in lks:
                         if _scan_expr(
                             ins.context_expr, min_d, max_d, lock_al, shared_al, under_dyn, sid,
                             route_exc=_route_expr_exc,

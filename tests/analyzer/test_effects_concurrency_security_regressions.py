@@ -1050,8 +1050,8 @@ def secret_index_write_taints_container(secret: int) -> int:
     return arr[2]
 """,
             Outcome.REFUTED,
-            ProofBasis.COUNTEREXAMPLE_STATIC,
-            ReasonCode.IMPLICIT_SECRET_LEAK,
+            ProofBasis.COUNTEREXAMPLE_SMT,
+            ReasonCode.SECRET_LEAK,
         ),
         (
             "comprehension_taint_leak",
@@ -1190,8 +1190,8 @@ def raising_op_secret_into_except_pc(secret: int) -> int:
     return 0
 """,
             Outcome.REFUTED,
-            ProofBasis.COUNTEREXAMPLE_STATIC,
-            ReasonCode.IMPLICIT_SECRET_LEAK,
+            ProofBasis.COUNTEREXAMPLE_SMT,
+            ReasonCode.SECRET_LEAK,
         ),
         (
             "global_write_secret_leak",

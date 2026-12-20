@@ -1358,7 +1358,7 @@ def _run_taint_cfg(
                 _check_ct_aug_op(aug_op, prev.taint, prev.type_name, rhs.taint, rhs.type_name, loc)
                 if isinstance(aug_op, (ast.Div, ast.FloorDiv, ast.Mod)) and (rhs.taint or pc):
                     _record_fault_channel(
-                        bb, rhs.taint, pc, ("ZeroDivisionError",), loc, f"`{ast.unparse(tgt)} ...=`", cur_exc_acc, scope_id
+                        bb, rhs.taint, pc, ("ZeroDivisionError",), loc, f"`{ast.unparse(tgt)} ...=`", cur_exc_acc, scope_id, smt_refinable=True
                     )
                 if isinstance(aug_op, ast.Div) and (prev.taint or pc) and prev.type_name in ("int", "bool", None):
                     _record_fault_channel(
@@ -1402,13 +1402,13 @@ def _run_taint_cfg(
                 )
             if sl_val.taint or pc:
                 _record_fault_channel(
-                    bb, sl_val.taint, pc, ("IndexError", "KeyError", "TypeError"), loc, f"`{ast.unparse(tgt)}`", cur_exc_acc, scope_id
+                    bb, sl_val.taint, pc, ("IndexError", "KeyError", "TypeError"), loc, f"`{ast.unparse(tgt)}`", cur_exc_acc, scope_id, smt_refinable=True
                 )
             if aug_op is not None:
                 _check_ct_aug_op(aug_op, base_val.taint | sl_val.taint, None, rhs.taint, rhs.type_name, loc)
             if aug_op is not None and isinstance(aug_op, (ast.Div, ast.FloorDiv, ast.Mod)) and (rhs.taint or pc):
                 _record_fault_channel(
-                    bb, rhs.taint, pc, ("ZeroDivisionError",), loc, f"`{ast.unparse(tgt)}`", cur_exc_acc, scope_id
+                    bb, rhs.taint, pc, ("ZeroDivisionError",), loc, f"`{ast.unparse(tgt)}`", cur_exc_acc, scope_id, smt_refinable=True
                 )
             if aug_op is not None and isinstance(aug_op, ast.Div) and (base_val.taint or sl_val.taint or pc):
                 _record_fault_channel(
@@ -1740,7 +1740,7 @@ def _run_taint_cfg(
                 )
             if (sv.taint or bv.taint or pc) and not isinstance(expr.slice, ast.Slice):
                 _record_fault_channel(
-                    bb, sv.taint | bv.taint, pc, ("IndexError", "KeyError", "TypeError"), loc, f"`{ast.unparse(expr)}`", cur_exc_acc, scope_id
+                    bb, sv.taint | bv.taint, pc, ("IndexError", "KeyError", "TypeError"), loc, f"`{ast.unparse(expr)}`", cur_exc_acc, scope_id, smt_refinable=True
                 )
             res_t = bv.type_name if isinstance(expr.slice, ast.Slice) else None
             if bv.type_name == "str" and not isinstance(expr.slice, ast.Slice):
@@ -1794,7 +1794,7 @@ def _run_taint_cfg(
                         )
                 if (rv.taint or pc) and not (isinstance(expr.right, ast.Constant) and expr.right.value not in (0, 0.0, False)):
                     _record_fault_channel(
-                        bb, rv.taint, pc, ("ZeroDivisionError", "OverflowError"), loc, f"`{ast.unparse(expr)}`", cur_exc_acc, scope_id
+                        bb, rv.taint, pc, ("ZeroDivisionError", "OverflowError"), loc, f"`{ast.unparse(expr)}`", cur_exc_acc, scope_id, smt_refinable=True
                     )
                 if isinstance(expr.op, ast.Div) and (lv.taint or pc) and lv.type_name in ("int", "bool", None):
                     _record_fault_channel(
@@ -1820,7 +1820,7 @@ def _run_taint_cfg(
                 )
                 if (rv.taint or lv.taint or pc) and not safe_int_pow:
                     _record_fault_channel(
-                        bb, rv.taint | lv.taint, pc, ("ZeroDivisionError", "OverflowError", "ValueError"), loc, f"`{ast.unparse(expr)}`", cur_exc_acc, scope_id
+                        bb, rv.taint | lv.taint, pc, ("ZeroDivisionError", "OverflowError", "ValueError"), loc, f"`{ast.unparse(expr)}`", cur_exc_acc, scope_id, smt_refinable=True
                     )
             elif isinstance(expr.op, (ast.LShift, ast.RShift)):
                 if ctx.mode == "constant_time":
@@ -1854,7 +1854,7 @@ def _run_taint_cfg(
                 )
                 if (rv.taint or pc) and not safe_rshift:
                     _record_fault_channel(
-                        bb, rv.taint, pc, ("ValueError", "OverflowError"), loc, f"`{ast.unparse(expr)}`", cur_exc_acc, scope_id
+                        bb, rv.taint, pc, ("ValueError", "OverflowError"), loc, f"`{ast.unparse(expr)}`", cur_exc_acc, scope_id, smt_refinable=True
                     )
             elif isinstance(expr.op, (ast.Mult, ast.Add, ast.Sub, ast.BitAnd, ast.BitOr, ast.BitXor, ast.MatMult)):
                 sec = lv.taint | rv.taint

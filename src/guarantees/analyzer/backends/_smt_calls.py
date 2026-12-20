@@ -78,8 +78,8 @@ from guarantees.specs import GuaranteeKind
 
 _DOMAIN_GUARDED_MATH_STUBS = frozenset({"math.sqrt", "math.log", "math.log2", "math.isqrt"})
 # CPython's minimum legal non-zero sys.set_int_max_str_digits threshold is 640
-# decimal digits, so integers with |x| < 10**639 cannot trigger ValueError.
-_INT_STR_DIGITS_MIN_OVERFLOW = 10**639
+# decimal digits, permitting up to 10**640 - 1 and raising ValueError at 10**640.
+_INT_STR_DIGITS_MIN_OVERFLOW = 10**640
 _BUILTIN_TYPE_CANONICALS = {
     "builtins.bool": "bool",
     "builtins.int": "int",

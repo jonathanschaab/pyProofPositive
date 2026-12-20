@@ -266,8 +266,8 @@ def fmt_str_unbounded(n: int) -> str:
 
 
 def test_no_raise_str_int_digit_limit_boundary() -> None:
-    below = 10**639 - 1
-    at_limit = 10**639
+    below = 10**640 - 1
+    at_limit = 10**640
     src = f"""
 from guarantees import no_raise, requires
 

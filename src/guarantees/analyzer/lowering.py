@@ -2411,9 +2411,33 @@ class _SSABuilder:
     ) -> tuple[_MutableBlock, dict[str, SSAVar]]:
         is_for = isinstance(stmt, (ast.For, ast.AsyncFor))
         is_async = isinstance(stmt, ast.AsyncFor)
+        iter_ref: ast.expr | None = None
         if is_for:
             # The iterable expression of a for-loop is evaluated once before loop entry.
             self._emit_expr_ghosts(stmt.iter, cur_bb, cur_env)
+            if collect_walrus_targets(stmt.iter):
+                # Hoist walrus-bearing iterables into a pre-loop synthetic binding so
+                # any loop-carried phi for the walrus target has a single SSA definition.
+                iter_tmp = self._fresh_var(
+                    f"__for_iter_L{stmt.lineno}",
+                    self._infer_expr_type(stmt.iter, cur_env),
+                )
+                iter_reads = self._reads_for(stmt.iter, env=cur_env)
+                iter_walrus = self._define_walrus_vars(stmt.iter, env=cur_env)
+                cur_bb.instrs.append(
+                    AssignInstr(
+                        target=iter_tmp,
+                        expr=stmt.iter,
+                        location=loc,
+                        reads=iter_reads,
+                        is_synthetic=True,
+                        scope_id=self._fn_scope_id,
+                        walrus_defs=iter_walrus,
+                    )
+                )
+                cur_env[iter_tmp.name] = iter_tmp
+                iter_ref = ast.Name(id=iter_tmp.name, ctx=ast.Load())
+                ast.copy_location(iter_ref, stmt.iter)
 
         pre_bb = cur_bb
         pre_env = dict(cur_env)
@@ -2446,30 +2470,17 @@ class _SSABuilder:
                 phi_v = self._fresh_var(vname, pre_env[vname].typ)
                 hdr_env[vname] = phi_v
                 phi_placeholders[vname] = phi_v
-        if is_for:
-            for ne in collect_walrus_targets(stmt.iter):
-                vname = ne.target.id
-                if vname in mod_vars and vname not in phi_placeholders:
-                    phi_v = self._fresh_var(vname, self._infer_expr_type(ne.value, hdr_env))
-                    hdr_env[vname] = phi_v
-                    phi_placeholders[vname] = phi_v
 
-        head_expr = stmt.test if isinstance(stmt, ast.While) else stmt.iter
+        loop_iter_expr = (iter_ref if iter_ref is not None else stmt.iter) if is_for else None
+        head_expr = stmt.test if isinstance(stmt, ast.While) else loop_iter_expr
+        assert head_expr is not None
         if isinstance(stmt, ast.While):
             self._emit_expr_ghosts(stmt.test, hdr_bb, hdr_env)
         else:
             hdr_bb.instrs.append(GhostTick(cost_expr="1", units=1, location=loc))
         false_target = orelse_bb if orelse_bb is not None else exit_bb
         head_reads = self._reads_for(head_expr, env=hdr_env)
-        if is_for:
-            head_walrus = self._define_walrus_vars(
-                stmt.iter, env=hdr_env, existing=phi_placeholders
-            )
-            phi_vals = set(phi_placeholders.values())
-            for_iter_phi_walrus = {sv for sv in head_walrus if sv in phi_vals}
-        else:
-            head_walrus = self._define_walrus_vars(stmt.test, env=hdr_env)
-            for_iter_phi_walrus = set()
+        head_walrus = () if is_for else self._define_walrus_vars(stmt.test, env=hdr_env)
         hdr_bb.instrs.append(
             BranchInstr(
                 cond=head_expr,
@@ -2486,15 +2497,16 @@ class _SSABuilder:
 
         body_env = dict(hdr_env)
         if is_for:
+            assert loop_iter_expr is not None
             defined: list[SSAVar] = []
             mutated: list[str] = []
-            iter_reads = self._reads_for(stmt.iter, stmt.target, env=body_env)
+            iter_reads = self._reads_for(loop_iter_expr, stmt.target, env=body_env)
             step_walrus = self._define_walrus_vars(stmt.target, env=body_env)
             utgt = self._build_unpack_target(stmt.target, body_env, defined, mutated)
             body_bb.instrs.append(
                 ForIterStepInstr(
                     target=utgt,
-                    iter_expr=stmt.iter,
+                    iter_expr=loop_iter_expr,
                     is_async=is_async,
                     loop_node_id=id(stmt),
                     location=loc,
@@ -2556,7 +2568,7 @@ class _SSABuilder:
             remap = {
                 phi_v: pre_env[vname]
                 for vname, phi_v in phi_placeholders.items()
-                if phi_v not in for_iter_phi_walrus and vname in pre_env
+                if vname in pre_env
             }
             if remap:
                 for bid in (hdr_bb.id, *body_ids):

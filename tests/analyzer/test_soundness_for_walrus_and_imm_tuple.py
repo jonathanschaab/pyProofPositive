@@ -14,7 +14,7 @@ from guarantees.analyzer.backends.concurrency import (
 from guarantees.analyzer.backends.ir_interpreter import run_safe_sample
 from guarantees.analyzer.callgraph import CallGraph
 from guarantees.analyzer.engine import analyze_source
-from guarantees.analyzer.ir import BranchInstr, PhiInstr
+from guarantees.analyzer.ir import AssignInstr, BranchInstr, PhiInstr
 from guarantees.analyzer.lowering import lower_to_ssa
 from guarantees.analyzer.parser import parse_source
 from guarantees.analyzer.results import Outcome, ReasonCode
@@ -55,7 +55,15 @@ def sum_len_then_clear() -> int:
     xs_phis = [p for p in phis if p.target.name == "xs"]
     assert len(xs_phis) == 1
     branch = next(ins for ins in hdr_bb.instrs if isinstance(ins, BranchInstr))
-    assert xs_phis[0].target in branch.walrus_defs
+    assert xs_phis[0].target not in branch.walrus_defs
+    pre_incoming = [
+        (bid, sv) for bid, sv in xs_phis[0].incoming if bid not in loop.body_ids
+    ]
+    assert len(pre_incoming) == 1
+    pre_bid, pre_xs_var = pre_incoming[0]
+    pre_bb = cfg.blocks[pre_bid]
+    pre_assigns = [ins for ins in pre_bb.instrs if isinstance(ins, AssignInstr)]
+    assert any(pre_xs_var in ins.walrus_defs for ins in pre_assigns)
 
 
 @pytest.mark.parametrize(

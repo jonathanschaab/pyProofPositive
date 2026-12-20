@@ -130,7 +130,7 @@ def sym_call(n: int) -> str:
 
 @pytest.mark.parametrize("func", ["str", "repr"])
 def test_const_str_repr_below_min_digit_limit_verifies(func: str) -> None:
-    below = 10**639 - 1
+    below = 10**640 - 1
     src = f"""
 from guarantees import no_raise
 

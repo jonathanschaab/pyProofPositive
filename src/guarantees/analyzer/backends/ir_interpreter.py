@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from fractions import Fraction
 from typing import Any
 
+from guarantees.analyzer.backends.complexity import _substitute_bigo
 from guarantees.analyzer.backends.resources import (
     build_size_var_map,
     expr_size_bigo,
@@ -852,6 +853,7 @@ class _SSAInterpreter:
         tracked_objs: dict[int, Any] | None = None,
         enclosing_for_iters: BigO | None = BigO.constant(),
         in_enclosing_nonconst_loop: bool = False,
+        param_bigo_subst: Mapping[str, BigO | None] | None = None,
     ) -> None:
         self.fn = fn
         self.mod = mod
@@ -868,6 +870,7 @@ class _SSAInterpreter:
         self.root_scc = root_scc
         self.while_cache = while_cache
         self.depth = depth
+        self.param_bigo_subst = param_bigo_subst
 
         self.ticks = 0
         self.max_bigo = BigO.constant()
@@ -2026,6 +2029,28 @@ class _SSAInterpreter:
             raise InterpreterUnsupportedError(
                 f"Cannot prove asymptotic iteration bound for `while` loop at line {loop_ir.location.line}."
             )
+        if self.param_bigo_subst is not None:
+            cvars = cached.variables()
+            if cvars:
+                subst_map: dict[str, BigO] = {}
+                for v in cvars:
+                    mapped = self.param_bigo_subst.get(v)
+                    if mapped is None:
+                        raise InterpreterUnsupportedError(
+                            f"Cannot project helper `while`-loop bound `{cached}` onto caller size variables (unmapped `{v}`)."
+                        )
+                    subst_map[v] = mapped
+                try:
+                    projected = _substitute_bigo(cached, subst_map)
+                except InvalidSpecError as exc:
+                    raise InterpreterUnsupportedError(
+                        f"Cannot project helper `while`-loop bound `{cached}` onto caller size variables."
+                    ) from exc
+                if projected is None:
+                    raise InterpreterUnsupportedError(
+                        f"Cannot project helper `while`-loop bound `{cached}` onto caller size variables."
+                    )
+                return projected
         return cached
 
     def _unwind_loops_not_containing(self, target_bb: int, *, exited_early: bool) -> None:
@@ -4441,6 +4466,17 @@ class _SSAInterpreter:
 
         callee_cfg = _lookup_or_lower_cfg(callee_fn, callee_mod, self.callgraph, None, self.cfgs)
         callee_smap = build_size_var_map(callee_fn, target_vars=None)
+        callee_subst: dict[str, BigO | None] = {}
+        for pname, svar in callee_smap.items():
+            arg_sz = c_var_sizes.get(pname)
+            if svar not in callee_subst:
+                callee_subst[svar] = arg_sz
+            else:
+                prev_sz = callee_subst[svar]
+                if prev_sz is not None and arg_sz is not None:
+                    callee_subst[svar] = prev_sz.add(arg_sz)
+                else:
+                    callee_subst[svar] = None
         sub = _SSAInterpreter(
             fn=callee_fn,
             mod=callee_mod,
@@ -4461,6 +4497,7 @@ class _SSAInterpreter:
             tracked_objs=self._tracked_objs,
             enclosing_for_iters=self._enclosing_loop_iter_product(),
             in_enclosing_nonconst_loop=self._in_nonconst_loop(),
+            param_bigo_subst=callee_subst,
         )
         sub_trace = sub.execute_cfg(cenv, var_sizes=c_var_sizes)
         self.ticks += sub.ticks
@@ -4472,6 +4509,14 @@ class _SSAInterpreter:
         if declared_cb is not None:
             self._record_bigo(declared_cb)
         else:
+            if self.track_bigo and self.param_bigo_subst is None:
+                root_vars = set(self.size_map.values())
+                for v in sub_trace.executed_complexity.variables():
+                    if v not in root_vars:
+                        raise InterpreterUnsupportedError(
+                            f"Helper `{callee_fn.qualname}` returned complexity `{sub_trace.executed_complexity}` "
+                            f"referencing unmapped variable `{v}`."
+                        )
             self._record_bigo(sub_trace.executed_complexity)
         # Keep helper return values conservatively non-const for closed-constant loop proofs.
         return (sub_trace.result, False)

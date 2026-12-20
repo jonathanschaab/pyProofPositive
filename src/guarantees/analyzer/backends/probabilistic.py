@@ -509,31 +509,72 @@ def _is_total_range_call(
     )
 
 
-def _is_total_numeric_iterable(
+def _is_finite_float_int_literal(expr: ast.expr) -> bool:
+    v = eval_numeric_literal(expr)
+    return type(v) is int and abs(v) < 10**308
+
+
+def _is_safe_float_coercible(expr: ast.expr, typ: StaticType | None) -> bool:
+    return isinstance(typ, (FloatType, BoolType)) or (
+        isinstance(typ, IntType) and _is_finite_float_int_literal(expr)
+    )
+
+
+def _is_mixed_int_float(lt: StaticType | None, rt: StaticType | None) -> bool:
+    return (isinstance(lt, _INT_LIKE_TYPES) and isinstance(rt, FloatType)) or (
+        isinstance(lt, FloatType) and isinstance(rt, _INT_LIKE_TYPES)
+    )
+
+
+def _is_safe_sum_iterable(
     expr: ast.expr,
+    start_expr: ast.expr | None,
+    start_t: StaticType | None,
     mod: ParsedModule,
     fn_sid: int,
     cfg: SSACFG,
     local_types: Mapping[str, StaticType],
 ) -> bool:
+    if start_expr is None:
+        start_is_float = False
+        start_is_safe_float = True
+    else:
+        if not isinstance(start_t, _NUMERIC_TYPES):
+            return False
+        start_is_float = isinstance(start_t, FloatType)
+        start_is_safe_float = _is_safe_float_coercible(start_expr, start_t)
     if isinstance(expr, ast.Call):
-        return _is_total_range_call(expr, mod, fn_sid, cfg, local_types)
+        if not _is_total_range_call(expr, mod, fn_sid, cfg, local_types):
+            return False
+        return not start_is_float
     if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
         if any(isinstance(e, ast.Starred) for e in expr.elts):
             return False
-        return all(
-            isinstance(_infer_expr_type_flow(e, mod, fn_sid, cfg, local_types), _NUMERIC_TYPES)
-            for e in expr.elts
-        )
+        elems = [(e, _infer_expr_type_flow(e, mod, fn_sid, cfg, local_types)) for e in expr.elts]
+        if not all(isinstance(t, _NUMERIC_TYPES) for _, t in elems):
+            return False
+        if start_is_float or any(isinstance(t, FloatType) for _, t in elems):
+            return start_is_safe_float and all(_is_safe_float_coercible(e, t) for e, t in elems)
+        return True
     typ = _infer_expr_type_flow(expr, mod, fn_sid, cfg, local_types)
     if isinstance(typ, EmptyListType):
         return True
     if isinstance(typ, TupleType):
         if not typ.elems:
             return True
-        return all(isinstance(et, _NUMERIC_TYPES) for et in typ.elems)
+        if not all(isinstance(et, _NUMERIC_TYPES) for et in typ.elems):
+            return False
+        if start_is_float or any(isinstance(et, FloatType) for et in typ.elems):
+            return start_is_safe_float and all(isinstance(et, (FloatType, BoolType)) for et in typ.elems)
+        return True
     if isinstance(typ, (ListType, SetType, FrozenSetType, SequenceType)):
-        return isinstance(typ.elem, _NUMERIC_TYPES)
+        if not isinstance(typ.elem, _NUMERIC_TYPES):
+            return False
+        if start_is_float:
+            return isinstance(typ.elem, (FloatType, BoolType))
+        if isinstance(typ.elem, FloatType):
+            return start_is_safe_float
+        return True
     return False
 
 
@@ -631,13 +672,11 @@ def _is_total_call(
             if has_starred or call.keywords:
                 return False
             if len(call.args) == 1:
-                return _is_total_numeric_iterable(call.args[0], mod, fn_sid, cfg, local_types)
+                return _is_safe_sum_iterable(call.args[0], None, None, mod, fn_sid, cfg, local_types)
             if len(call.args) == 2:
-                return _is_total_numeric_iterable(
-                    call.args[0], mod, fn_sid, cfg, local_types
-                ) and isinstance(
-                    _infer_expr_type_flow(call.args[1], mod, fn_sid, cfg, local_types),
-                    _NUMERIC_TYPES,
+                start_t = _infer_expr_type_flow(call.args[1], mod, fn_sid, cfg, local_types)
+                return _is_safe_sum_iterable(
+                    call.args[0], call.args[1], start_t, mod, fn_sid, cfg, local_types
                 )
             return False
         if short in ("list", "tuple", "set"):
@@ -846,16 +885,33 @@ def _binop_may_raise(
         return type(rval) is not int or rval < 0 or not isinstance(lt, _INT_LIKE_TYPES)
     if isinstance(op, (ast.Pow, ast.LShift)):
         return not _is_small_nonneg_int(right) or not isinstance(lt, _INT_LIKE_TYPES)
-    if isinstance(op, (ast.Div, ast.FloorDiv, ast.Mod)):
-        return (
-            not _is_nonzero_finite_number(right)
-            or not isinstance(lt, _NUMERIC_TYPES)
-            or not isinstance(rt, _NUMERIC_TYPES)
+    if isinstance(op, ast.Div):
+        return not (
+            _is_nonzero_finite_number(right)
+            and _is_safe_float_coercible(left, lt)
+            and _is_safe_float_coercible(right, rt)
+        )
+    if isinstance(op, (ast.FloorDiv, ast.Mod)):
+        return not (
+            _is_nonzero_finite_number(right)
+            and isinstance(lt, _NUMERIC_TYPES)
+            and isinstance(rt, _NUMERIC_TYPES)
+            and (
+                not _is_mixed_int_float(lt, rt)
+                or (_is_safe_float_coercible(left, lt) and _is_safe_float_coercible(right, rt))
+            )
         )
     if isinstance(op, (ast.BitAnd, ast.BitOr, ast.BitXor)):
         return not isinstance(lt, _INT_LIKE_TYPES) or not isinstance(rt, _INT_LIKE_TYPES)
     if isinstance(op, (ast.Add, ast.Sub, ast.Mult)):
-        return not isinstance(lt, _NUMERIC_TYPES) or not isinstance(rt, _NUMERIC_TYPES)
+        return not (
+            isinstance(lt, _NUMERIC_TYPES)
+            and isinstance(rt, _NUMERIC_TYPES)
+            and (
+                not _is_mixed_int_float(lt, rt)
+                or (_is_safe_float_coercible(left, lt) and _is_safe_float_coercible(right, rt))
+            )
+        )
     return True
 
 

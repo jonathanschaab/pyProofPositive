@@ -937,14 +937,22 @@ def _walk_shape_cfg(
             if isinstance(ins, AssignInstr):
                 if ins.is_ann_only or ins.expr is None:
                     continue
-                shp = _eval_shape(ins.expr, cur_st, ctx)
                 tname = ins.target.name
                 bound.add(tname)
-                cval = const_int(ins.expr)
+                cval = _eval_const_int(ins.expr, consts)
+                if cval is None and (
+                    isinstance(ins.expr, ast.Compare)
+                    or (isinstance(ins.expr, ast.UnaryOp) and isinstance(ins.expr.op, ast.Not))
+                ):
+                    bval = _eval_const_bool(ins.expr, consts)
+                    if bval is not None:
+                        cval = int(bval)
                 if cval is not None:
                     consts[tname] = cval
+                    shp: tuple[Any, ...] | None = ()
                 else:
                     consts.pop(tname, None)
+                    shp = _eval_shape(ins.expr, cur_st, ctx)
                 if shp is not None:
                     cur_env[tname] = shp
                 else:
@@ -1024,18 +1032,19 @@ def _walk_shape_cfg(
             if isinstance(ins, BranchInstr):
                 _check_cond_expr(ins.cond, cur_st, ctx)
                 cb = _eval_const_bool(ins.cond, consts)
+                true_consts, false_consts = _refine_branch_consts(ins.cond, consts)
                 if cb is not False:
                     work.append(
                         (
                             ins.true_bb,
-                            _ShapePathState(dict(cur_env), frozenset(bound), dict(consts)),
+                            _ShapePathState(dict(cur_env), frozenset(bound), true_consts),
                         )
                     )
                 if cb is not True:
                     work.append(
                         (
                             ins.false_bb,
-                            _ShapePathState(dict(cur_env), frozenset(bound), dict(consts)),
+                            _ShapePathState(dict(cur_env), frozenset(bound), false_consts),
                         )
                     )
                 break
@@ -1093,6 +1102,55 @@ def _eval_const_int(expr: ast.expr, const_ints: Mapping[str, int]) -> int | None
         if isinstance(expr.op, ast.Mod):
             return lv % rv if rv != 0 else None
     return None
+
+
+def _refine_branch_consts(
+    cond: ast.expr, consts: Mapping[str, int]
+) -> tuple[dict[str, int], dict[str, int]]:
+    """Derive constant-integer bindings implied by simple equality/inequality guards."""
+    true_consts = dict(consts)
+    false_consts = dict(consts)
+    if isinstance(cond, ast.UnaryOp) and isinstance(cond.op, ast.Not):
+        inner_true, inner_false = _refine_branch_consts(cond.operand, consts)
+        return (inner_false, inner_true)
+    if isinstance(cond, ast.BoolOp):
+        if isinstance(cond.op, ast.And):
+            for v in cond.values:
+                vt, _ = _refine_branch_consts(v, true_consts)
+                for k, val in vt.items():
+                    if k not in true_consts:
+                        true_consts[k] = val
+            return (true_consts, false_consts)
+        if isinstance(cond.op, ast.Or):
+            for v in cond.values:
+                _, vf = _refine_branch_consts(v, false_consts)
+                for k, val in vf.items():
+                    if k not in false_consts:
+                        false_consts[k] = val
+            return (true_consts, false_consts)
+        return (true_consts, false_consts)
+    if isinstance(cond, ast.Compare) and len(cond.ops) == 1 and len(cond.comparators) == 1:
+        op = cond.ops[0]
+        left = cond.left
+        right = cond.comparators[0]
+        name: str | None = None
+        cval: int | None = None
+        if isinstance(left, ast.Name):
+            c = _eval_const_int(right, consts)
+            if c is not None:
+                name, cval = left.id, c
+        if name is None and isinstance(right, ast.Name):
+            c = _eval_const_int(left, consts)
+            if c is not None:
+                name, cval = right.id, c
+        if name is not None and cval is not None:
+            if isinstance(op, ast.Eq):
+                if name not in true_consts:
+                    true_consts[name] = cval
+            elif isinstance(op, ast.NotEq):
+                if name not in false_consts:
+                    false_consts[name] = cval
+    return (true_consts, false_consts)
 
 
 def _eval_const_bool(expr: ast.expr, const_ints: Mapping[str, int]) -> bool | None:
