@@ -651,12 +651,18 @@ def build_module_scope(
     source: str,
     filename: str,
     module_name: str,
+    is_package: bool = False,
 ) -> ModuleScope:
     """Build a :class:`ModuleScope` via ``symtable`` plus exhaustive AST binding capture."""
     sym_root = symtable.symtable(source, filename, "exec")
     sym_map = _index_symtable(sym_root)
 
-    builder = _ScopeBuilder(filename=filename, module_name=module_name, sym_map=sym_map)
+    builder = _ScopeBuilder(
+        filename=filename,
+        module_name=module_name,
+        sym_map=sym_map,
+        is_package=is_package,
+    )
     builder.visit_module(tree)
     return builder.finalize(tree)
 
@@ -754,14 +760,18 @@ def _lock_ctor_kind(node: ast.AST, import_aliases: Mapping[str, str]) -> str | N
 
 
 def _resolve_import_from_module(
-    module_name: str, level: int, rel_module: str | None
+    module_name: str,
+    level: int,
+    rel_module: str | None,
+    is_package: bool = False,
 ) -> str | None:
     """Resolve the target module path of a ``from ... import ...`` statement."""
     if level == 0:
         return rel_module
     parts = module_name.split(".") if module_name and module_name != "__main__" else []
-    if len(parts) >= level:
-        base_parts = parts[: len(parts) - level]
+    drop = level - 1 if is_package else level
+    if len(parts) >= drop:
+        base_parts = parts[: len(parts) - drop]
         if rel_module:
             base_parts.extend(rel_module.split("."))
         joined = ".".join(p for p in base_parts if p)
@@ -770,12 +780,19 @@ def _resolve_import_from_module(
     return f"{dots}{rel_module}" if rel_module else dots
 
 
-def _resolve_relative_import(module_name: str, level: int, rel_module: str | None, alias_name: str) -> str:
+def _resolve_relative_import(
+    module_name: str,
+    level: int,
+    rel_module: str | None,
+    alias_name: str,
+    is_package: bool = False,
+) -> str:
     if level == 0:
         return f"{rel_module}.{alias_name}" if rel_module else alias_name
     parts = module_name.split(".") if module_name and module_name != "__main__" else []
-    if len(parts) >= level:
-        base_parts = parts[: len(parts) - level]
+    drop = level - 1 if is_package else level
+    if len(parts) >= drop:
+        base_parts = parts[: len(parts) - drop]
         if rel_module:
             base_parts.extend(rel_module.split("."))
         base_parts.append(alias_name)
@@ -933,10 +950,12 @@ class _ScopeBuilder:
         filename: str,
         module_name: str,
         sym_map: dict[tuple[str, int], symtable.SymbolTable],
+        is_package: bool = False,
     ) -> None:
         self.filename = filename
         self.module_name = module_name
         self.sym_map = sym_map
+        self.is_package = is_package
         self.scopes: dict[int, _MutableScope] = {}
         self._mod_scope: _MutableScope | None = None
         self.module_const_candidates: dict[str, bool] = {}
@@ -1134,14 +1153,20 @@ class _ScopeBuilder:
                     loc = self._loc(stmt)
                     scope.star_imports.append(loc)
                     resolved_mod = _resolve_import_from_module(
-                        self.module_name, stmt.level, stmt.module
+                        self.module_name, stmt.level, stmt.module, is_package=self.is_package
                     )
                     scope.star_import_records.append(
                         StarImportRecord(module=resolved_mod, location=loc)
                     )
                     continue
                 local_name = alias.asname or alias.name
-                full = _resolve_relative_import(self.module_name, stmt.level, stmt.module, alias.name)
+                full = _resolve_relative_import(
+                    self.module_name,
+                    stmt.level,
+                    stmt.module,
+                    alias.name,
+                    is_package=self.is_package,
+                )
                 self._bind_name(local_name, BindingKind.IMPORT_FROM, stmt, scope, import_target=full)
             return
 

@@ -105,7 +105,7 @@ class PrimitiveCostSpec:
     - ``"self_plus_all_args"``: receiver size plus sum of all positional iterable arguments
     - ``"self_strip_arg0"``: ``O(len(self))`` with no/``None`` ``chars``; ``O(len(self) + len(chars) + len(self) * len(chars))`` when explicit ``chars`` is supplied
     - ``"self_prefix_arg0"``: ``O(len(self))`` for a single string prefix/suffix; ``O(len(self) * len(arg0) + len(arg0))`` for a tuple of prefixes/suffixes
-    - ``"self_times_arg1"``: product of receiver and second arg sizes (e.g. ``str.replace``)
+    - ``"self_times_arg0_plus_arg1"``: ``O(len(self) * (len(arg0) + len(arg1)) + len(arg0))`` (e.g. ``str.replace``)
     - ``"self_elem_eq_arg0"``: linear search with element equality (``list.count``, ``list.index``, ``list.remove``): ``O(len(self))`` for constant-time comparable receiver elements or target, ``O(len(self) + len(self) * len(arg0))`` for flat scalar sequence/string/bytes targets, ``unknown`` otherwise
     - ``"pop_method"``: ``O(1)`` only for 0-arg ``pop()`` or literal ``pop(-1)``; ``O(n)`` on ``self`` otherwise
     - ``"unknown"``: data/callback-dependent bound that cannot be bounded statically without special handling
@@ -455,7 +455,7 @@ PRIMITIVE_COST_SPECS: dict[str, PrimitiveCostSpec] = {
     "str.strip": PrimitiveCostSpec(O("n"), "self_strip_arg0"),
     "str.lstrip": PrimitiveCostSpec(O("n"), "self_strip_arg0"),
     "str.rstrip": PrimitiveCostSpec(O("n"), "self_strip_arg0"),
-    "str.replace": PrimitiveCostSpec(O("n"), "self_times_arg1"),
+    "str.replace": PrimitiveCostSpec(O("n"), "self_times_arg0_plus_arg1"),
     "str.split": PrimitiveCostSpec(O("n"), "self"),
     "str.join": PrimitiveCostSpec(None, "unknown"),
     "str.format": PrimitiveCostSpec(None, "unknown"),

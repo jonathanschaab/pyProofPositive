@@ -356,6 +356,34 @@ def _invalidate_compact_dicts_in_expr(
             st.compact_dicts.discard(ln.id)
 
 
+def _is_fresh_container_expr(
+    expr: ast.expr, st: _MemState, mod: ParsedModule, sid: int
+) -> bool:
+    """Return True when ``expr`` allocates a fresh list with no prior spare capacity."""
+    if isinstance(expr, (ast.List, ast.ListComp)):
+        return True
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, (ast.Add, ast.Mult)):
+        return _infer_kind(expr, st, mod, sid) == "list"
+    if isinstance(expr, ast.Subscript) and isinstance(expr.slice, ast.Slice):
+        return _infer_kind(expr.value, st, mod, sid) == "list"
+    if isinstance(expr, ast.Call) and mod.scope is not None:
+        ref = mod.scope.resolve_call(expr.func, sid)
+        if ref.is_shadowed_builtin:
+            return False
+        if ref.canonical in ("builtins.list", "builtins.sorted"):
+            return True
+        if isinstance(expr.func, ast.Attribute) and expr.func.attr == "copy" and not expr.keywords:
+            unbound = is_unbound_container_call(expr, mod, sid)
+            recv = (
+                (expr.args[0] if len(expr.args) == 1 else None)
+                if unbound
+                else (expr.func.value if not expr.args else None)
+            )
+            if recv is not None:
+                return _infer_kind(recv, st, mod, sid) == "list"
+    return False
+
+
 @dataclass
 class _MemState:
     """Flow-sensitive symbolic environment, container lengths, and inferred kinds."""
@@ -364,6 +392,7 @@ class _MemState:
     lengths: dict[str, Any]  # var_name -> Z3 Int length (even when array value isn't encoded)
     types: dict[str, str]  # var_name -> kind string ("int"|"float"|"bool"|"str"|"bytes"|"bytearray"|"list"|"dict"|"set"|"tuple"|...)
     compact_dicts: set[str] = field(default_factory=set)
+    fresh_containers: set[str] = field(default_factory=set)
     static_types: dict[str, StaticType] = field(default_factory=dict)
 
     def copy(self) -> _MemState:
@@ -372,6 +401,7 @@ class _MemState:
             dict(self.lengths),
             dict(self.types),
             set(self.compact_dicts),
+            set(self.fresh_containers),
             dict(self.static_types),
         )
 
@@ -1394,15 +1424,21 @@ def _stmts_alloc_impl(
                     st.env.pop(nm, None)
             st.lengths.pop(nm, None)
             st.compact_dicts.discard(nm)
+            st.fresh_containers.discard(nm)
 
     def _update_binding(tgt: ast.AST, rhs: ast.expr) -> None:
         if isinstance(tgt, ast.Name):
             is_fresh_compact = _is_fresh_compact_dict_expr(rhs, cur, mod, fn_sid)
+            is_fresh_cont = _is_fresh_container_expr(rhs, cur, mod, fn_sid)
             _invalidate_compact_dicts_in_expr(rhs, cur, mod, fn_sid)
             if is_fresh_compact:
                 cur.compact_dicts.add(tgt.id)
             else:
                 cur.compact_dicts.discard(tgt.id)
+            if is_fresh_cont:
+                cur.fresh_containers.add(tgt.id)
+            else:
+                cur.fresh_containers.discard(tgt.id)
             rk = _infer_kind(rhs, cur, mod, fn_sid, callgraph=callgraph, stubs=stubs)
             rst = _infer_static_type(rhs, cur, mod, fn_sid, callgraph=callgraph, stubs=stubs)
             if rk is not None:
@@ -1443,11 +1479,16 @@ def _stmts_alloc_impl(
             for te, re in zip(tgt.elts, rhs.elts):
                 if isinstance(te, ast.Name):
                     is_fc = _is_fresh_compact_dict_expr(re, snap, mod, fn_sid)
+                    is_fcont = _is_fresh_container_expr(re, snap, mod, fn_sid)
                     _invalidate_compact_dicts_in_expr(re, cur, mod, fn_sid)
                     if is_fc:
                         cur.compact_dicts.add(te.id)
                     else:
                         cur.compact_dicts.discard(te.id)
+                    if is_fcont:
+                        cur.fresh_containers.add(te.id)
+                    else:
+                        cur.fresh_containers.discard(te.id)
                     rk = _infer_kind(re, snap, mod, fn_sid, callgraph=callgraph, stubs=stubs)
                     rst = _infer_static_type(re, snap, mod, fn_sid, callgraph=callgraph, stubs=stubs)
                     if rk is not None:
@@ -1548,6 +1589,8 @@ def _stmts_alloc_impl(
                     rn = root_name(tgt.value)
                     if rn is not None:
                         _invalidate_mem_aliases(cur, rn, _alias_map(cur), include_self=False)
+                        if isinstance(tgt.slice, ast.Slice):
+                            cur.fresh_containers.discard(rn)
                 _update_binding(tgt, stmt.value)
         elif isinstance(stmt, ast.AnnAssign):
             tb = _target_alloc(stmt.target, stmt.value)
@@ -1566,6 +1609,8 @@ def _stmts_alloc_impl(
                     rn = root_name(stmt.target.value)
                     if rn is not None:
                         _invalidate_mem_aliases(cur, rn, _alias_map(cur), include_self=False)
+                        if isinstance(stmt.target.slice, ast.Slice):
+                            cur.fresh_containers.discard(rn)
                 _update_binding(stmt.target, stmt.value)
             if isinstance(stmt.target, ast.Name):
                 ann_st = parse_type_annotation(stmt.annotation, scope=mod.scope, scope_id=fn_sid)
@@ -1626,6 +1671,8 @@ def _stmts_alloc_impl(
                         up, lo = up + alloc_u, lo + alloc_l
                         cur.lengths[nm] = new_len
                         cur.env.pop(nm, None)
+                        if lk == "list":
+                            cur.fresh_containers.discard(nm)
                     elif lk in ("list", "bytearray"):
                         rl = _iter_len_z3(stmt.value, cur, cur_pc, ctx, mod, fn_sid)
                         if rl is None:
@@ -1640,7 +1687,9 @@ def _stmts_alloc_impl(
                             return None
                         item_b = 1 if lk == "bytearray" else mem.list_append_slot_bytes
                         up = up + rl * item_b + mem.list_append_overhead_bytes
-                        lo = lo + rl * (1 if lk == "bytearray" else mem.list_slot_bytes)
+                        is_fresh = nm in cur.fresh_containers
+                        lo_item = 1 if lk == "bytearray" else (mem.list_slot_bytes if is_fresh else 0)
+                        lo = lo + rl * lo_item
                         ll = _var_len_z3(nm, cur)
                         if ll is not None:
                             cur.lengths[nm] = ll + rl
@@ -1693,6 +1742,8 @@ def _stmts_alloc_impl(
                         up, lo = up + alloc_u, lo + alloc_l
                         cur.lengths[nm] = new_len
                         cur.env.pop(nm, None)
+                        if lk == "list":
+                            cur.fresh_containers.discard(nm)
                     else:
                         hints.append(
                             Hint(
@@ -1813,6 +1864,7 @@ def _stmts_alloc_impl(
                     cur.types.pop(tgt.id, None)
                     cur.static_types.pop(tgt.id, None)
                     cur.compact_dicts.discard(tgt.id)
+                    cur.fresh_containers.discard(tgt.id)
         elif isinstance(stmt, ast.If):
             tb_alloc = _ea(stmt.test)
             if tb_alloc is None:
@@ -2338,8 +2390,9 @@ def _merge_mem_states(
         lengths[k] = tl if tl is el else z3.If(cond, tl, el)
     types = {k: v for k, v in t_st.types.items() if e_st.types.get(k) == v}
     compact_dicts = t_st.compact_dicts & e_st.compact_dicts
+    fresh_containers = t_st.fresh_containers & e_st.fresh_containers
     static_types = {k: v for k, v in t_st.static_types.items() if e_st.static_types.get(k) == v}
-    return _MemState(env, lengths, types, compact_dicts, static_types)
+    return _MemState(env, lengths, types, compact_dicts, fresh_containers, static_types)
 
 
 def _prepare_loop_mem_state(
@@ -2599,6 +2652,7 @@ def _prepare_loop_mem_state(
 
     for nm in sorted(mv):
         out.compact_dicts.discard(nm)
+        out.fresh_containers.discard(nm)
         if nm in out.env:
             fr = havoc_symval(ctx, f"lp_{nm}", out.env[nm])
             if fr is not None:
@@ -2631,6 +2685,7 @@ def _invalidate_mem_aliases(
         state.lengths.pop(nm, None)
         state.env.pop(nm, None)
         state.compact_dicts.discard(nm)
+        state.fresh_containers.discard(nm)
 
 
 def _apply_expr_length_mutation(
@@ -2696,10 +2751,12 @@ def _apply_expr_length_mutation(
                         state.lengths.pop(rn, None)
                     state.env.pop(rn, None)
             elif attr == "clear":
+                state.fresh_containers.discard(rn)
                 state.lengths[rn] = z3.IntVal(0)
                 state.env.pop(rn, None)
             elif attr in ("pop", "popitem", "remove", "discard"):
                 state.compact_dicts.discard(rn)
+                state.fresh_containers.discard(rn)
                 cur_l = _var_len_z3(rn, state)
                 if cur_l is not None:
                     state.lengths[rn] = _nonneg(cur_l - 1)
@@ -2715,8 +2772,10 @@ def _apply_expr_length_mutation(
 
 
 def _seq_alloc_unit(kind: str, mem: MemoryModel) -> _SeqAllocUnit:
+    lo_str_hdr = min(41, mem.str_header_bytes)
+    lo_str_char = min(1, mem.str_char_bytes)
     if kind == "str":
-        return _SeqAllocUnit(mem.str_header_bytes, mem.str_char_bytes, mem.str_header_bytes, mem.str_char_bytes)
+        return _SeqAllocUnit(mem.str_header_bytes, mem.str_char_bytes, lo_str_hdr, lo_str_char)
     if kind == "bytes":
         return _SeqAllocUnit(mem.bytes_header_bytes, 1, mem.bytes_header_bytes, 1)
     if kind == "bytearray":
@@ -2733,8 +2792,16 @@ def _seq_alloc_unit(kind: str, mem: MemoryModel) -> _SeqAllocUnit:
             mem.bytes_header_bytes,
             _BYTEARRAY_HEADER_BYTES,
         )
+        lo_hdrs = (
+            mem.list_header_bytes,
+            mem.tuple_header_bytes,
+            lo_str_hdr,
+            mem.bytes_header_bytes,
+            _BYTEARRAY_HEADER_BYTES,
+        )
         items = (mem.list_slot_bytes, mem.tuple_slot_bytes, mem.str_char_bytes, 1)
-        return _SeqAllocUnit(max(hdrs), max(items), min(hdrs), min(items))
+        lo_items = (mem.list_slot_bytes, mem.tuple_slot_bytes, lo_str_char, 1)
+        return _SeqAllocUnit(max(hdrs), max(items), min(lo_hdrs), min(lo_items))
     return _SeqAllocUnit(
         mem.list_header_bytes, mem.list_slot_bytes, mem.list_header_bytes, mem.list_slot_bytes
     )
@@ -3379,11 +3446,12 @@ def _expr_alloc_bytes(
             return _AllocBound(tu, tl)
 
         if isinstance(node, ast.JoinedStr):
-            tu, tl = z3.IntVal(mem.str_header_bytes), z3.IntVal(mem.str_header_bytes)
+            str_u = _seq_alloc_unit("str", mem)
+            tu, tl = z3.IntVal(str_u.up_hdr), z3.IntVal(str_u.lo_hdr)
             for part in node.values:
                 if isinstance(part, ast.Constant) and isinstance(part.value, str):
-                    add_b = len(part.value) * mem.str_char_bytes
-                    tu, tl = tu + add_b, tl + add_b
+                    nch = len(part.value)
+                    tu, tl = tu + nch * str_u.up_item, tl + nch * str_u.lo_item
                 elif isinstance(part, ast.FormattedValue):
                     vb = _rec(part.value, st, pc, sid)
                     if vb is None:
@@ -3400,11 +3468,11 @@ def _expr_alloc_bytes(
                                 "Use strings with statically known lengths inside f-strings.",
                             )
                             return None
-                        tu = tu + pl * mem.str_char_bytes
-                        tl = tl + pl * mem.str_char_bytes
+                        tu = tu + pl * str_u.up_item
+                        tl = tl + pl * str_u.lo_item
                     elif isinstance(part.value, ast.Constant):
-                        add_b = len(str(part.value.value)) * mem.str_char_bytes
-                        tu, tl = tu + add_b, tl + add_b
+                        nch = len(str(part.value.value))
+                        tu, tl = tu + nch * str_u.up_item, tl + nch * str_u.lo_item
                     else:
                         _note(
                             ReasonCode.MEMORY_UNPROVEN,
@@ -3652,8 +3720,10 @@ def _expr_alloc_bytes(
                 return _AllocBound(tu, tl)
             if isinstance(arg0, ast.Constant):
                 nch = len(str(arg0.value) if canon == "builtins.str" else repr(arg0.value))
-                add_b = mem.str_header_bytes + nch * mem.str_char_bytes
-                return _AllocBound(tu + add_b, tl + add_b)
+                str_u = _seq_alloc_unit("str", mem)
+                add_u = str_u.up_hdr + nch * str_u.up_item
+                add_l = str_u.lo_hdr + nch * str_u.lo_item
+                return _AllocBound(tu + add_u, tl + add_l)
             _note(
                 ReasonCode.MEMORY_UNPROVEN,
                 f"`{canon}` allocation on line {node.lineno} depends on dynamic value formatting.",
@@ -3767,13 +3837,19 @@ def _expr_alloc_bytes(
             if attr in ("append", "insert") and (rkind in ("list", "bytearray") or short_canon in ("list.append", "list.insert")):
                 slot = 1 if rkind == "bytearray" else mem.list_append_slot_bytes
                 elem = 0 if rkind == "bytearray" else mem.int_bytes
-                return _AllocBound(tu + slot + elem + mem.list_append_overhead_bytes, tl + (1 if rkind == "bytearray" else mem.list_slot_bytes))
+                rn = recv.id if isinstance(recv, ast.Name) else None
+                is_fresh = rn is not None and rn in st.fresh_containers
+                lo_add = 1 if rkind == "bytearray" else (mem.list_slot_bytes if is_fresh else 0)
+                return _AllocBound(tu + slot + elem + mem.list_append_overhead_bytes, tl + lo_add)
             if attr == "extend" and (rkind in ("list", "bytearray") or short_canon == "list.extend"):
                 if len(margs) == 1:
                     cnt = _iter_len_z3(margs[0], st, pc, ctx, mod, sid)
                     if cnt is not None:
                         slot = 1 if rkind == "bytearray" else mem.list_append_slot_bytes
-                        return _AllocBound(tu + cnt * slot + mem.list_append_overhead_bytes, tl + cnt * (1 if rkind == "bytearray" else mem.list_slot_bytes))
+                        rn = recv.id if isinstance(recv, ast.Name) else None
+                        is_fresh = rn is not None and rn in st.fresh_containers
+                        lo_item = 1 if rkind == "bytearray" else (mem.list_slot_bytes if is_fresh else 0)
+                        return _AllocBound(tu + cnt * slot + mem.list_append_overhead_bytes, tl + cnt * lo_item)
                 return None
             if attr == "sort" and (rkind == "list" or short_canon == "list.sort"):
                 if any(kw.arg == "key" for kw in node.keywords) or recv is None:
@@ -3825,8 +3901,8 @@ def _expr_alloc_bytes(
                     up_add = z3.If(rlen <= 0, z3.IntVal(mem.dict_empty_bytes), base_up + retained)
                     return _AllocBound(tu + up_add, tl + base_lo)
                 if rkind == "set" or short_canon == "set.copy":
-                    add = mem.set_header_bytes + rlen * mem.set_entry_bytes
-                    return _AllocBound(tu + add, tl + add)
+                    add_u = mem.set_header_bytes + rlen * mem.set_entry_bytes
+                    return _AllocBound(tu + add_u, tl + mem.set_header_bytes)
                 if rkind == "list" or short_canon == "list.copy":
                     add = mem.list_header_bytes + rlen * mem.list_slot_bytes
                     return _AllocBound(tu + add, tl + add)

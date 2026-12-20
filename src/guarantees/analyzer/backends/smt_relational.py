@@ -59,6 +59,7 @@ from guarantees.analyzer.backends.smt_single import (
     ReturnOutcome,
     WitnessValidationResult,
     WitnessValidationStatus,
+    _normalize_workspace_funcs,
     _PathState,
     _SymRunner,
     build_overapprox_hint,
@@ -2775,6 +2776,8 @@ def check_roundtrip(
     inv_fn, inv_mod = inv_pair
 
     eff_ws: _WorkspaceMap = workspace_funcs if workspace_funcs is not None else callgraph.functions
+    norm_ws = _normalize_workspace_funcs(eff_ws, mod)
+    assert norm_ws is not None
     from guarantees.analyzer.gatekeeper import _check_fn_recursive
 
     if inv_mod.scope is None:
@@ -2798,8 +2801,8 @@ def check_roundtrip(
         module=inv_mod,
         scope=inv_mod.scope,
         stubs=stubs,
-        workspace_funcs={k: pair[0] for k, pair in eff_ws.items()},
-        workspace_modules={k: pair[1] for k, pair in eff_ws.items()},
+        workspace_funcs={k: pair[0] for k, pair in norm_ws.items()},
+        workspace_modules={k: pair[1] for k, pair in norm_ws.items()},
         infer_private_helpers=True,
         is_root=False,
         visited=set(),

@@ -206,6 +206,7 @@ class ParsedModule:
     functions_by_qualname: Mapping[str, ParsedFunction]
     diagnostics: tuple[ParseDiagnostic, ...]
     is_stub: bool = False
+    is_package: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.functions_by_id, MappingProxyType):
@@ -224,6 +225,7 @@ def _error_module(
     lines: tuple[str, ...],
     diag: ParseDiagnostic,
     is_stub: bool,
+    is_package: bool = False,
 ) -> ParsedModule:
     return ParsedModule(
         filename=filename,
@@ -237,6 +239,7 @@ def _error_module(
         functions_by_qualname=MappingProxyType({}),
         diagnostics=(diag,),
         is_stub=is_stub,
+        is_package=is_package,
     )
 
 
@@ -249,6 +252,7 @@ def parse_file(
 ) -> ParsedModule:
     """Read and parse a Python source file or ``.guarantees.pyi`` stub safely."""
     resolved = path.resolve()
+    is_pkg = resolved.stem == "__init__"
     mod_name = module_name or infer_module_name(resolved, search_root=search_root)
     try:
         with tokenize.open(resolved) as fh:
@@ -267,8 +271,11 @@ def parse_file(
             lines=(),
             diag=diag,
             is_stub=is_stub,
+            is_package=is_pkg,
         )
-    return parse_source(text, filename=str(resolved), module_name=mod_name, is_stub=is_stub)
+    return parse_source(
+        text, filename=str(resolved), module_name=mod_name, is_stub=is_stub, is_package=is_pkg
+    )
 
 
 def parse_source(
@@ -277,12 +284,14 @@ def parse_source(
     filename: str = "<string>",
     module_name: str = "__main__",
     is_stub: bool = False,
+    is_package: bool | None = None,
 ) -> ParsedModule:
     """Parse Python source into a :class:`ParsedModule` with aligned comment annotations."""
+    is_pkg = Path(filename).stem == "__init__" if is_package is None else is_package
     lines = tuple(source.splitlines())
     try:
         tree = ast.parse(source, filename=filename)
-        scope = build_module_scope(tree, source, filename, module_name)
+        scope = build_module_scope(tree, source, filename, module_name, is_package=is_pkg)
     except SyntaxError as exc:
         loc = SourceLocation(
             file=filename,
@@ -302,6 +311,7 @@ def parse_source(
             lines=lines,
             diag=diag,
             is_stub=is_stub,
+            is_package=is_pkg,
         )
 
     comments_by_line, comment_diags = _extract_annotation_comments(source, filename, lines)
@@ -344,6 +354,7 @@ def parse_source(
         functions_by_qualname=by_qual,
         diagnostics=tuple(module_diags),
         is_stub=is_stub,
+        is_package=is_pkg,
     )
 
 

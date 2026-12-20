@@ -3246,7 +3246,7 @@ def _primitive_operand_size(
             return s_self.mul(s_arg)
         except InvalidSpecError:
             return None
-    if size_source == "self_times_arg1":
+    if size_source == "self_times_arg0_plus_arg1":
         if (
             recv_expr is None
             or len(pos_args) < 2
@@ -3256,11 +3256,12 @@ def _primitive_operand_size(
         ):
             return None
         s_self = _sz(recv_expr)
-        s_arg = _sz(pos_args[1])
-        if s_self is None or s_arg is None:
+        s_arg0 = _sz(pos_args[0])
+        s_arg1 = _sz(pos_args[1])
+        if s_self is None or s_arg0 is None or s_arg1 is None:
             return None
         try:
-            return s_self.mul(s_arg)
+            return s_self.mul(s_arg0.add(s_arg1)).add(s_arg0)
         except InvalidSpecError:
             return None
     if size_source == "self_elem_eq_arg0":

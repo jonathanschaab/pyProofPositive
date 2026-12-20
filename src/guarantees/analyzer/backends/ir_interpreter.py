@@ -305,6 +305,39 @@ def _is_const_value(val: Any) -> bool:
     return False
 
 
+def _eval_immutable_const_literal(node: ast.expr) -> tuple[Any] | None:
+    """Safely evaluate a constant literal AST node without calling ``eval()``.
+
+    Returns a 1-tuple ``(value,)`` on success so ``None`` is distinguishable
+    from an unsupported expression.
+    """
+    if isinstance(node, ast.Constant) and isinstance(node.value, _IMMUTABLE_SCALARS):
+        return (node.value,)
+    if isinstance(node, ast.UnaryOp):
+        inner = _eval_immutable_const_literal(node.operand)
+        if inner is None:
+            return None
+        val = inner[0]
+        if isinstance(node.op, ast.Not):
+            return (not val,)
+        if isinstance(node.op, ast.USub) and isinstance(val, (int, float)):
+            return (-val,)
+        if isinstance(node.op, ast.UAdd) and isinstance(val, (int, float)):
+            return (+val,)
+        if isinstance(node.op, ast.Invert) and isinstance(val, int):
+            return (~val,)
+        return None
+    if isinstance(node, ast.Tuple) and len(node.elts) <= 64:
+        items: list[Any] = []
+        for elt in node.elts:
+            res = _eval_immutable_const_literal(elt)
+            if res is None:
+                return None
+            items.append(res[0])
+        return (tuple(items),)
+    return None
+
+
 def _var_bigo(var: str) -> BigO:
     return BigO.from_terms([Term.from_maps(poly_exps={var: Fraction(1)})])
 
@@ -2465,6 +2498,29 @@ class _SSAInterpreter:
             raise InterpreterUnsupportedError("Cannot bound exponentiation with non-constant exponent.")
         return base**exp
 
+    def _resolve_immutable_constant(self, name: str, sid: int) -> tuple[Any] | None:
+        if (
+            self.mod.tree is None
+            or self.mod.scope is None
+            or name not in self.mod.scope.immutable_constants
+        ):
+            return None
+        if sid in self.mod.scope.scopes and self.mod.scope.resolve_name(name, sid).kind != "global":
+            return None
+        for stmt in self.mod.tree.body:
+            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+                tgt = stmt.targets[0]
+                if isinstance(tgt, ast.Name) and tgt.id == name:
+                    return _eval_immutable_const_literal(stmt.value)
+            elif (
+                isinstance(stmt, ast.AnnAssign)
+                and isinstance(stmt.target, ast.Name)
+                and stmt.target.id == name
+                and stmt.value is not None
+            ):
+                return _eval_immutable_const_literal(stmt.value)
+        return None
+
     def eval_expr(
         self,
         node: ast.AST,
@@ -2482,6 +2538,10 @@ class _SSAInterpreter:
             if node.id in env:
                 val = env[node.id]
                 return (val, consts.get(node.id, False) and _is_const_value(val))
+            const_hit = self._resolve_immutable_constant(node.id, sid)
+            if const_hit is not None:
+                val = const_hit[0]
+                return (copy.deepcopy(val), _is_const_value(val))
             if node.id in _SAFE_EXCEPTION_CLASSES:
                 return (_SAFE_EXCEPTION_CLASSES[node.id], False)
             if node.id in _SAFE_BUILTIN_TYPES:
@@ -4054,16 +4114,32 @@ class _SSAInterpreter:
                     if cnt >= 0:
                         max_reps = min(max_reps, cnt)
                     est = len(recv) + max_reps * max(0, len(new_s) - len(old_s))
-                self._check_seq_alloc(max(len(recv), est), "str.replace")
+                alloc_est = max(len(recv), est)
+                self._check_seq_alloc(alloc_est, "str.replace")
+                scan_work = len(recv) * max(1, len(old_s))
+                if scan_work > alloc_est:
+                    self._step(scan_work - alloc_est)
                 if self.track_bigo and len(recv) > 0:
-                    if recv_sz is None or arg_nodes[1] is None:
+                    if (
+                        recv_sz is None
+                        or len(arg_nodes) < 2
+                        or arg_nodes[0] is None
+                        or arg_nodes[1] is None
+                    ):
                         raise InterpreterUnsupportedError("Cannot bound `str.replace` complexity.")
+                    osz = expr_size_bigo(
+                        arg_nodes[0], self.size_map, var_sizes=live_sizes, mod=self.mod, scope_id=sid
+                    )
+                    if osz is None:
+                        raise InterpreterUnsupportedError("Cannot bound `str.replace` pattern size.")
                     nsz = expr_size_bigo(
                         arg_nodes[1], self.size_map, var_sizes=live_sizes, mod=self.mod, scope_id=sid
                     )
                     if nsz is None:
                         raise InterpreterUnsupportedError("Cannot bound `str.replace` replacement size.")
-                    self._record_bigo(self._safe_mul_bigo(recv_sz, nsz, "str.replace"))
+                    self._record_bigo(
+                        self._safe_mul_bigo(recv_sz, osz.add(nsz), "str.replace").add(osz)
+                    )
                 res = recv.replace(*args, **kwargs)
                 return (res, recv_c and args_c)
 

@@ -3086,7 +3086,17 @@ def encode_returns_bounds(
     z3 = require_z3()
     checks: list[Any] = []
     if bounds:
-        if isinstance(ret_sv.typ, IntType):
+        ret_typ = flatten_optional_type(ret_sv.typ)
+        if isinstance(ret_typ, OptionalType) and isinstance(
+            ret_typ.inner, (IntType, FloatType)
+        ):
+            inner_checks = encode_returns_bounds(unwrap_opt(ret_sv), bounds, None, ctx)
+            checks.append(
+                z3.And(z3.Not(ret_sv.is_none), *inner_checks)
+                if inner_checks
+                else z3.Not(ret_sv.is_none)
+            )
+        elif isinstance(ret_typ, IntType):
             for key, bval in bounds.items():
                 if type(bval) is int:
                     checks.append(_int_bound(key, ret_sv.val, z3.IntVal(bval)))
@@ -3099,7 +3109,7 @@ def encode_returns_bounds(
                         ctx.caller.location,
                         "Provide finite int or float bounds to @returns.",
                     )
-        elif isinstance(ret_sv.typ, FloatType):
+        elif isinstance(ret_typ, FloatType):
             for key, bval in bounds.items():
                 if type(bval) is int:
                     op = _bound_key_to_cmpop(key)

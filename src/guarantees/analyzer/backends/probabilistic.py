@@ -864,14 +864,20 @@ def _stmts_may_raise_at_runtime(
                 if not _is_nonzero_finite_number(node.right):
                     return True
             elif isinstance(node.op, (ast.Pow, ast.LShift)):
-                if not _is_small_nonneg_int(node.right):
+                if not _is_small_nonneg_int(node.right) or not isinstance(
+                    _infer_expr_static_type_simple(node.left, mod, fn_sid, cfg),
+                    _INT_LIKE_TYPES,
+                ):
                     return True
         elif isinstance(node, ast.AugAssign):
             if isinstance(node.op, (ast.Div, ast.FloorDiv, ast.Mod)):
                 if not _is_nonzero_finite_number(node.value):
                     return True
             elif isinstance(node.op, (ast.Pow, ast.LShift)):
-                if not _is_small_nonneg_int(node.value):
+                if not _is_small_nonneg_int(node.value) or not isinstance(
+                    _infer_expr_static_type_simple(node.target, mod, fn_sid, cfg),
+                    _INT_LIKE_TYPES,
+                ):
                     return True
         elif isinstance(node, ast.Subscript):
             if not isinstance(node.slice, ast.Slice):

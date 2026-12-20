@@ -1498,15 +1498,27 @@ class _SSABuilder:
                         isinstance(pos_args[0], ast.Constant) and isinstance(pos_args[0].value, str)
                     )
                     _emit_tick("n" if is_const_str else "n^2", recv)
-            elif spec.size_source in ("self_times_arg1", "self_times_arg0"):
-                invalid_replace = spec.size_source == "self_times_arg1" and (
+            elif spec.size_source == "self_times_arg0_plus_arg1":
+                invalid_replace = (
                     len(pos_args) < 2
                     or len(pos_args) > 3
                     or any(kw.arg != "count" for kw in node.keywords)
                     or (len(pos_args) == 3 and bool(node.keywords))
                 )
-                invalid_find = spec.size_source == "self_times_arg0" and (not pos_args or bool(node.keywords))
-                if has_variadic or recv is None or invalid_replace or invalid_find:
+                if has_variadic or recv is None or invalid_replace:
+                    _emit_tick("unknown", is_unknown=True)
+                elif (
+                    isinstance(pos_args[0], ast.Constant)
+                    and isinstance(pos_args[0].value, str)
+                    and isinstance(pos_args[1], ast.Constant)
+                    and isinstance(pos_args[1].value, str)
+                ):
+                    _emit_tick("n", recv)
+                else:
+                    _emit_tick("n^2", recv)
+            elif spec.size_source == "self_times_arg0":
+                invalid_find = not pos_args or bool(node.keywords)
+                if has_variadic or recv is None or invalid_find:
                     _emit_tick("unknown", is_unknown=True)
                 else:
                     _emit_tick("n^2", recv)
