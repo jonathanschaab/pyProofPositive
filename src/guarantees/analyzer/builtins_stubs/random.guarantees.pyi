@@ -30,7 +30,6 @@ def choice(seq: object) -> object: ...
 @nondeterministic
 @impure
 @no_io
-@non_blocking
 @terminates
 @no_raise(allowed=(TypeError,))
 @complexity(O("n"))

@@ -156,6 +156,7 @@ class TaintFinding:
     kind: str  # "return" | "sink" | "exception" | "global" | "param" | "branch" | "index" | "divisor"
     secret_sources: frozenset[str]
     expr: ast.expr | None = None
+    smt_refinable: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -593,9 +594,15 @@ def check_no_leak(
             location=spec.location,
         )
 
-    # For pure return-only candidate leaks with no side effects or inconclusive stops,
-    # try semantic non-interference via Z3 2-way self-composition. MissingBackendError propagates.
-    if findings and not has_side_effects and not inconclusives and all(f.kind == "return" for f in findings):
+    # For pure return or SMT-refinable fault-channel candidate leaks with no side effects
+    # or inconclusive stops, try semantic non-interference via Z3 2-way self-composition.
+    # MissingBackendError propagates.
+    if (
+        findings
+        and not has_side_effects
+        and not inconclusives
+        and all(f.kind == "return" or f.smt_refinable for f in findings)
+    ):
         from guarantees.analyzer.backends.smt_relational import refine_no_leak_smt
 
         refined = refine_no_leak_smt(
@@ -1100,6 +1107,8 @@ def _run_taint_cfg(
         desc: str,
         cur_exc_acc: set[str],
         scope_id: int,
+        *,
+        smt_refinable: bool = False,
     ) -> None:
         eff = fault_taint | pc
         if not eff:
@@ -1117,8 +1126,31 @@ def _run_taint_cfg(
                         location=loc,
                         kind="exception",
                         secret_sources=eff,
+                        smt_refinable=smt_refinable,
                     )
                 )
+
+    def _record_mixed_float_overflow(
+        op: ast.operator,
+        lhs: _TaintVal,
+        rhs: _TaintVal,
+        pc: frozenset[str],
+        bb: BasicBlock,
+        loc: SourceLocation,
+        desc: str,
+        cur_exc_acc: set[str],
+        scope_id: int,
+    ) -> None:
+        if not isinstance(op, (ast.Add, ast.Sub, ast.Mult, ast.FloorDiv, ast.Mod)):
+            return
+        if lhs.type_name == "float" and (rhs.taint or pc) and rhs.type_name in ("int", "bool", None):
+            _record_fault_channel(
+                bb, rhs.taint, pc, ("OverflowError",), loc, desc, cur_exc_acc, scope_id, smt_refinable=True
+            )
+        elif rhs.type_name == "float" and (lhs.taint or pc) and lhs.type_name in ("int", "bool", None):
+            _record_fault_channel(
+                bb, lhs.taint, pc, ("OverflowError",), loc, desc, cur_exc_acc, scope_id, smt_refinable=True
+            )
 
     def _bind_name(
         name: str,
@@ -1319,6 +1351,13 @@ def _run_taint_cfg(
                     _record_fault_channel(
                         bb, rhs.taint, pc, ("ZeroDivisionError",), loc, f"`{ast.unparse(tgt)} ...=`", cur_exc_acc, scope_id
                     )
+                if isinstance(aug_op, ast.Div) and (prev.taint or pc) and prev.type_name in ("int", "bool", None):
+                    _record_fault_channel(
+                        bb, prev.taint, pc, ("OverflowError",), loc, f"`{ast.unparse(tgt)} ...=`", cur_exc_acc, scope_id, smt_refinable=True
+                    )
+                _record_mixed_float_overflow(
+                    aug_op, prev, rhs, pc, bb, loc, f"`{ast.unparse(tgt)} ...=`", cur_exc_acc, scope_id
+                )
                 combined_t = prev.taint | rhs.taint
                 if prev.type_name not in _SCALAR_TYPE_NAMES and prev.type_name not in ("str", "bytes", "tuple", "frozenset", "None"):
                     _mutate_cells(prev.cells, combined_t, pc, ct, gt, loc, f"`{ast.unparse(tgt)} ...=`")
@@ -1361,6 +1400,22 @@ def _run_taint_cfg(
             if aug_op is not None and isinstance(aug_op, (ast.Div, ast.FloorDiv, ast.Mod)) and (rhs.taint or pc):
                 _record_fault_channel(
                     bb, rhs.taint, pc, ("ZeroDivisionError",), loc, f"`{ast.unparse(tgt)}`", cur_exc_acc, scope_id
+                )
+            if aug_op is not None and isinstance(aug_op, ast.Div) and (base_val.taint or sl_val.taint or pc):
+                _record_fault_channel(
+                    bb, base_val.taint | sl_val.taint, pc, ("OverflowError",), loc, f"`{ast.unparse(tgt)}`", cur_exc_acc, scope_id, smt_refinable=True
+                )
+            if aug_op is not None:
+                _record_mixed_float_overflow(
+                    aug_op,
+                    _TaintVal(base_val.taint | sl_val.taint, base_val.cells, None),
+                    rhs,
+                    pc,
+                    bb,
+                    loc,
+                    f"`{ast.unparse(tgt)}`",
+                    cur_exc_acc,
+                    scope_id,
                 )
             # Include slice taint in stored container taint (`arr[secret] = 1; return arr[2]`).
             stored_t = rhs.taint | sl_val.taint
@@ -1523,8 +1578,25 @@ def _run_taint_cfg(
         if target is not None:
             ckey, cfn, cmod = target
             c_params = cfn.param_names()
-            c_taints = {p: (elem_val.taint if i == 0 else frozenset()) for i, p in enumerate(c_params)}
-            c_owners = {p: (elem_val.cells if i == 0 else frozenset()) for i, p in enumerate(c_params)}
+            synth_call = ast.Call(func=cb_expr, args=[], keywords=[])
+            is_bound = (
+                isinstance(cb_expr, ast.Attribute)
+                and cfn.has_implicit_receiver()
+                and (cfn.is_classmethod or not _is_unbound_method_call(synth_call, scope, scope_id))
+            )
+            if is_bound:
+                recv_v = _eval_expr(cb_expr.value, pc, bb, vt, vc, vty, ct, gt, cur_exc_acc, scope_id)
+                c_taints = {
+                    p: (recv_v.taint if i == 0 else (elem_val.taint if i == 1 else frozenset()))
+                    for i, p in enumerate(c_params)
+                }
+                c_owners = {
+                    p: (recv_v.cells if i == 0 else (elem_val.cells if i == 1 else frozenset()))
+                    for i, p in enumerate(c_params)
+                }
+            else:
+                c_taints = {p: (elem_val.taint if i == 0 else frozenset()) for i, p in enumerate(c_params)}
+                c_owners = {p: (elem_val.cells if i == 0 else frozenset()) for i, p in enumerate(c_params)}
             sub = _analyze_taint_function(
                 fn_key=ckey,
                 fn=cfn,
@@ -1681,6 +1753,10 @@ def _run_taint_cfg(
                     _record_fault_channel(
                         bb, rv.taint, pc, ("ZeroDivisionError", "OverflowError"), loc, f"`{ast.unparse(expr)}`", cur_exc_acc, scope_id
                     )
+                if isinstance(expr.op, ast.Div) and (lv.taint or pc) and lv.type_name in ("int", "bool", None):
+                    _record_fault_channel(
+                        bb, lv.taint, pc, ("OverflowError",), loc, f"`{ast.unparse(expr)}`", cur_exc_acc, scope_id, smt_refinable=True
+                    )
             elif isinstance(expr.op, ast.Pow):
                 if ctx.mode == "constant_time" and (rv.taint or lv.taint):
                     sec = rv.taint | lv.taint
@@ -1753,6 +1829,9 @@ def _run_taint_cfg(
                             expr=None,
                         )
                     )
+            _record_mixed_float_overflow(
+                expr.op, lv, rv, pc, bb, loc, f"`{ast.unparse(expr)}`", cur_exc_acc, scope_id
+            )
             res_t: str | None = None
             if lv.type_name in _SCALAR_TYPE_NAMES and rv.type_name in _SCALAR_TYPE_NAMES:
                 res_t = "float" if ("float" in (lv.type_name, rv.type_name) or isinstance(expr.op, ast.Div)) else "int"

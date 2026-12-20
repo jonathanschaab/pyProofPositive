@@ -56,6 +56,7 @@ from guarantees.analyzer.results import (
     SourceLocation,
 )
 from guarantees.analyzer.scope import (
+    BindingKind,
     ModuleScope,
     ScopeInfo,
     collect_pattern_names,
@@ -119,6 +120,19 @@ class SharedAccess:
 
 @dataclass
 class _FnConcurrencyData:
+    """Per-function concurrency summary.
+
+    Callee-boundary invariant: when merging a callee summary into its caller
+    inside ``_scan_expr``, every lock-ID-bearing field (``accesses`` — both
+    ``held_locks`` and ``raw_held_locks`` — ``edges``, ``acquired_locks``,
+    ``self_deadlocks``, ``multi_instance_deadlocks``, ``unmatched``,
+    ``exit_min_depth``, ``exit_max_depth``, ``exc_exit_min_depth``, and
+    ``exc_exit_max_depth``) must be mapped back into the caller's lock
+    namespace via ``_map_callee_lock_back`` / ``_map_lock_pair_back``.
+    (``dynamic_locks`` holds raw expression text, ``spec_violations`` is only
+    populated on entrypoints, and ``unsupported`` carries no lock IDs.)
+    """
+
     accesses: list[SharedAccess] = field(default_factory=list)
     edges: list[LockEdge] = field(default_factory=list)
     acquired_locks: set[str] = field(default_factory=set)
@@ -837,12 +851,172 @@ def _collect_local_immutable_names(
     return frozenset(known)
 
 
-def _is_global_init_immutable(name: str, mod: ParsedModule) -> bool:
-    """Return True when module-level binding ``name`` is initialized to (and only rebound as) an immutable value."""
+_ALLOWED_IMMUTABLE_BINDING_KINDS: frozenset[BindingKind] = frozenset(
+    {
+        BindingKind.ASSIGN,
+        BindingKind.ANN_ASSIGN,
+        BindingKind.AUG_ASSIGN,
+        BindingKind.WALRUS,
+    }
+)
+
+
+def _target_writes_module_attr(
+    target: ast.AST,
+    oscope: ModuleScope,
+    scope_id: int,
+    target_mod_name: str,
+    attr_name: str,
+) -> bool:
+    if isinstance(target, ast.Attribute):
+        chain = extract_attr_chain(target)
+        if chain is not None and len(chain) >= 2 and chain[-1] == attr_name:
+            root = chain[0]
+            bind_sid = oscope.resolve_binding_scope(root, scope_id)
+            if bind_sid is not None:
+                recs = oscope.scopes[bind_sid].bindings.get(root, ())
+                for rec in recs:
+                    if rec.kind not in (BindingKind.IMPORT, BindingKind.IMPORT_FROM):
+                        continue
+                    if rec.import_target is None:
+                        continue
+                    resolved = ".".join([rec.import_target, *chain[1:-1]])
+                    if resolved == target_mod_name:
+                        return True
+        return False
+    if isinstance(target, (ast.Tuple, ast.List)):
+        return any(
+            _target_writes_module_attr(elt, oscope, scope_id, target_mod_name, attr_name)
+            for elt in target.elts
+        )
+    if isinstance(target, ast.Starred):
+        return _target_writes_module_attr(
+            target.value, oscope, scope_id, target_mod_name, attr_name
+        )
+    return False
+
+
+def _tree_writes_module_attr(
+    tree: ast.Module,
+    oscope: ModuleScope,
+    target_mod_name: str,
+    attr_name: str,
+) -> bool:
+    stack: list[tuple[ast.AST, int]] = [(tree, id(tree))]
+    while stack:
+        node, sid = stack.pop()
+        cur_sid = id(node) if id(node) in oscope.scopes else sid
+        if isinstance(node, ast.Assign):
+            if any(
+                _target_writes_module_attr(t, oscope, cur_sid, target_mod_name, attr_name)
+                for t in node.targets
+            ):
+                return True
+        elif isinstance(node, ast.AnnAssign):
+            if node.value is not None and _target_writes_module_attr(
+                node.target, oscope, cur_sid, target_mod_name, attr_name
+            ):
+                return True
+        elif isinstance(node, ast.AugAssign):
+            if _target_writes_module_attr(
+                node.target, oscope, cur_sid, target_mod_name, attr_name
+            ):
+                return True
+        elif isinstance(node, ast.Delete):
+            if any(
+                _target_writes_module_attr(t, oscope, cur_sid, target_mod_name, attr_name)
+                for t in node.targets
+            ):
+                return True
+        elif isinstance(node, (ast.For, ast.AsyncFor)):
+            if _target_writes_module_attr(
+                node.target, oscope, cur_sid, target_mod_name, attr_name
+            ):
+                return True
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            if any(
+                item.optional_vars is not None
+                and _target_writes_module_attr(
+                    item.optional_vars, oscope, cur_sid, target_mod_name, attr_name
+                )
+                for item in node.items
+            ):
+                return True
+        elif isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            if any(
+                _target_writes_module_attr(
+                    gen.target, oscope, cur_sid, target_mod_name, attr_name
+                )
+                for gen in node.generators
+            ):
+                return True
+        for child in ast.iter_child_nodes(node):
+            stack.append((child, cur_sid))
+    return False
+
+
+def _has_cross_module_attr_write(
+    name: str,
+    target_mod: ParsedModule,
+    modules_by_name: Mapping[str, ParsedModule] | None,
+) -> bool:
+    """Return True if another module imports ``target_mod`` and writes to ``<alias>.<name>``."""
+    if not modules_by_name:
+        return False
+    target_name = target_mod.module_name
+    for omod in modules_by_name.values():
+        if omod is target_mod or omod.module_name == target_name:
+            continue
+        if omod.scope is None or omod.tree is None:
+            continue
+        oscope = omod.scope
+        has_candidate_import = any(
+            rec.kind in (BindingKind.IMPORT, BindingKind.IMPORT_FROM)
+            and rec.import_target is not None
+            and (
+                rec.import_target == target_name
+                or target_name.startswith(f"{rec.import_target}.")
+            )
+            for sc in oscope.scopes.values()
+            for recs in sc.bindings.values()
+            for rec in recs
+        )
+        if not has_candidate_import:
+            continue
+        if _tree_writes_module_attr(omod.tree, oscope, target_name, name):
+            return True
+    return False
+
+
+def _is_global_init_immutable(
+    name: str,
+    mod: ParsedModule,
+    *,
+    modules_by_name: Mapping[str, ParsedModule] | None = None,
+) -> bool:
+    """Return True when module-level binding ``name`` is initialized to (and only rebound as) an immutable value.
+
+    Convergence invariant: rely on ``ModuleScope`` ``BindingRecord`` kinds as the
+    single source of truth for non-value bindings (``def``, ``class``, ``import``,
+    ``for``, ``with``, ``except``, ``match``, ``del``, type params) plus a
+    cross-module attribute write scan, rather than enumerating AST statement
+    kinds ad hoc.
+    """
     if mod.tree is None:
         return False
     mod_scope = mod.scope
     mod_sid = mod_scope.module_scope_id if mod_scope is not None else None
+    if mod_scope is not None:
+        for rec in mod_scope.module_scope().bindings.get(name, ()):
+            if rec.kind not in _ALLOWED_IMMUTABLE_BINDING_KINDS:
+                return False
+        for sc in mod_scope.scopes.values():
+            if name in sc.globals_declared:
+                for rec in sc.bindings.get(name, ()):
+                    if rec.kind not in _ALLOWED_IMMUTABLE_BINDING_KINDS:
+                        return False
+    if _has_cross_module_attr_write(name, mod, modules_by_name):
+        return False
     saw_assign = False
     rebound_mutable = False
 
@@ -2212,7 +2386,7 @@ def _analyze_fn_concurrency(
     steps = 0
     converged = True
 
-    seen_accesses: set[tuple[str, frozenset[str], int, int, bool, bool]] = set()
+    seen_accesses: set[tuple[str, frozenset[str], int, int, bool, bool, frozenset[str]]] = set()
     seen_edges: set[tuple[str, str, int, int, str]] = set()
     seen_self_dl: set[tuple[str, int]] = set()
     seen_multi_dl: set[tuple[str, str, int]] = set()
@@ -2248,7 +2422,7 @@ def _analyze_fn_concurrency(
             # Module globals, class attributes, and nonlocals are shared across all instances,
             # so per-instance mutexes (`mod.Cls@recv.attr`) cannot synchronize them.
             eff_held = frozenset(lk for lk in must_held if _instance_lock_parts(lk) is None)
-        k = (var_name, eff_held, loc.line, loc.col, is_write, under_dyn)
+        k = (var_name, eff_held, loc.line, loc.col, is_write, under_dyn, must_held)
         if k in seen_accesses:
             return
         seen_accesses.add(k)
@@ -2423,7 +2597,9 @@ def _analyze_fn_concurrency(
             return frozenset()
         if name in scope.lock_globals:
             return frozenset()
-        if name in scope.immutable_constants or name in scope.class_bases:
+        if name in scope.class_bases:
+            return frozenset()
+        if name in scope.immutable_constants and not _is_cross_mod_written(name):
             return frozenset()
         if name in fn_scope.nonlocals_declared or name in fn_scope.free_vars:
             return frozenset({f"{mod.module_name}.<nonlocal>.{name}"})
@@ -2489,7 +2665,15 @@ def _analyze_fn_concurrency(
         return None
 
     global_imm_cache: dict[str, bool] = {}
+    cross_mod_write_cache: dict[str, bool] = {}
     class_attr_imm_cache: dict[tuple[str, str, str], bool] = {}
+
+    def _is_cross_mod_written(name: str) -> bool:
+        cached = cross_mod_write_cache.get(name)
+        if cached is None:
+            cached = _has_cross_module_attr_write(name, mod, mutex_index.modules_by_name)
+            cross_mod_write_cache[name] = cached
+        return cached
 
     def _is_expr_known_immutable(expr: ast.AST, scope_obj: ModuleScope, scope_id: int) -> bool:
         if isinstance(expr, ast.Constant):
@@ -2585,18 +2769,29 @@ def _analyze_fn_concurrency(
                 return cached_a
             return False
         if isinstance(expr, ast.Name):
+            nref = scope_obj.resolve_name(expr.id, scope_id)
+            if nref.kind == "global":
+                if _is_cross_mod_written(expr.id):
+                    return False
+                if expr.id in scope_obj.immutable_constants:
+                    return True
+                raw_t = scope_obj._lookup_receiver_type(expr.id, nref, scope_id)
+                if _is_known_immutable_type(raw_t):
+                    return True
+                if raw_t is None:
+                    cached = global_imm_cache.get(expr.id)
+                    if cached is None:
+                        cached = _is_global_init_immutable(
+                            expr.id, mod, modules_by_name=mutex_index.modules_by_name
+                        )
+                        global_imm_cache[expr.id] = cached
+                    return cached
+                return False
             if expr.id in scope_obj.immutable_constants:
                 return True
-            nref = scope_obj.resolve_name(expr.id, scope_id)
             raw_t = scope_obj._lookup_receiver_type(expr.id, nref, scope_id)
             if _is_known_immutable_type(raw_t):
                 return True
-            if nref.kind == "global" and raw_t is None:
-                cached = global_imm_cache.get(expr.id)
-                if cached is None:
-                    cached = _is_global_init_immutable(expr.id, mod)
-                    global_imm_cache[expr.id] = cached
-                return cached
             return False
         return False
 
@@ -3277,10 +3472,31 @@ def _analyze_fn_concurrency(
                 for lk in sub.acquired_locks:
                     data.acquired_locks.add(_map_callee_lock_back(lk))
                 for a in sub.accesses:
-                    ak = (a.var_name, a.held_locks, a.location.line, a.location.col, a.is_write, a.under_dynamic_lock)
+                    m_held = frozenset(_map_callee_lock_back(lk) for lk in a.held_locks)
+                    m_raw = frozenset(_map_callee_lock_back(lk) for lk in a.raw_held_locks)
+                    ak = (
+                        a.var_name,
+                        m_held,
+                        a.location.line,
+                        a.location.col,
+                        a.is_write,
+                        a.under_dynamic_lock,
+                        m_raw,
+                    )
                     if ak not in seen_accesses:
                         seen_accesses.add(ak)
-                        data.accesses.append(a)
+                        data.accesses.append(
+                            SharedAccess(
+                                var_name=a.var_name,
+                                held_locks=m_held,
+                                location=a.location,
+                                func_qualname=a.func_qualname,
+                                is_write=a.is_write,
+                                owner_key=a.owner_key,
+                                under_dynamic_lock=a.under_dynamic_lock,
+                                raw_held_locks=m_raw,
+                            )
+                        )
                 for e in sub.edges:
                     m_src, m_dst = _map_lock_pair_back(e.src, e.dst)
                     ek = (m_src, m_dst, e.location.line, e.location.col, e.owner_key)

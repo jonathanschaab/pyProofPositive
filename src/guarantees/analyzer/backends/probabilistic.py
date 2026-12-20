@@ -990,69 +990,42 @@ def _stmts_may_raise_at_runtime(
                     return True
         return False
 
-    def _add_target_names(target: ast.AST, bound: set[str]) -> None:
-        for sub in ast.walk(target):
-            if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
-                bound.add(sub.id)
-
+    # Strict fail-closed allowlist: only explicitly verified expression and statement
+    # AST node types may return False. Every unhandled or newly added Python AST node
+    # defaults to True so Tier 1a safely falls back instead of leaking unsound proofs.
     def _expr_may_raise(node: ast.AST, ltypes: dict[str, StaticType], bound: set[str]) -> bool:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+        if isinstance(node, ast.Constant):
             return False
-        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
-            return not _name_is_bound(node.id, ltypes, bound)
-        if isinstance(node, ast.Attribute):
-            return True
-        if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
-            comp_ltypes = dict(ltypes)
-            comp_bound = set(bound)
-            for gen in node.generators:
-                if _expr_may_raise(gen.iter, comp_ltypes, comp_bound):
-                    return True
-                for sub in ast.walk(gen.target):
-                    if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
-                        comp_bound.add(sub.id)
-                        comp_ltypes.pop(sub.id, None)
-                for if_e in gen.ifs:
-                    if _expr_may_raise(if_e, comp_ltypes, comp_bound):
-                        return True
-            if isinstance(node, ast.DictComp):
-                return _expr_may_raise(node.key, comp_ltypes, comp_bound) or _expr_may_raise(
-                    node.value, comp_ltypes, comp_bound
-                )
-            return _expr_may_raise(node.elt, comp_ltypes, comp_bound)
+        if isinstance(node, ast.Name):
+            return not (isinstance(node.ctx, ast.Load) and _name_is_bound(node.id, ltypes, bound))
         if isinstance(node, ast.BinOp):
-            if _binop_may_raise(node.op, node.left, node.right, mod, fn_sid, cfg, ltypes):
+            return (
+                _binop_may_raise(node.op, node.left, node.right, mod, fn_sid, cfg, ltypes)
+                or _expr_may_raise(node.left, ltypes, bound)
+                or _expr_may_raise(node.right, ltypes, bound)
+            )
+        if isinstance(node, ast.UnaryOp):
+            if _expr_may_raise(node.operand, ltypes, bound):
                 return True
-        elif isinstance(node, ast.UnaryOp):
             ot = _infer_expr_type_flow(node.operand, mod, fn_sid, cfg, ltypes)
+            if isinstance(node.op, ast.Not):
+                return False
             if isinstance(node.op, ast.Invert):
-                if not isinstance(ot, _INT_LIKE_TYPES):
-                    return True
-            elif isinstance(node.op, (ast.UAdd, ast.USub)):
-                if not isinstance(ot, _NUMERIC_TYPES):
-                    return True
-        elif isinstance(node, ast.Subscript):
-            if not isinstance(node.slice, ast.Slice):
+                return not isinstance(ot, _INT_LIKE_TYPES)
+            if isinstance(node.op, (ast.UAdd, ast.USub)):
+                return not isinstance(ot, _NUMERIC_TYPES)
+            return True
+        if isinstance(node, ast.BoolOp):
+            if not isinstance(node.op, (ast.And, ast.Or)):
                 return True
-            if node.slice.step is not None:
-                step = eval_numeric_literal(node.slice.step)
-                if type(step) is not int or step == 0:
-                    return True
-        elif isinstance(node, ast.Set):
-            for elt in node.elts:
-                if isinstance(elt, ast.Starred):
-                    return True
-                if not _is_provably_hashable_type(_infer_expr_type_flow(elt, mod, fn_sid, cfg, ltypes)):
-                    return True
-        elif isinstance(node, ast.Dict):
-            for k in node.keys:
-                if k is None:
-                    return True
-                if not _is_provably_hashable_type(_infer_expr_type_flow(k, mod, fn_sid, cfg, ltypes)):
-                    return True
-        elif isinstance(node, ast.Compare):
+            return any(_expr_may_raise(v, ltypes, bound) for v in node.values)
+        if isinstance(node, ast.Compare):
+            if _expr_may_raise(node.left, ltypes, bound):
+                return True
             left_expr = node.left
             for op, comp in zip(node.ops, node.comparators):
+                if _expr_may_raise(comp, ltypes, bound):
+                    return True
                 lt = _infer_expr_type_flow(left_expr, mod, fn_sid, cfg, ltypes)
                 rt = _infer_expr_type_flow(comp, mod, fn_sid, cfg, ltypes)
                 if isinstance(op, (ast.Lt, ast.LtE, ast.Gt, ast.GtE)):
@@ -1075,32 +1048,126 @@ def _stmts_may_raise_at_runtime(
                     )
                     if not compat:
                         return True
+                elif not isinstance(op, (ast.Eq, ast.NotEq, ast.Is, ast.IsNot)):
+                    return True
                 left_expr = comp
-        elif isinstance(node, ast.Call):
+            return False
+        if isinstance(node, ast.IfExp):
+            return (
+                _expr_may_raise(node.test, ltypes, bound)
+                or _expr_may_raise(node.body, ltypes, bound)
+                or _expr_may_raise(node.orelse, ltypes, bound)
+            )
+        if isinstance(node, (ast.List, ast.Tuple)):
+            return any(_expr_may_raise(e, ltypes, bound) for e in node.elts)
+        if isinstance(node, ast.Set):
+            for elt in node.elts:
+                if _expr_may_raise(elt, ltypes, bound):
+                    return True
+                if not _is_provably_hashable_type(_infer_expr_type_flow(elt, mod, fn_sid, cfg, ltypes)):
+                    return True
+            return False
+        if isinstance(node, ast.Dict):
+            for k, v in zip(node.keys, node.values):
+                if k is None:
+                    return True
+                if _expr_may_raise(k, ltypes, bound) or _expr_may_raise(v, ltypes, bound):
+                    return True
+                if not _is_provably_hashable_type(_infer_expr_type_flow(k, mod, fn_sid, cfg, ltypes)):
+                    return True
+            return False
+        if isinstance(node, ast.Subscript):
+            if not isinstance(node.slice, ast.Slice):
+                return True
+            if _expr_may_raise(node.value, ltypes, bound):
+                return True
+            for bound_expr in (node.slice.lower, node.slice.upper, node.slice.step):
+                if bound_expr is not None:
+                    if _expr_may_raise(bound_expr, ltypes, bound):
+                        return True
+                    if not isinstance(
+                        _infer_expr_type_flow(bound_expr, mod, fn_sid, cfg, ltypes),
+                        _INT_LIKE_TYPES,
+                    ):
+                        return True
+            if node.slice.step is not None:
+                step = eval_numeric_literal(node.slice.step)
+                if type(step) is not int or step == 0:
+                    return True
+            return False
+        if isinstance(node, ast.Call):
             if not _is_total_call(node, mod, fn_sid, callgraph, stubs, cfg):
                 return True
-            if isinstance(node.func, ast.Name):
-                for arg in node.args:
-                    if _expr_may_raise(arg, ltypes, bound):
-                        return True
-                for kw in node.keywords:
-                    if _expr_may_raise(kw.value, ltypes, bound):
-                        return True
-                return False
-        for child in ast.iter_child_nodes(node):
-            if _expr_may_raise(child, ltypes, bound):
+            if not isinstance(node.func, ast.Name):
                 return True
-        if isinstance(node, ast.NamedExpr) and isinstance(node.target, ast.Name):
+            for arg in node.args:
+                if _expr_may_raise(arg, ltypes, bound):
+                    return True
+            for kw in node.keywords:
+                if kw.arg is None or _expr_may_raise(kw.value, ltypes, bound):
+                    return True
+            return False
+        if isinstance(node, ast.NamedExpr):
+            if not isinstance(node.target, ast.Name):
+                return True
+            if _expr_may_raise(node.value, ltypes, bound):
+                return True
             bound.add(node.target.id)
             ltypes.pop(node.target.id, None)
-        return False
+            return False
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp)):
+            comp_ltypes = dict(ltypes)
+            comp_bound = set(bound)
+            for gen in node.generators:
+                if gen.is_async:
+                    return True
+                if _expr_may_raise(gen.iter, comp_ltypes, comp_bound):
+                    return True
+                is_range_gen = (
+                    isinstance(gen.iter, ast.Call)
+                    and _is_total_range_call(gen.iter, mod, fn_sid, cfg)
+                    and isinstance(gen.target, ast.Name)
+                )
+                if is_range_gen and isinstance(gen.target, ast.Name):
+                    comp_bound.add(gen.target.id)
+                    comp_ltypes[gen.target.id] = INT_T
+                else:
+                    for sub in ast.walk(gen.target):
+                        if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
+                            comp_bound.add(sub.id)
+                            comp_ltypes.pop(sub.id, None)
+                for if_e in gen.ifs:
+                    if _expr_may_raise(if_e, comp_ltypes, comp_bound):
+                        return True
+            if isinstance(node, ast.DictComp):
+                if _expr_may_raise(node.key, comp_ltypes, comp_bound) or _expr_may_raise(
+                    node.value, comp_ltypes, comp_bound
+                ):
+                    return True
+                return not _is_provably_hashable_type(
+                    _infer_expr_type_flow(node.key, mod, fn_sid, cfg, comp_ltypes)
+                )
+            if _expr_may_raise(node.elt, comp_ltypes, comp_bound):
+                return True
+            if isinstance(node, ast.SetComp):
+                return not _is_provably_hashable_type(
+                    _infer_expr_type_flow(node.elt, mod, fn_sid, cfg, comp_ltypes)
+                )
+            return False
+        return True
 
     def _walk_stmts(body: Sequence[ast.stmt], ltypes: dict[str, StaticType], bound: set[str]) -> bool:
         for stmt in body:
-            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if isinstance(stmt, ast.Pass):
                 continue
-            if isinstance(stmt, (ast.Raise, ast.Assert, ast.Delete)):
-                return True
+            if isinstance(stmt, ast.Expr):
+                if _expr_may_raise(stmt.value, ltypes, bound):
+                    return True
+                continue
+            if isinstance(stmt, ast.Return):
+                if stmt.value is not None and _expr_may_raise(stmt.value, ltypes, bound):
+                    return True
+                continue
             if isinstance(stmt, ast.Assign):
                 if _expr_may_raise(stmt.value, ltypes, bound):
                     return True
@@ -1186,22 +1253,17 @@ def _stmts_may_raise_at_runtime(
                     and _is_total_range_call(stmt.iter, mod, fn_sid, cfg)
                     and isinstance(stmt.target, ast.Name)
                 )
+                if not is_range_loop:
+                    return True
+                assert isinstance(stmt.target, ast.Name)
                 body_types = dict(ltypes)
                 body_bound = set(bound)
-                target_name = stmt.target.id if is_range_loop and isinstance(stmt.target, ast.Name) else None
-                if target_name is not None:
-                    body_types[target_name] = INT_T
-                    body_bound.add(target_name)
-                else:
-                    for sub in ast.walk(stmt.target):
-                        if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
-                            body_types.pop(sub.id, None)
-                            ltypes.pop(sub.id, None)
-                            body_bound.add(sub.id)
+                target_name = stmt.target.id
+                body_types[target_name] = INT_T
+                body_bound.add(target_name)
                 # Pre-invalidate loop-modified variables whose loop body assigns a non-matching/unknown type.
                 mod_names = _collect_assigned_names(stmt.body)
-                if target_name is not None:
-                    mod_names.discard(target_name)
+                mod_names.discard(target_name)
                 assigns = _collect_assign_stmts(stmt.body)
                 for mname in mod_names:
                     cur_t = body_types.get(mname)
@@ -1256,74 +1318,7 @@ def _stmts_may_raise_at_runtime(
                 bound.clear()
                 bound.update(body_bound & orelse_bound)
                 continue
-            if isinstance(stmt, (ast.Try, ast.While, ast.With, ast.Match)):
-                for name in _collect_assigned_names([stmt]):
-                    ltypes.pop(name, None)
-                if isinstance(stmt, ast.While):
-                    if _expr_may_raise(stmt.test, ltypes, bound):
-                        return True
-                    if _walk_stmts(stmt.body, dict(ltypes), set(bound)) or _walk_stmts(
-                        stmt.orelse, dict(ltypes), set(bound)
-                    ):
-                        return True
-                elif isinstance(stmt, ast.With):
-                    body_bound = set(bound)
-                    for item in stmt.items:
-                        if _expr_may_raise(item.context_expr, ltypes, body_bound):
-                            return True
-                        if item.optional_vars is not None:
-                            _add_target_names(item.optional_vars, body_bound)
-                    if _walk_stmts(stmt.body, dict(ltypes), body_bound):
-                        return True
-                elif isinstance(stmt, ast.Try):
-                    if _walk_stmts(stmt.body, dict(ltypes), set(bound)):
-                        return True
-                    for h in stmt.handlers:
-                        h_bound = set(bound)
-                        if h.name:
-                            h_bound.add(h.name)
-                        if _walk_stmts(h.body, dict(ltypes), h_bound):
-                            return True
-                    if _walk_stmts(stmt.orelse, dict(ltypes), set(bound)) or _walk_stmts(
-                        stmt.finalbody, dict(ltypes), set(bound)
-                    ):
-                        return True
-                elif isinstance(stmt, ast.Match):
-                    if _expr_may_raise(stmt.subject, ltypes, bound):
-                        return True
-                    for case in stmt.cases:
-                        case_bound = set(bound)
-                        for pat_n in ast.walk(case.pattern):
-                            if isinstance(pat_n, ast.MatchAs) and pat_n.name:
-                                case_bound.add(pat_n.name)
-                            elif isinstance(pat_n, ast.MatchStar) and pat_n.name:
-                                case_bound.add(pat_n.name)
-                            elif isinstance(pat_n, ast.MatchMapping) and pat_n.rest:
-                                case_bound.add(pat_n.rest)
-                        if case.guard is not None and _expr_may_raise(case.guard, ltypes, case_bound):
-                            return True
-                        if _walk_stmts(case.body, dict(ltypes), case_bound):
-                            return True
-                continue
-            if hasattr(ast, "TryStar") and isinstance(stmt, ast.TryStar):
-                for name in _collect_assigned_names([stmt]):
-                    ltypes.pop(name, None)
-                if _walk_stmts(stmt.body, dict(ltypes), set(bound)):
-                    return True
-                for h in stmt.handlers:
-                    h_bound = set(bound)
-                    if h.name:
-                        h_bound.add(h.name)
-                    if _walk_stmts(h.body, dict(ltypes), h_bound):
-                        return True
-                if _walk_stmts(stmt.orelse, dict(ltypes), set(bound)) or _walk_stmts(
-                    stmt.finalbody, dict(ltypes), set(bound)
-                ):
-                    return True
-                continue
-            for child in ast.iter_child_nodes(stmt):
-                if _expr_may_raise(child, ltypes, bound):
-                    return True
+            return True
         return False
 
     initial_types: dict[str, StaticType] = {

@@ -649,6 +649,8 @@ def _find_rebind_location(
         non_def = [r for r in cls_recs if r.kind is not BindingKind.DEF]
         if non_def:
             return (True, non_def[0].location)
+    if (fn.enclosing_class, fn.name) in scope.mutated_class_attr_locs:
+        return (True, scope.mutated_class_attr_locs[(fn.enclosing_class, fn.name)])
 
     cur_sid = cls_sid
     while cur_sid is not None and cur_sid in scope.scopes:

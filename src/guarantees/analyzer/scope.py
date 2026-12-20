@@ -243,6 +243,7 @@ class ModuleScope:
     reentrant_lock_globals: frozenset[str]
     reentrant_self_attrs: Mapping[str, frozenset[str]]
     mutated_globals: frozenset[str] = frozenset()
+    mutated_class_attr_locs: Mapping[tuple[str, str], SourceLocation] = MappingProxyType({})
 
     def get_scope(self, node: ast.AST) -> ScopeInfo:
         return self.scopes[id(node)]
@@ -584,6 +585,8 @@ class ModuleScope:
         if mid is None:
             return None
         if not self.is_class_binding_unambiguous(base_type):
+            return None
+        if (base_type, attr) in self.mutated_class_attr_locs:
             return None
         cls_sid = self.class_scope_ids.get(base_type)
         if cls_sid is not None:
@@ -967,6 +970,20 @@ class _ScopeBuilder:
         self.reentrant_lock_globals: set[str] = set()
         self.reentrant_self_attrs: dict[str, set[str]] = {}
         self._non_reentrant_self_attrs: dict[str, set[str]] = {}
+        self._attr_mutation_candidates: list[tuple[tuple[str, ...], str, int, SourceLocation]] = []
+
+    def _record_attr_mutations(self, target: ast.AST, scope: _MutableScope) -> None:
+        if isinstance(target, ast.Attribute):
+            chain = extract_attr_chain(target)
+            if chain is not None and len(chain) >= 2:
+                self._attr_mutation_candidates.append(
+                    (tuple(chain[:-1]), chain[-1], scope.node_id, self._loc(target))
+                )
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for elt in target.elts:
+                self._record_attr_mutations(elt, scope)
+        elif isinstance(target, ast.Starred):
+            self._record_attr_mutations(target.value, scope)
 
     def _loc(self, node: ast.AST) -> SourceLocation:
         return SourceLocation.from_node(self.filename, node)
@@ -1184,6 +1201,7 @@ class _ScopeBuilder:
             for tgt in stmt.targets:
                 self._scan_target_subexprs(tgt, scope)
                 self._track_self_lock_attr(tgt, stmt.value, in_method_of)
+                self._record_attr_mutations(tgt, scope)
                 self._record_target_bindings(
                     tgt,
                     BindingKind.ASSIGN,
@@ -1197,6 +1215,7 @@ class _ScopeBuilder:
         if isinstance(stmt, ast.AugAssign):
             self._scan_expr_bindings(stmt.value, scope)
             self._scan_target_subexprs(stmt.target, scope)
+            self._record_attr_mutations(stmt.target, scope)
             self._record_target_bindings(stmt.target, BindingKind.AUG_ASSIGN, scope)
             return
 
@@ -1207,6 +1226,8 @@ class _ScopeBuilder:
                 self._scan_expr_bindings(stmt.value, scope)
             self._scan_target_subexprs(stmt.target, scope)
             self._track_self_lock_attr(stmt.target, stmt.value, in_method_of)
+            if stmt.value is not None:
+                self._record_attr_mutations(stmt.target, scope)
             ann_type = _annotation_base_str(stmt.annotation) if isinstance(stmt.target, ast.Name) else None
             if stmt.value is not None or isinstance(stmt.target, ast.Name):
                 is_const = stmt.value is not None and _is_immutable_constant_expr(stmt.value)
@@ -1224,6 +1245,7 @@ class _ScopeBuilder:
         if isinstance(stmt, ast.Delete):
             for tgt in stmt.targets:
                 self._scan_target_subexprs(tgt, scope)
+                self._record_attr_mutations(tgt, scope)
                 self._record_target_bindings(tgt, BindingKind.DELETE, scope)
             return
 
@@ -1290,6 +1312,7 @@ class _ScopeBuilder:
         if isinstance(stmt, (ast.For, ast.AsyncFor)):
             self._scan_expr_bindings(stmt.iter, scope)
             self._scan_target_subexprs(stmt.target, scope)
+            self._record_attr_mutations(stmt.target, scope)
             self._record_target_bindings(stmt.target, BindingKind.FOR_TARGET, scope)
             for s in (*stmt.body, *stmt.orelse):
                 self._visit_stmt(s, scope, enclosing_class=enclosing_class, in_method_of=in_method_of)
@@ -1304,6 +1327,7 @@ class _ScopeBuilder:
                 self._scan_expr_bindings(item.context_expr, scope)
                 if item.optional_vars is not None:
                     self._scan_target_subexprs(item.optional_vars, scope)
+                    self._record_attr_mutations(item.optional_vars, scope)
                     self._record_target_bindings(item.optional_vars, BindingKind.WITH_TARGET, scope)
             for s in stmt.body:
                 self._visit_stmt(s, scope, enclosing_class=enclosing_class, in_method_of=in_method_of)
@@ -1417,6 +1441,7 @@ class _ScopeBuilder:
                 # First generator iterable evaluates in the enclosing scope.
                 self._scan_expr_bindings(gen.iter, scope if gi == 0 else comp_scope)
                 self._scan_target_subexprs(gen.target, comp_scope)
+                self._record_attr_mutations(gen.target, comp_scope)
                 for name, tnode in collect_target_names(gen.target):
                     comp_scope.add_binding(
                         BindingRecord(name=name, kind=BindingKind.COMP_TARGET, location=self._loc(tnode))
@@ -1448,6 +1473,25 @@ class _ScopeBuilder:
         for child in ast.iter_child_nodes(expr):
             self._scan_expr_bindings(child, scope)
 
+    def _resolve_owner_class_qual(
+        self,
+        owner_parts: tuple[str, ...],
+        scope_id: int,
+        mod_scope: ModuleScope,
+    ) -> str | None:
+        root = owner_parts[0]
+        bind_sid = mod_scope.resolve_binding_scope(root, scope_id)
+        if bind_sid is None:
+            return None
+        if bind_sid == mod_scope.module_scope_id:
+            cand = ".".join(owner_parts)
+        else:
+            bind_sc = mod_scope.scopes[bind_sid]
+            if bind_sc.scope_type != "class" or not bind_sc.qualname:
+                return None
+            cand = f"{bind_sc.qualname}.{'.'.join(owner_parts)}"
+        return cand if cand in self.class_scope_ids else None
+
     def finalize(self, tree: ast.Module) -> ModuleScope:
         frozen = MappingProxyType({sid: sc.freeze() for sid, sc in self.scopes.items()})
         immut = frozenset(
@@ -1455,7 +1499,7 @@ class _ScopeBuilder:
             for name, ok in self.module_const_candidates.items()
             if ok and name not in self.global_written_anywhere
         )
-        return ModuleScope(
+        mod_scope = ModuleScope(
             filename=self.filename,
             module_name=self.module_name,
             module_scope_id=id(tree),
@@ -1470,6 +1514,28 @@ class _ScopeBuilder:
                 {cls: frozenset(attrs) for cls, attrs in self.reentrant_self_attrs.items()}
             ),
             mutated_globals=frozenset(self.global_written_anywhere),
+        )
+        mutated_class_attrs: dict[tuple[str, str], SourceLocation] = {}
+        for owner_parts, attr, sid, loc in self._attr_mutation_candidates:
+            cls_qual = self._resolve_owner_class_qual(owner_parts, sid, mod_scope)
+            if cls_qual is not None:
+                mutated_class_attrs.setdefault((cls_qual, attr), loc)
+        if not mutated_class_attrs:
+            return mod_scope
+        return ModuleScope(
+            filename=mod_scope.filename,
+            module_name=mod_scope.module_name,
+            module_scope_id=mod_scope.module_scope_id,
+            scopes=mod_scope.scopes,
+            immutable_constants=mod_scope.immutable_constants,
+            class_bases=mod_scope.class_bases,
+            class_methods=mod_scope.class_methods,
+            class_scope_ids=mod_scope.class_scope_ids,
+            lock_globals=mod_scope.lock_globals,
+            reentrant_lock_globals=mod_scope.reentrant_lock_globals,
+            reentrant_self_attrs=mod_scope.reentrant_self_attrs,
+            mutated_globals=mod_scope.mutated_globals,
+            mutated_class_attr_locs=MappingProxyType(mutated_class_attrs),
         )
 
 

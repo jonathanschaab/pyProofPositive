@@ -3771,7 +3771,16 @@ class _SymRunner:
                     is_f = any(is_fatal_obligation(o) for o in op_obs) and len(self.ctx.unsupported) == before_ou
                     return _PathState(cur_pc, work_env, st.branch_path, status="raised" if is_f else "unsupported")
                 ok_pc, ok_status = self._store_subscript_val(
-                    cname, tgt, tgt.slice, idx_sv, new_val, work_env, cur_pc, st.branch_path, loc, check_bounds=False
+                    cname,
+                    tgt,
+                    tgt.slice,
+                    idx_sv,
+                    new_val,
+                    work_env,
+                    cur_pc,
+                    st.branch_path,
+                    loc,
+                    check_bounds=(work_env.get(cname) is not cur),
                 )
             finally:
                 self.ctx.from_inductive_loop = prev_ind

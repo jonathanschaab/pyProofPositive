@@ -1184,7 +1184,20 @@ def _run_san_cfg(
                         ctx.record_violation(loc, cfn.qualname, path)
                 if _sanitizer_cleaned_param_indices(cfn, ctx.target_sink) is None:
                     cp = cfn.param_names()
-                    ca = {p: (elem_v.state if i == 0 else _SanState.CLEAN) for i, p in enumerate(cp)}
+                    synth_call = ast.Call(func=cb_node, args=[], keywords=[])
+                    is_bound = (
+                        isinstance(cb_node, ast.Attribute)
+                        and cfn.has_implicit_receiver()
+                        and (cfn.is_classmethod or not _is_unbound_method_call(synth_call, scope, scope_id))
+                    )
+                    if is_bound:
+                        recv_cb = _eval_expr(cb_node.value, vs, vc, cs, gs, scope_id)
+                        ca = {
+                            p: (recv_cb.state if i == 0 else (elem_v.state if i == 1 else _SanState.CLEAN))
+                            for i, p in enumerate(cp)
+                        }
+                    else:
+                        ca = {p: (elem_v.state if i == 0 else _SanState.CLEAN) for i, p in enumerate(cp)}
                     sub_cb = _analyze_san_function(
                         fn_key=ck,
                         fn=cfn,

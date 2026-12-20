@@ -850,7 +850,7 @@ class _SSAInterpreter:
         depth: int = 0,
         obj_sizes: dict[int, BigO | None] | None = None,
         tracked_objs: dict[int, Any] | None = None,
-        in_enclosing_loop: bool = False,
+        enclosing_for_iters: BigO | None = BigO.constant(),
         in_enclosing_nonconst_loop: bool = False,
     ) -> None:
         self.fn = fn
@@ -891,12 +891,18 @@ class _SSAInterpreter:
         self.frames_by_header: dict[int, _LoopFrame] = {}
 
         self.active_exc_stack: list[tuple[int, BaseException]] = []
-        self.pending_finally_exc: list[BaseException] = []
+        self.pending_finally_exc: list[tuple[int, BaseException]] = []
+        self._finally_exc_blocks: dict[int, frozenset[int]] = _compute_finally_exc_blocks(cfg)
+        self._finally_exc_entry_to_try_id: dict[int, int] = {
+            tr.finally_exc_entry_id: tr.try_id
+            for tr in cfg.trys
+            if tr.finally_exc_entry_id is not None
+        }
         self._matched_exc: BaseException | None = None
         self._exc_sizes: dict[int, BigO | None] = {}
         self._match_subject_cache: dict[int, tuple[Any, bool]] = {}
         self._in_exc_region = False
-        self._in_enclosing_loop = in_enclosing_loop
+        self._enclosing_for_iters: BigO | None = enclosing_for_iters
         self._in_enclosing_nonconst_loop = in_enclosing_nonconst_loop
 
     def _load_flat_env(self, env: Mapping[str, Any]) -> None:
@@ -952,9 +958,26 @@ class _SSAInterpreter:
                 return True
         return False
 
+    def _enclosing_loop_iter_product(self) -> BigO | None:
+        """Return the product of enclosing bounded ``for``-loop iteration bounds, or ``None`` if unbounded."""
+        prod = self._enclosing_for_iters
+        if prod is None:
+            return None
+        for frame in self.loop_stack:
+            if isinstance(frame, _WhileLoopFrame):
+                return None
+            if isinstance(frame, _ForLoopFrame):
+                if frame.iter_bigo is None:
+                    return None
+                try:
+                    prod = prod.mul(frame.iter_bigo)
+                except InvalidSpecError:
+                    return None
+        return prod
+
     def _in_unbounded_or_while_loop(self) -> bool:
         """Return True inside any ``while`` loop or non-constant ``for`` loop."""
-        if self._in_enclosing_loop:
+        if self._enclosing_for_iters is None or self._enclosing_for_iters != BigO.constant():
             return True
         for frame in self.loop_stack:
             if isinstance(frame, _WhileLoopFrame):
@@ -978,16 +1001,37 @@ class _SSAInterpreter:
             self._tracked_objs[oid] = obj
             self._obj_sizes[oid] = sz
 
-    def _grow_obj_size(self, obj: Any, added: BigO | None) -> None:
-        """Update tracked size after a growing mutation, or invalidate inside loops / unknown growth."""
+    def _grow_obj_size(self, obj: Any, added: BigO | None, *, self_ref: bool = False) -> None:
+        """Update tracked container size after a growing mutation.
+
+        Balances three competing soundness/precision constraints:
+        - Clearing to ``None`` inside bounded ``for`` loops aborts valid accumulator
+          loops (``EXEC_DISABLED``) when subsequent resizes or copies inspect the size.
+        - Leaving per-iteration ``O(1)`` growth unmultiplied under-bills post-loop
+          copies and nested loops because cumulative size scales with the iteration product.
+        - Allowing self-referential growth (e.g. ``xs.extend(xs)``) inside non-constant
+          loops under-bills exponential doubling, so those cases fail closed to ``None``.
+        """
         if not isinstance(obj, _MUTABLE_CONTAINER_TYPES):
             return
-        if not self.track_bigo or self._in_unbounded_or_while_loop() or added is None:
+        if not self.track_bigo or added is None:
             self._set_obj_size(obj, None)
             return
+        mult = self._enclosing_loop_iter_product()
+        if mult is None or (self_ref and mult != BigO.constant()):
+            self._set_obj_size(obj, None)
+            return
+        if mult == BigO.constant():
+            eff_added = added
+        else:
+            try:
+                eff_added = mult.mul(added)
+            except InvalidSpecError:
+                self._set_obj_size(obj, None)
+                return
         oid = id(obj)
         cur = self._obj_sizes.get(oid) if oid in self._obj_sizes else None
-        self._set_obj_size(obj, cur.add(added) if cur is not None else None)
+        self._set_obj_size(obj, cur.add(eff_added) if cur is not None else None)
 
     def _shrink_obj_size(self, obj: Any) -> None:
         """Preserve tracked upper bound on shrinking mutations, recording ``None`` if untracked."""
@@ -1266,6 +1310,7 @@ class _SSAInterpreter:
                         self._unwind_all_loops(exited_early=True)
                         if self.pending_finally_exc:
                             self.pending_finally_exc.pop()
+                        self._in_exc_region = bool(self.pending_finally_exc or self.active_exc_stack)
                         return SampleTrace(
                             result=payload,
                             ticks=self.ticks,
@@ -1600,7 +1645,9 @@ class _SSAInterpreter:
             if ins.is_finally_reraise:
                 if not self.pending_finally_exc:
                     raise InterpreterUnsupportedError("Missing pending exception for finally reraise.")
-                return ("raise", self.pending_finally_exc.pop())
+                _, pending_exc = self.pending_finally_exc.pop()
+                self._in_exc_region = bool(self.pending_finally_exc or self.active_exc_stack)
+                return ("raise", pending_exc)
             if ins.exc is None:
                 if not self.active_exc_stack:
                     return ("raise", RuntimeError("No active exception to reraise"))
@@ -1633,6 +1680,14 @@ class _SSAInterpreter:
             return self._exec_match_case(ins)
 
         if isinstance(ins, JumpInstr):
+            if ins.edge_kind in (EdgeKind.BREAK, EdgeKind.CONTINUE):
+                while (
+                    self.pending_finally_exc
+                    and ins.target_bb
+                    not in self._finally_exc_blocks.get(self.pending_finally_exc[-1][0], ())
+                ):
+                    self.pending_finally_exc.pop()
+                self._in_exc_region = bool(self.pending_finally_exc or self.active_exc_stack)
             if ins.edge_kind is EdgeKind.BREAK:
                 self._unwind_loops_not_containing(ins.target_bb, exited_early=True)
             elif ins.edge_kind not in (EdgeKind.LOOP_BACK, EdgeKind.CONTINUE):
@@ -1997,8 +2052,9 @@ class _SSAInterpreter:
             first_match = _find_except_match(first_bb)
             if first_match is None:
                 # Exceptional finally landing block (or with-exit unwind block).
+                fin_try_id = self._finally_exc_entry_to_try_id.get(first_bb.id, -1)
                 self._unwind_loops_not_containing(first_bb.id, exited_early=True)
-                self.pending_finally_exc.append(exc)
+                self.pending_finally_exc.append((fin_try_id, exc))
                 return first_bb.id
 
             # Try each handler block in declaration order.
@@ -2022,7 +2078,7 @@ class _SSAInterpreter:
             if try_ir is not None and try_ir.finally_exc_entry_id is not None:
                 fin_id = try_ir.finally_exc_entry_id
                 self._unwind_loops_not_containing(fin_id, exited_early=True)
-                self.pending_finally_exc.append(exc)
+                self.pending_finally_exc.append((try_ir.try_id, exc))
                 return fin_id
             cur_targets = first_bb.exception_succs
         return None
@@ -2152,7 +2208,7 @@ class _SSAInterpreter:
                         self._record_bigo(rsz)
             container[idx] = rep
             if isinstance(container, _MUTABLE_CONTAINER_TYPES):
-                self._grow_obj_size(container, rsz)
+                self._grow_obj_size(container, rsz, self_ref=(id(val) == id(container)))
         else:
             container[idx] = val
             if isinstance(container, dict):
@@ -2371,7 +2427,7 @@ class _SSAInterpreter:
                         raise InterpreterUnsupportedError("Cannot bound in-place sequence extension.")
                     self._record_bigo(rsz)
             a += items
-            self._grow_obj_size(a, rsz)
+            self._grow_obj_size(a, rsz, self_ref=(id(b) == id(a)))
             return (a, self._effective_size(a, None))
 
         if isinstance(op, ast.Mult) and isinstance(a, (list, bytearray)) and isinstance(b, int):
@@ -2407,7 +2463,7 @@ class _SSAInterpreter:
             fn_op = _INPLACE_OPS[type(op)]
             res = fn_op(a, b)
             if isinstance(op, (ast.BitOr, ast.BitXor)):
-                self._grow_obj_size(res, eff_b_sz)
+                self._grow_obj_size(res, eff_b_sz, self_ref=(id(b) == id(res)))
             else:
                 self._shrink_obj_size(res)
             return (res, self._effective_size(res, None))
@@ -2423,7 +2479,7 @@ class _SSAInterpreter:
                         raise InterpreterUnsupportedError("Cannot bound in-place dict merge.")
                     self._record_bigo(eff_b_sz)
             a |= b
-            self._grow_obj_size(a, eff_b_sz)
+            self._grow_obj_size(a, eff_b_sz, self_ref=(id(b) == id(a)))
             return (a, self._effective_size(a, None))
 
         synth = ast.BinOp(left=lhs_node, op=op, right=rhs_node)
@@ -3854,7 +3910,7 @@ class _SSAInterpreter:
                             raise InterpreterUnsupportedError("Cannot bound iterable size for `list.extend`.")
                         self._record_bigo(ext_sz)
                 res = recv.extend(items)
-                self._grow_obj_size(recv, ext_sz)
+                self._grow_obj_size(recv, ext_sz, self_ref=(id(args[0]) == id(recv)))
                 _sync_root_cache()
                 return (res, False)
             if mname == "sort":
@@ -3957,6 +4013,7 @@ class _SSAInterpreter:
                 return (res, False)
             if mname == "update":
                 has_kw_unpack = any(kw.arg is None for kw in node.keywords)
+                is_self_ref = any(id(a) == id(recv) for a in args)
                 upd_sz: BigO | None = BigO.constant() if self.track_bigo else None
                 if args or kwargs or has_kw_unpack:
                     if len(recv) > 0 and (args or kwargs):
@@ -4015,7 +4072,7 @@ class _SSAInterpreter:
                                 )
                 res = recv.update(*args, **kwargs)
                 if args or kwargs or has_kw_unpack:
-                    self._grow_obj_size(recv, upd_sz)
+                    self._grow_obj_size(recv, upd_sz, self_ref=is_self_ref)
                     _sync_root_cache()
                 return (res, False)
             res = getattr(recv, mname)(*args, **kwargs)
@@ -4046,6 +4103,7 @@ class _SSAInterpreter:
                             raise InterpreterUnsupportedError("Cannot bound `set.intersection_update`.")
                         self._record_bigo(recv_sz)
                 mat_args: list[Any] = []
+                is_self_ref = any(id(a) == id(recv) for a in args)
                 total_added = 0
                 total_sz: BigO | None = BigO.constant() if self.track_bigo else None
                 for idx_a, a in enumerate(args):
@@ -4086,7 +4144,7 @@ class _SSAInterpreter:
                 args = mat_args
                 res = getattr(recv, mname)(*args, **kwargs)
                 if mname in ("update", "symmetric_difference_update"):
-                    self._grow_obj_size(recv, total_sz)
+                    self._grow_obj_size(recv, total_sz, self_ref=is_self_ref)
                 else:
                     self._shrink_obj_size(recv)
                 _sync_root_cache()
@@ -4401,7 +4459,7 @@ class _SSAInterpreter:
             depth=self.depth + 1,
             obj_sizes=self._obj_sizes,
             tracked_objs=self._tracked_objs,
-            in_enclosing_loop=self._in_unbounded_or_while_loop(),
+            enclosing_for_iters=self._enclosing_loop_iter_product(),
             in_enclosing_nonconst_loop=self._in_nonconst_loop(),
         )
         sub_trace = sub.execute_cfg(cenv, var_sizes=c_var_sizes)
@@ -4417,6 +4475,36 @@ class _SSAInterpreter:
             self._record_bigo(sub_trace.executed_complexity)
         # Keep helper return values conservatively non-const for closed-constant loop proofs.
         return (sub_trace.result, False)
+
+
+def _compute_finally_exc_blocks(cfg: SSACFG) -> dict[int, frozenset[int]]:
+    """Map each ``TryIR.try_id`` to the block IDs belonging to its ``finally_exc`` subgraph."""
+    result: dict[int, frozenset[int]] = {}
+    for tr in cfg.trys:
+        if tr.finally_exc_entry_id is None:
+            continue
+        visited: set[int] = set()
+        stack: list[int] = [tr.finally_exc_entry_id]
+        while stack:
+            bid = stack.pop()
+            if bid in visited or bid == tr.exit_id:
+                continue
+            bb = cfg.blocks.get(bid)
+            if bb is None:
+                continue
+            visited.add(bid)
+            if bb.edges:
+                for edge in bb.edges:
+                    if edge.kind in (EdgeKind.EXCEPTION, EdgeKind.BREAK, EdgeKind.CONTINUE):
+                        continue
+                    if edge.dst != tr.exit_id and edge.dst not in visited:
+                        stack.append(edge.dst)
+            else:
+                for dst in bb.succs:
+                    if dst != tr.exit_id and dst not in visited:
+                        stack.append(dst)
+        result[tr.try_id] = frozenset(visited)
+    return result
 
 
 def _select_phi_incoming(phi: PhiInstr, prev_bb_id: int) -> SSAVar | None:

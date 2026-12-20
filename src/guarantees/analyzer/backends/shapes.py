@@ -1314,15 +1314,37 @@ def _eval_shape(
         ls = _eval_shape(expr.left, st, ctx)
         if ls is None:
             return None
-        cur = ls
-        for op, comp in zip(expr.ops, expr.comparators):
-            rs = _eval_shape(comp, st, ctx)
-            if rs is None:
+        if len(expr.ops) > 1:
+            shapes = [ls]
+            for comp in expr.comparators:
+                rs = _eval_shape(comp, st, ctx)
+                if rs is None:
+                    return None
+                shapes.append(rs)
+            if any(len(shp) > 0 for shp in shapes):
+                ctx.hints.append(
+                    Hint(
+                        code=ReasonCode.UNSUPPORTED_CONSTRUCT,
+                        message=(
+                            f"Chained comparison `{ast.unparse(expr)}` on non-scalar tensors "
+                            "raises ValueError on multi-element arrays."
+                        ),
+                        location=loc,
+                        suggestion=(
+                            "Split chained tensor comparisons using elementwise `&` "
+                            "(e.g., `(a < b) & (b < c)`)."
+                        ),
+                    )
+                )
                 return None
-            if isinstance(op, (ast.Is, ast.IsNot, ast.In, ast.NotIn)):
-                return ()
-            cur = _broadcast_shapes(cur, rs, loc, ctx)
-        return cur
+            return ()
+        op = expr.ops[0]
+        rs = _eval_shape(expr.comparators[0], st, ctx)
+        if rs is None:
+            return None
+        if isinstance(op, (ast.Is, ast.IsNot, ast.In, ast.NotIn)):
+            return ()
+        return _broadcast_shapes(ls, rs, loc, ctx)
     if isinstance(expr, ast.IfExp):
         _check_cond_expr(expr.test, st, ctx)
         ts = _eval_shape(expr.body, st, ctx)
