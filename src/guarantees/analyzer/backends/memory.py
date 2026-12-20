@@ -1757,28 +1757,136 @@ def _stmts_alloc_impl(
                             )
                         )
                         return None
-                elif isinstance(stmt.op, ast.BitOr) and lk in ("set", "dict"):
-                    rl = _iter_len_z3(stmt.value, cur, cur_pc, ctx, mod, fn_sid)
-                    if rl is None:
+                elif isinstance(stmt.op, ast.BitOr):
+                    if lk in ("int", "bool") and rk in ("int", "bool"):
+                        synth = ast.BinOp(
+                            left=ast.Name(id=nm, ctx=ast.Load()), op=stmt.op, right=stmt.value
+                        )
+                        _update_binding(stmt.target, synth)
+                        cur.types[nm] = "int"
+                        cur.static_types[nm] = INT_T
+                    elif (lk == "dict" and rk == "dict") or (
+                        lk == "set" and rk in ("set", "frozenset")
+                    ):
+                        rl = _iter_len_z3(stmt.value, cur, cur_pc, ctx, mod, fn_sid)
+                        if rl is None:
+                            hints.append(
+                                Hint(
+                                    code=ReasonCode.MEMORY_UNPROVEN,
+                                    message=f"Cannot bound `{nm} |= ...` allocation on line {stmt.lineno}.",
+                                    location=SourceLocation.from_node(fn.filename, stmt),
+                                    suggestion="Ensure both `dict`/`set` operands have statically known lengths.",
+                                )
+                            )
+                            return None
+                        eb_u = mem.set_entry_bytes if lk == "set" else mem.dict_entry_bytes
+                        up = up + rl * eb_u
+                        ll = _var_len_z3(nm, cur)
+                        if ll is not None:
+                            cur.lengths[nm] = ll + rl
+                        else:
+                            cur.lengths.pop(nm, None)
+                        cur.env.pop(nm, None)
+                        _invalidate_mem_aliases(cur, nm, _alias_map(cur), include_self=False)
+                    else:
+                        hints.append(
+                            Hint(
+                                code=ReasonCode.MEMORY_UNPROVEN,
+                                message=(
+                                    f"Cannot bound `{nm} |= ...` allocation on line {stmt.lineno} "
+                                    f"with operand types `{lk or 'unknown'}` and `{rk or 'unknown'}`."
+                                ),
+                                location=SourceLocation.from_node(fn.filename, stmt),
+                                suggestion="Annotate operands as `int`/`bool` or sized `dict`/`set` containers.",
+                            )
+                        )
                         return None
-                    eb_u = mem.set_entry_bytes if lk == "set" else mem.dict_entry_bytes
-                    up = up + rl * eb_u
-                    ll = _var_len_z3(nm, cur)
-                    if ll is not None:
-                        cur.lengths[nm] = ll + rl
-                    cur.env.pop(nm, None)
-                    _invalidate_mem_aliases(cur, nm, _alias_map(cur), include_self=False)
+                elif isinstance(stmt.op, (ast.Sub, ast.BitAnd, ast.BitXor)):
+                    op_sym = (
+                        "-="
+                        if isinstance(stmt.op, ast.Sub)
+                        else ("&=" if isinstance(stmt.op, ast.BitAnd) else "^=")
+                    )
+                    is_scalar = (
+                        lk in _NUMERIC_KINDS and rk in _NUMERIC_KINDS
+                        if isinstance(stmt.op, ast.Sub)
+                        else lk in ("int", "bool") and rk in ("int", "bool")
+                    )
+                    if is_scalar:
+                        synth = ast.BinOp(
+                            left=ast.Name(id=nm, ctx=ast.Load()), op=stmt.op, right=stmt.value
+                        )
+                        _update_binding(stmt.target, synth)
+                        if isinstance(stmt.op, ast.Sub) and (lk == "float" or rk == "float"):
+                            cur.types[nm] = "float"
+                            cur.static_types[nm] = FLOAT_T
+                        else:
+                            cur.types[nm] = "int"
+                            cur.static_types[nm] = INT_T
+                    elif lk == "set" and rk in ("set", "frozenset"):
+                        if isinstance(stmt.op, ast.BitXor):
+                            rl = _iter_len_z3(stmt.value, cur, cur_pc, ctx, mod, fn_sid)
+                            if rl is None:
+                                hints.append(
+                                    Hint(
+                                        code=ReasonCode.MEMORY_UNPROVEN,
+                                        message=f"Cannot bound `{nm} ^= ...` allocation on line {stmt.lineno}.",
+                                        location=SourceLocation.from_node(fn.filename, stmt),
+                                        suggestion="Ensure both set operands have statically known lengths.",
+                                    )
+                                )
+                                return None
+                            up = up + rl * mem.set_entry_bytes
+                            ll = _var_len_z3(nm, cur)
+                            if ll is not None:
+                                cur.lengths[nm] = ll + rl
+                            else:
+                                cur.lengths.pop(nm, None)
+                        cur.env.pop(nm, None)
+                        cur.fresh_containers.discard(nm)
+                        _invalidate_mem_aliases(cur, nm, _alias_map(cur), include_self=False)
+                    else:
+                        hints.append(
+                            Hint(
+                                code=ReasonCode.MEMORY_UNPROVEN,
+                                message=(
+                                    f"Cannot bound `{nm} {op_sym} ...` allocation on line {stmt.lineno} "
+                                    f"with operand types `{lk or 'unknown'}` and `{rk or 'unknown'}`."
+                                ),
+                                location=SourceLocation.from_node(fn.filename, stmt),
+                                suggestion=(
+                                    "Annotate operands as numeric scalars or sized sets."
+                                    if isinstance(stmt.op, ast.Sub)
+                                    else "Annotate operands as `int`/`bool` or sized sets."
+                                ),
+                            )
+                        )
+                        return None
                 else:
                     synth = ast.BinOp(
                         left=ast.Name(id=nm, ctx=ast.Load()), op=stmt.op, right=stmt.value
                     )
                     _update_binding(stmt.target, synth)
             else:
-                if isinstance(stmt.op, (ast.Add, ast.Mult)):
+                if isinstance(
+                    stmt.op, (ast.Add, ast.Mult, ast.BitOr, ast.Sub, ast.BitAnd, ast.BitXor)
+                ):
                     lk = _infer_kind(stmt.target, cur, mod, fn_sid, callgraph=callgraph, stubs=stubs)
                     rk = _infer_kind(stmt.value, cur, mod, fn_sid, callgraph=callgraph, stubs=stubs)
-                    if not (lk in _NUMERIC_KINDS and rk in _NUMERIC_KINDS):
-                        op_sym = "+=" if isinstance(stmt.op, ast.Add) else "*="
+                    scalar_ok = (
+                        lk in _NUMERIC_KINDS and rk in _NUMERIC_KINDS
+                        if isinstance(stmt.op, (ast.Add, ast.Mult, ast.Sub))
+                        else lk in ("int", "bool") and rk in ("int", "bool")
+                    )
+                    if not scalar_ok:
+                        op_sym = {
+                            ast.Add: "+=",
+                            ast.Mult: "*=",
+                            ast.BitOr: "|=",
+                            ast.Sub: "-=",
+                            ast.BitAnd: "&=",
+                            ast.BitXor: "^=",
+                        }[type(stmt.op)]
                         hints.append(
                             Hint(
                                 code=ReasonCode.MEMORY_UNPROVEN,
@@ -1787,7 +1895,7 @@ def _stmts_alloc_impl(
                                     f"with operand types `{lk or 'unknown'}` and `{rk or 'unknown'}`."
                                 ),
                                 location=SourceLocation.from_node(fn.filename, stmt),
-                                suggestion="Restrict non-name `+=`/`*=` updates to provably numeric scalar elements.",
+                                suggestion="Restrict non-name augmented assignments to provably numeric scalar elements.",
                             )
                         )
                         return None
@@ -4705,7 +4813,9 @@ def _find_unbounded_bigint_growth(
                         for nm, _ in collect_target_names(stmt.target):
                             const_init_bits[nm] = None
             elif isinstance(stmt, ast.AugAssign):
-                hit = _check_non_loop_expr(stmt.value, pc)
+                synth = ast.BinOp(left=stmt.target, op=stmt.op, right=stmt.value)
+                ast.copy_location(synth, stmt)
+                hit = _check_non_loop_expr(synth, pc)
                 if hit is not None:
                     return hit
                 for nm, _ in collect_target_names(stmt.target):

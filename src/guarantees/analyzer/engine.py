@@ -722,14 +722,33 @@ def _collect_direct_workspace_callees(
             if fn_sc is not None and fn_sc.parent_id is not None
             else mod.scope.module_scope_id
         )
-        for spec in fn.guarantees:
-            if spec.predicate_ast is None:
-                continue
-            pred_sid = id(spec.predicate_ast) if id(spec.predicate_ast) in mod.scope.scopes else parent_sid
-            for node in ast.walk(spec.predicate_ast.body):
+
+        def _scan_expr_calls(expr: ast.AST, sid: int) -> None:
+            for node in ast.walk(expr):
                 if isinstance(node, ast.Call):
-                    pref = mod.scope.resolve_call(node.func, pred_sid)
-                    _add(callgraph.resolve_workspace_key(pref, mod))
+                    ref = mod.scope.resolve_call(node.func, sid)
+                    _add(callgraph.resolve_workspace_key(ref, mod))
+
+        for spec in fn.guarantees:
+            if spec.predicate_ast is not None:
+                pred_sid = (
+                    id(spec.predicate_ast)
+                    if id(spec.predicate_ast) in mod.scope.scopes
+                    else parent_sid
+                )
+                _scan_expr_calls(spec.predicate_ast.body, pred_sid)
+            if spec.memory_callable_ast is not None:
+                mem_sid = (
+                    id(spec.memory_callable_ast)
+                    if id(spec.memory_callable_ast) in mod.scope.scopes
+                    else parent_sid
+                )
+                _scan_expr_calls(spec.memory_callable_ast.body, mem_sid)
+        for ann in fn.fn_decreases:
+            _scan_expr_calls(ann.expr, fn_sid)
+        for loop_ann in fn.loop_annotations.values():
+            for ann in (*loop_ann.decreases, *loop_ann.invariants):
+                _scan_expr_calls(ann.expr, fn_sid)
 
     if include_roundtrip_inverse:
         for inv_key in _resolve_roundtrip_inverse_keys(fn, mod, callgraph):

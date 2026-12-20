@@ -573,6 +573,18 @@ def exec_try_ir(
             if matched_idx is not None:
                 break
         if matched_idx is not None:
+            if ambiguous:
+                runner.hints.append(
+                    Hint(
+                        code=ReasonCode.UNSUPPORTED_CONSTRUCT,
+                        message=(
+                            f"Earlier `except` handler may ambiguously catch `{ob.exc_type}` "
+                            f"before handler {matched_idx}."
+                        ),
+                        location=ob.location,
+                        suggestion="Use standard builtin exception classes or statically defined subclasses in `except`.",
+                    )
+                )
             matched_by_handler[matched_idx].append(ob)
         else:
             if ambiguous:

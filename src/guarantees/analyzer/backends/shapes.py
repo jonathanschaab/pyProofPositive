@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -115,11 +116,11 @@ class _ShapePathState:
 
 @dataclass
 class _ShapeContext:
-    filename: str
-    fn: ParsedFunction
-    mod: ParsedModule
-    timeout_ms: int
-    param_names: frozenset[str]
+    filename: str = ""
+    fn: ParsedFunction | None = None
+    mod: ParsedModule | None = None
+    timeout_ms: int = 5_000
+    param_names: frozenset[str] = frozenset()
     sym_dims: dict[str, Any] = field(default_factory=dict)
     axioms: list[Any] = field(default_factory=list)
     failures: list[BroadcastFailure] = field(default_factory=list)
@@ -545,6 +546,134 @@ def check_preserves_shape(
     )
 
 
+def _collect_dim_expr_names(node: ast.AST) -> set[str] | None:
+    """Return symbolic identifiers referenced by a valid dimension AST, or None if invalid."""
+    if isinstance(node, ast.Constant) and type(node.value) is int:
+        return set()
+    if isinstance(node, ast.Name):
+        return {node.id}
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+        return _collect_dim_expr_names(node.operand)
+    if isinstance(node, ast.BinOp) and isinstance(
+        node.op, (ast.Add, ast.Sub, ast.Mult, ast.FloorDiv)
+    ):
+        if isinstance(node.op, ast.FloorDiv) and const_int(node.right) == 0:
+            return None
+        left_names = _collect_dim_expr_names(node.left)
+        right_names = _collect_dim_expr_names(node.right)
+        if left_names is None or right_names is None:
+            return None
+        return left_names | right_names
+    return None
+
+
+def extract_shape_dim_names(
+    fn: ParsedFunction,
+    mod: ParsedModule,
+    *,
+    cfg: SSACFG | None = None,
+) -> frozenset[str]:
+    """Collect symbolic string dimension names from ``Shape(...)`` annotations on ``fn``'s parameters."""
+    raw_args = list(fn.iter_arg_nodes())
+    recv_name = raw_args[0].arg if (fn.has_implicit_receiver() and raw_args) else None
+    if cfg is not None:
+        suffix = cfg.rename_suffix
+        recv_key = f"{recv_name}{suffix}" if recv_name is not None else None
+        param_types: list[Any] = [
+            pt for pkey, pt in cfg.param_types.items() if pkey != recv_key
+        ]
+    else:
+        from guarantees.analyzer.static_types import annotation_scope_id
+
+        ann_sid = annotation_scope_id(fn.node, mod.scope)
+        param_types = [
+            parse_type_annotation(arg.annotation, scope=mod.scope, scope_id=ann_sid)
+            for arg in raw_args
+            if arg.arg != recv_name
+        ]
+    dims: set[str] = set()
+    for pt in param_types:
+        if not isinstance(pt, TensorType):
+            continue
+        for raw in pt.dims:
+            if not isinstance(raw, str):
+                continue
+            try:
+                tree = ast.parse(raw, mode="eval").body
+            except (SyntaxError, ValueError):
+                continue
+            names = _collect_dim_expr_names(tree)
+            if names:
+                dims.update(names)
+    return frozenset(dims)
+
+
+def is_shape_dim_requires(
+    req: ParsedGuarantee,
+    all_param_names: frozenset[str],
+    sym_dims: frozenset[str],
+) -> bool:
+    """Return True iff ``req`` is a lambda referencing only symbolic shape dimension names."""
+    if req.predicate_ast is None or not sym_dims:
+        return False
+    lam = req.predicate_ast
+    lam_params = {
+        a.arg for a in (*lam.args.posonlyargs, *lam.args.args, *lam.args.kwonlyargs)
+    }
+    body_reads = set(collect_free_reads(lam.body))
+    ref_names = lam_params | body_reads
+    if not ref_names:
+        return False
+    if ref_names & all_param_names:
+        return False
+    return ref_names.issubset(sym_dims)
+
+
+def _encode_dim_requires_in_ctx(
+    dim_reqs: Sequence[ParsedGuarantee],
+    ctx: _ShapeContext,
+) -> tuple[list[Any], list[Hint]]:
+    clauses: list[Any] = []
+    hints: list[Hint] = []
+    for req in dim_reqs:
+        if req.predicate_ast is None:
+            hints.append(
+                Hint(
+                    code=ReasonCode.UNSUPPORTED_CONSTRUCT,
+                    message="Non-lambda shape-dimension @requires predicate cannot be encoded into Z3.",
+                    location=req.location,
+                    suggestion="Write shape-dimension @requires using an inline lambda over symbolic dimensions.",
+                )
+            )
+            continue
+        cond = _eval_dim_bool(req.predicate_ast.body, ctx)
+        if cond is None:
+            hints.append(
+                Hint(
+                    code=ReasonCode.UNSUPPORTED_CONSTRUCT,
+                    message="Shape-dimension @requires predicate cannot be encoded into Z3.",
+                    location=req.location,
+                    suggestion="Use integer comparisons and boolean operators (`and`, `or`, `not`) over symbolic dimension names.",
+                )
+            )
+            continue
+        clauses.append(cond)
+    return (clauses, hints)
+
+
+def encode_shape_dim_requires_z3(
+    dim_reqs: Sequence[ParsedGuarantee],
+    sym_dims: frozenset[str],
+) -> tuple[list[Any], list[Hint]]:
+    """Build Z3 boolean assertions for shape-dimension ``@requires`` predicates with ``dim >= 0``."""
+    require_z3()
+    ctx = _ShapeContext()
+    for name in sorted(sym_dims):
+        ctx.get_dim(name, allow_create=True)
+    pred_clauses, hints = _encode_dim_requires_in_ctx(dim_reqs, ctx)
+    return ([*ctx.axioms, *pred_clauses], hints)
+
+
 def _analyze_shapes(
     fn: ParsedFunction,
     mod: ParsedModule,
@@ -597,24 +726,16 @@ def _analyze_shapes(
 
     # Encode @requires predicates ONLY when every referenced identifier is a known
     # symbolic dimension name and NOT a function parameter name.
-    for req in fn.get_guarantees(GuaranteeKind.REQUIRES):
-        if req.predicate_ast is None:
-            continue
-        lam = req.predicate_ast
-        lam_params = {
-            a.arg for a in (*lam.args.posonlyargs, *lam.args.args, *lam.args.kwonlyargs)
-        }
-        body_reads = set(collect_free_reads(lam.body))
-        ref_names = lam_params | body_reads
-        if not ref_names:
-            continue
-        if ref_names & all_param_names:
-            continue
-        if not ref_names.issubset(ctx.sym_dims):
-            continue
-        cond = _eval_dim_bool(lam.body, ctx)
-        if cond is not None:
-            ctx.axioms.append(cond)
+    sym_dim_names = frozenset(ctx.sym_dims.keys())
+    dim_reqs = [
+        req
+        for req in fn.get_guarantees(GuaranteeKind.REQUIRES)
+        if is_shape_dim_requires(req, all_param_names, sym_dim_names)
+    ]
+    if dim_reqs:
+        dim_clauses, dim_hints = _encode_dim_requires_in_ctx(dim_reqs, ctx)
+        ctx.axioms.extend(dim_clauses)
+        ctx.hints.extend(dim_hints)
 
     if not param_shapes:
         if not ctx.hints:

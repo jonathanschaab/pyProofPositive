@@ -2277,7 +2277,9 @@ class _SSAInterpreter:
             return a * b
 
         if isinstance(op, ast.Add):
-            if isinstance(a, (str, bytes, bytearray, list, tuple)) and type(a) is type(b):
+            if (isinstance(a, (str, bytes, bytearray, list, tuple)) and type(a) is type(b)) or (
+                isinstance(a, (bytes, bytearray)) and isinstance(b, (bytes, bytearray))
+            ):
                 total_len = len(a) + len(b)
                 self._check_seq_alloc(total_len, "sequence concatenation")
                 if self.track_bigo and total_len > 0:
@@ -2341,9 +2343,20 @@ class _SSAInterpreter:
         eff_b_sz = self._effective_size(b, b_sz)
         # Mutable in-place container operations preserve aliasing semantics.
         if isinstance(op, ast.Add) and isinstance(a, (list, bytearray)):
-            items = self._materialize_iterable(b, "in-place sequence extension")
+            if isinstance(a, bytearray):
+                if not isinstance(b, (bytes, bytearray)):
+                    if isinstance(b, memoryview):
+                        raise InterpreterUnsupportedError(
+                            "In-place bytearray extension with memoryview is not supported."
+                        )
+                    a += b
+                    return (a, self._effective_size(a, None))
+                self._check_seq_alloc(len(b), "in-place sequence extension")
+                items: Any = b
+            else:
+                items = self._materialize_iterable(b, "in-place sequence extension")
             if len(a) + len(items) > _MAX_SEQ_LEN:
-                raise StepLimitExceededError("In-place list extension exceeds max length.")
+                raise StepLimitExceededError("In-place sequence extension exceeds max length.")
             rsz: BigO | None = None
             if self.track_bigo:
                 if isinstance(b, _MUTABLE_CONTAINER_TYPES) and id(b) in self._obj_sizes:

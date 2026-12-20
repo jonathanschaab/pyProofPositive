@@ -4565,13 +4565,61 @@ def _infer_stmts_impl(
                             )
                         )
                         return None
+                elif isinstance(stmt.op, ast.Pow):
+                    if const_int(stmt.value) is None and lk != "float" and rk != "float":
+                        hints.append(
+                            Hint(
+                                code=ReasonCode.COMPLEXITY_UNPROVEN,
+                                message=(
+                                    f"Variable-exponent integer power `{nm} **= {ast.unparse(stmt.value)}` "
+                                    f"on line {stmt.lineno} has unbounded bit-width cost."
+                                ),
+                                location=SourceLocation.from_node(fn.filename, stmt),
+                                suggestion="Use a constant exponent or floating-point arithmetic.",
+                            )
+                        )
+                        return None
+                    synth = ast.BinOp(
+                        left=ast.Name(id=nm, ctx=ast.Load()), op=stmt.op, right=stmt.value
+                    )
+                    sizes[nm] = expr_size_bigo(synth, size_map, var_sizes=sizes, mod=mod, scope_id=fn_sid)
+                elif isinstance(stmt.op, ast.LShift):
+                    if const_int(stmt.value) is None:
+                        hints.append(
+                            Hint(
+                                code=ReasonCode.COMPLEXITY_UNPROVEN,
+                                message=(
+                                    f"Variable left-shift `{nm} <<= {ast.unparse(stmt.value)}` "
+                                    f"on line {stmt.lineno} has unbounded bit-width cost."
+                                ),
+                                location=SourceLocation.from_node(fn.filename, stmt),
+                                suggestion="Use a constant shift amount.",
+                            )
+                        )
+                        return None
+                    synth = ast.BinOp(
+                        left=ast.Name(id=nm, ctx=ast.Load()), op=stmt.op, right=stmt.value
+                    )
+                    sizes[nm] = expr_size_bigo(synth, size_map, var_sizes=sizes, mod=mod, scope_id=fn_sid)
                 else:
                     synth = ast.BinOp(
                         left=ast.Name(id=nm, ctx=ast.Load()), op=stmt.op, right=stmt.value
                     )
                     sizes[nm] = expr_size_bigo(synth, size_map, var_sizes=sizes, mod=mod, scope_id=fn_sid)
             else:
-                if isinstance(stmt.op, (ast.Add, ast.Mult)):
+                if isinstance(
+                    stmt.op,
+                    (
+                        ast.Add,
+                        ast.Mult,
+                        ast.BitOr,
+                        ast.Sub,
+                        ast.BitAnd,
+                        ast.BitXor,
+                        ast.Pow,
+                        ast.LShift,
+                    ),
+                ):
                     lk = _infer_expr_kind(
                         stmt.target,
                         types,
@@ -4590,20 +4638,61 @@ def _infer_stmts_impl(
                         callgraph=callgraph,
                         stubs=stubs,
                     )
-                    if not (lk in _NUMERIC_KINDS and rk in _NUMERIC_KINDS):
-                        op_sym = "+=" if isinstance(stmt.op, ast.Add) else "*="
-                        hints.append(
-                            Hint(
-                                code=ReasonCode.COMPLEXITY_UNPROVEN,
-                                message=(
-                                    f"Cannot bound `{ast.unparse(stmt.target)} {op_sym} ...` on line {stmt.lineno} "
-                                    f"with operand types `{lk or 'unknown'}` and `{rk or 'unknown'}`."
-                                ),
-                                location=SourceLocation.from_node(fn.filename, stmt),
-                                suggestion="Restrict non-name `+=`/`*=` updates to provably numeric scalar elements.",
+                    if isinstance(stmt.op, ast.Pow):
+                        if const_int(stmt.value) is None and lk != "float" and rk != "float":
+                            hints.append(
+                                Hint(
+                                    code=ReasonCode.COMPLEXITY_UNPROVEN,
+                                    message=(
+                                        f"Variable-exponent integer power `{ast.unparse(stmt.target)} **= {ast.unparse(stmt.value)}` "
+                                        f"on line {stmt.lineno} has unbounded bit-width cost."
+                                    ),
+                                    location=SourceLocation.from_node(fn.filename, stmt),
+                                    suggestion="Use a constant exponent or floating-point arithmetic.",
+                                )
                             )
+                            return None
+                    elif isinstance(stmt.op, ast.LShift):
+                        if const_int(stmt.value) is None:
+                            hints.append(
+                                Hint(
+                                    code=ReasonCode.COMPLEXITY_UNPROVEN,
+                                    message=(
+                                        f"Variable left-shift `{ast.unparse(stmt.target)} <<= {ast.unparse(stmt.value)}` "
+                                        f"on line {stmt.lineno} has unbounded bit-width cost."
+                                    ),
+                                    location=SourceLocation.from_node(fn.filename, stmt),
+                                    suggestion="Use a constant shift amount.",
+                                )
+                            )
+                            return None
+                    else:
+                        scalar_ok = (
+                            lk in _NUMERIC_KINDS and rk in _NUMERIC_KINDS
+                            if isinstance(stmt.op, (ast.Add, ast.Mult, ast.Sub))
+                            else lk in ("int", "bool") and rk in ("int", "bool")
                         )
-                        return None
+                        if not scalar_ok:
+                            op_sym = {
+                                ast.Add: "+=",
+                                ast.Mult: "*=",
+                                ast.BitOr: "|=",
+                                ast.Sub: "-=",
+                                ast.BitAnd: "&=",
+                                ast.BitXor: "^=",
+                            }[type(stmt.op)]
+                            hints.append(
+                                Hint(
+                                    code=ReasonCode.COMPLEXITY_UNPROVEN,
+                                    message=(
+                                        f"Cannot bound `{ast.unparse(stmt.target)} {op_sym} ...` on line {stmt.lineno} "
+                                        f"with operand types `{lk or 'unknown'}` and `{rk or 'unknown'}`."
+                                    ),
+                                    location=SourceLocation.from_node(fn.filename, stmt),
+                                    suggestion="Restrict non-name augmented assignments to provably numeric scalar elements.",
+                                )
+                            )
+                            return None
                 rn = root_name(stmt.target)
                 if rn is not None:
                     sizes[rn] = None

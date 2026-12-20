@@ -198,6 +198,15 @@ def _check_header_expressions(
     for g in fn.guarantees:
         if g.returns_type_ast is not None:
             _check_annotation_shadowing(g.returns_type_ast, parent_scope_id, scope, filename, hints)
+        if g.memory_callable_ast is not None:
+            mem_sid = (
+                id(g.memory_callable_ast)
+                if id(g.memory_callable_ast) in scope.scopes
+                else parent_scope_id
+            )
+            _check_expr_for_shadow_or_exec(
+                g.memory_callable_ast.body, mem_sid, scope, filename, hints
+            )
 
     # Check default argument expressions for eval/exec/reflection/shadowing.
     for default in (*fn.node.args.defaults, *(d for d in fn.node.args.kw_defaults if d is not None)):
@@ -485,6 +494,12 @@ def _check_fn_recursive(
         )
 
     _check_header_expressions(fn=fn, scope=scope, parent_scope_id=parent_scope_id, hints=hints)
+
+    for ann in fn.fn_decreases:
+        _check_expr_for_shadow_or_exec(ann.expr, fn_scope_id, scope, filename, hints)
+    for loop_ann in fn.loop_annotations.values():
+        for ann in (*loop_ann.decreases, *loop_ann.invariants):
+            _check_expr_for_shadow_or_exec(ann.expr, fn_scope_id, scope, filename, hints)
 
     if is_root:
         for idx, param in enumerate(fn.iter_arg_nodes()):

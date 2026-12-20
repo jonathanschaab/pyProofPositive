@@ -13,12 +13,12 @@ import math
 import threading
 import types
 from collections.abc import Callable
-from typing import Annotated, Any, Literal, TypeVar, Union, get_args, get_origin
+from typing import Annotated, Any, Literal, TypeVar, Union, get_args, get_origin, get_type_hints
 from weakref import WeakKeyDictionary, WeakSet
 
 from guarantees._config import is_runtime_check_enabled
 from guarantees.exceptions import GuaranteeViolationError, InvalidSpecError, safe_repr
-from guarantees.shapes import get_runtime_shape
+from guarantees.shapes import Shape, get_runtime_shape
 from guarantees.specs import (
     UNSET,
     GuaranteeKind,
@@ -602,11 +602,52 @@ def _build_wrapper(
         elif default_shape_arg is not None:
             resolved_shape_args.append(default_shape_arg)
 
+    try:
+        type_hints = get_type_hints(orig, include_extras=True)
+    except Exception:  # noqa: BLE001
+        type_hints = {}
+    param_shape_specs: list[tuple[str, Shape]] = []
+    sym_dims: set[str] = set()
+    for pname in sig.parameters:
+        ann = type_hints.get(pname)
+        if ann is None or get_origin(ann) is not Annotated:
+            continue
+        for meta in get_args(ann)[1:]:
+            if isinstance(meta, Shape):
+                param_shape_specs.append((pname, meta))
+                for d in meta.dims:
+                    if isinstance(d, str) and d.isidentifier():
+                        sym_dims.add(d)
+
+    fn_param_names = set(sig.parameters.keys())
+    val_requires: list[tuple[Callable[..., Any], tuple[inspect.Parameter, ...]]] = []
+    dim_requires: list[tuple[Callable[..., Any], tuple[inspect.Parameter, ...]]] = []
+    _dim_param_kinds = (
+        inspect.Parameter.POSITIONAL_ONLY,
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    )
+    for compiled in requires_compiled:
+        _, params = compiled
+        if (
+            sym_dims
+            and params
+            and all(
+                p.kind in _dim_param_kinds
+                and p.name in sym_dims
+                and p.name not in fn_param_names
+                for p in params
+            )
+        ):
+            dim_requires.append(compiled)
+        else:
+            val_requires.append(compiled)
+
     def _run_pre(args: tuple[Any, ...], kwargs: dict[str, Any]) -> tuple[dict[str, Any], list[tuple[str, tuple[int, ...] | None]]]:
         bound = sig.bind(*args, **kwargs)
         bound.apply_defaults()
         arg_map = dict(bound.arguments)
-        for compiled in requires_compiled:
+        for compiled in val_requires:
             if not _call_predicate(
                 compiled, arg_map, qualname=qualname, guarantee="requires", redacted=redacted
             ):
@@ -617,6 +658,64 @@ def _build_wrapper(
                     inputs=arg_map,
                     redacted_keys=redacted,
                 )
+        if dim_requires:
+            dim_pool: dict[str, int] = {}
+            for pname, shape_spec in param_shape_specs:
+                if pname not in arg_map:
+                    continue
+                actual_shape = get_runtime_shape(arg_map[pname])
+                if actual_shape is None or len(actual_shape) != len(shape_spec.dims):
+                    raise GuaranteeViolationError(
+                        function=qualname,
+                        guarantee="requires",
+                        detail=(
+                            f"Argument {pname!r} does not have a runtime shape matching "
+                            f"{shape_spec!r} (got {actual_shape!r})."
+                        ),
+                        inputs=arg_map,
+                        redacted_keys=redacted,
+                    )
+                for axis, (dim_spec, actual_dim) in enumerate(
+                    zip(shape_spec.dims, actual_shape)
+                ):
+                    dim_val = int(actual_dim)
+                    if isinstance(dim_spec, str) and dim_spec.isidentifier():
+                        prev = dim_pool.get(dim_spec)
+                        if prev is not None and prev != dim_val:
+                            raise GuaranteeViolationError(
+                                function=qualname,
+                                guarantee="requires",
+                                detail=(
+                                    f"Conflicting runtime sizes for symbolic dimension "
+                                    f"{dim_spec!r}: {prev} vs {dim_val} "
+                                    f"(argument {pname!r}, axis {axis})."
+                                ),
+                                inputs=arg_map,
+                                redacted_keys=redacted,
+                            )
+                        dim_pool[dim_spec] = dim_val
+                    elif isinstance(dim_spec, int) and dim_val != dim_spec:
+                        raise GuaranteeViolationError(
+                            function=qualname,
+                            guarantee="requires",
+                            detail=(
+                                f"Argument {pname!r} axis {axis} has runtime size {dim_val}, "
+                                f"expected {dim_spec}."
+                            ),
+                            inputs=arg_map,
+                            redacted_keys=redacted,
+                        )
+            for compiled in dim_requires:
+                if not _call_predicate(
+                    compiled, dim_pool, qualname=qualname, guarantee="requires", redacted=redacted
+                ):
+                    raise GuaranteeViolationError(
+                        function=qualname,
+                        guarantee="requires",
+                        detail="Shape-dimension precondition predicate returned False.",
+                        inputs=arg_map,
+                        redacted_keys=redacted,
+                    )
         saved_shapes = [(name, get_runtime_shape(arg_map[name])) for name in resolved_shape_args if name in arg_map]
         return arg_map, saved_shapes
 

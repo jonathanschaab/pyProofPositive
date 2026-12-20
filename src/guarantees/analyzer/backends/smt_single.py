@@ -20,6 +20,11 @@ from guarantees.analyzer.backends._smt_try_loop import (
     resolve_exception_expr,
     safe_solver_check,
 )
+from guarantees.analyzer.backends.shapes import (
+    encode_shape_dim_requires_z3,
+    extract_shape_dim_names,
+    is_shape_dim_requires,
+)
 from guarantees.analyzer.backends.smt_expr import (
     AbstractSource,
     EncodeContext,
@@ -380,10 +385,18 @@ def execute_function_symbolic(
     ctx.param_container_kinds = MappingProxyType(pkinds)
 
     try:
-        # Encode all @requires preconditions using unsuffixed lambda parameter names.
+        # Encode value-level @requires preconditions using unsuffixed lambda parameter names;
+        # shape-dimension @requires predicates are verified by the shape backend.
+        raw_args = list(fn.iter_arg_nodes())
+        all_param_names = frozenset(
+            name for a in raw_args for name in (a.arg, f"{a.arg}{suffix}")
+        )
+        sym_dims = extract_shape_dim_names(fn, mod, cfg=active_cfg)
         req_clauses: list[Any] = []
         cur_req_path: Any = z3.BoolVal(True)
         for req in fn.get_guarantees(GuaranteeKind.REQUIRES):
+            if is_shape_dim_requires(req, all_param_names, sym_dims):
+                continue
             if req.predicate_ast is None:
                 hints.append(
                     Hint(
@@ -483,10 +496,70 @@ def check_requires_consistency(
     active_cfg = cfg if cfg is not None else lower_to_ssa(fn, mod)
     suffix = active_cfg.rename_suffix
     recv_raw = _receiver_param_name(fn)
+    raw_args = list(fn.iter_arg_nodes())
+    all_param_names = frozenset(
+        name for a in raw_args for name in (a.arg, f"{a.arg}{suffix}")
+    )
+    sym_dims = extract_shape_dim_names(fn, mod, cfg=active_cfg)
+
+    dim_reqs: list[ParsedGuarantee] = []
+    val_reqs: list[ParsedGuarantee] = []
+    for req in req_specs:
+        if is_shape_dim_requires(req, all_param_names, sym_dims):
+            dim_reqs.append(req)
+        else:
+            val_reqs.append(req)
+
+    if dim_reqs:
+        dim_clauses, dim_hints = encode_shape_dim_requires_z3(dim_reqs, sym_dims)
+        if dim_hints:
+            first = dim_hints[0]
+            return RequiresConsistencyResult(
+                status=RequiresStatus.UNSUPPORTED,
+                reason_code=first.code,
+                detail=first.message,
+                hints=tuple(dim_hints),
+            )
+        dim_solver = make_solver(timeout_ms)
+        for c in dim_clauses:
+            dim_solver.add(c)
+        dim_verdict, dim_rc, dim_msg = safe_solver_check(dim_solver, z3)
+        if dim_verdict == z3.unsat:
+            return RequiresConsistencyResult(
+                status=RequiresStatus.UNSAT,
+                reason_code=ReasonCode.INVALID_SPEC,
+                detail=(
+                    f"Shape-dimension preconditions (@requires) on `{fn.qualname}` are unsatisfiable; "
+                    "postcondition proofs hold vacuously."
+                ),
+            )
+        if dim_verdict == z3.unknown:
+            rc = dim_rc or ReasonCode.SOLVER_UNKNOWN
+            status = (
+                RequiresStatus.TIMEOUT
+                if rc is ReasonCode.SOLVER_TIMEOUT
+                else RequiresStatus.UNKNOWN
+            )
+            return RequiresConsistencyResult(
+                status=status,
+                reason_code=rc,
+                detail=dim_msg,
+                hints=(
+                    Hint(
+                        code=rc,
+                        message=dim_msg,
+                        location=dim_reqs[0].location,
+                        suggestion="Increase `--timeout-ms` or simplify the shape-dimension `@requires` predicate.",
+                    ),
+                ),
+            )
+        if not val_reqs:
+            return RequiresConsistencyResult(status=RequiresStatus.SAT)
+
     ctx = EncodeContext(filename=fn.filename, module=mod, stubs=stubs, caller=fn)
 
     needed_params: set[str] = set()
-    for req in req_specs:
+    for req in val_reqs:
         if req.predicate_ast is None:
             h = Hint(
                 code=ReasonCode.UNSUPPORTED_CONSTRUCT,
@@ -530,7 +603,7 @@ def check_requires_consistency(
 
     clauses: list[Any] = []
     cur_req_path: Any = z3.BoolVal(True)
-    for req in req_specs:
+    for req in val_reqs:
         assert req.predicate_ast is not None
         pb = encode_lambda_predicate(req.predicate_ast, params, ctx, cur_req_path)
         if pb is None:
@@ -576,7 +649,7 @@ def check_requires_consistency(
                 Hint(
                     code=rc,
                     message=unk_msg,
-                    location=req_specs[0].location,
+                    location=val_reqs[0].location,
                     suggestion="Increase `--timeout-ms` or simplify the `@requires` predicate.",
                 ),
             ),

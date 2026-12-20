@@ -3506,45 +3506,52 @@ def _analyze_fn_concurrency(
                         shared_al.pop(ins.alias_var.name, None)
                     continue
                 if isinstance(ins, BranchInstr):
-                    # Recognize `if lock.acquire(blocking=False):` so true branch holds lock and false does not!
+                    # Recognize `if lock.acquire(blocking=False):` and `if not lock.acquire(blocking=False):`
+                    # so the branch where acquire succeeded holds the lock and the other does not.
+                    negated = (
+                        isinstance(ins.cond, ast.UnaryOp)
+                        and isinstance(ins.cond.op, ast.Not)
+                        and isinstance(ins.cond.operand, ast.Call)
+                    )
+                    acq_call = ins.cond.operand if negated else ins.cond
                     if (
-                        isinstance(ins.cond, ast.Call)
-                        and isinstance(ins.cond.func, ast.Attribute)
-                        and ins.cond.func.attr == "acquire"
-                        and _is_nonblocking_or_timed_acquire(ins.cond)
+                        isinstance(acq_call, ast.Call)
+                        and isinstance(acq_call.func, ast.Attribute)
+                        and acq_call.func.attr == "acquire"
+                        and _is_nonblocking_or_timed_acquire(acq_call)
                     ):
                         if _scan_expr(
-                            ins.cond,
+                            acq_call,
                             min_d,
                             max_d,
                             lock_al,
                             shared_al,
                             under_dyn,
                             sid,
-                            skip_acquire_call_id=id(ins.cond),
+                            skip_acquire_call_id=id(acq_call),
                         ):
                             dyn_acq = True
                         lks = _resolve_lock_expr(
-                            ins.cond.func.value, lock_al, fn, mod, scope, sid, mutex_index
+                            acq_call.func.value, lock_al, fn, mod, scope, sid, mutex_index
                         )
                         false_snap = _snapshot()
                         t_min = dict(min_d)
                         t_max = dict(max_d)
                         t_dyn = dyn_acq
                         if not lks or _DYNAMIC_SENTINEL in lks:
-                            _record_dyn(ast.unparse(ins.cond.func.value), ins.location)
+                            _record_dyn(ast.unparse(acq_call.func.value), ins.location)
                             t_dyn = True
                         else:
                             _do_acquire(
                                 lks,
                                 ins.location,
-                                ast.unparse(ins.cond.func.value),
+                                ast.unparse(acq_call.func.value),
                                 t_min,
                                 t_max,
                                 guaranteed=True,
                                 blocking=False,
                             )
-                        edge_out[ins.true_bb] = _LockState(
+                        acquired_snap = _LockState(
                             min_depth=_pack_depths(t_min),
                             max_depth=_pack_depths(t_max),
                             lock_aliases=_pack_aliases(lock_al),
@@ -3553,7 +3560,8 @@ def _analyze_fn_concurrency(
                             with_dyn=frozenset(with_dyn),
                             dyn_acq=t_dyn,
                         )
-                        edge_out[ins.false_bb] = false_snap
+                        edge_out[ins.false_bb if negated else ins.true_bb] = acquired_snap
+                        edge_out[ins.true_bb if negated else ins.false_bb] = false_snap
                     else:
                         if _scan_expr(ins.cond, min_d, max_d, lock_al, shared_al, under_dyn, sid):
                             dyn_acq = True
