@@ -986,8 +986,10 @@ def _walk_shape_cfg(
                     continue
                 if isinstance(ins.op, ast.MatMult):
                     m_shp = _matmul_shapes(l_shp, r_shp, loc, ctx)
-                    _require_inplace_same_shape(l_shp, m_shp, loc, ctx, op_label="@=")
-                    cur_env[tname] = l_shp
+                    if m_shp is not None:
+                        cur_env[tname] = m_shp
+                    else:
+                        cur_env.pop(tname, None)
                 else:
                     _inplace_broadcast_check(l_shp, r_shp, loc, ctx)
                     cur_env[tname] = l_shp
@@ -2148,34 +2150,6 @@ def _inplace_broadcast_check(
             BroadcastFailure(
                 cond=z3.Not(fits),
                 message=f"in-place operation cannot broadcast RHS dimension into LHS at axis {axis}",
-                location=loc,
-            )
-        )
-
-
-def _require_inplace_same_shape(
-    lhs: tuple[Any, ...],
-    out: tuple[Any, ...],
-    loc: SourceLocation,
-    ctx: _ShapeContext,
-    *,
-    op_label: str,
-) -> None:
-    z3 = require_z3()
-    if len(lhs) != len(out):
-        ctx.failures.append(
-            BroadcastFailure(
-                cond=z3.BoolVal(True),
-                message=f"in-place `{op_label}` cannot change rank from {len(lhs)} to {len(out)}",
-                location=loc,
-            )
-        )
-        return
-    if lhs:
-        ctx.failures.append(
-            BroadcastFailure(
-                cond=z3.Or(*(a != b for a, b in zip(lhs, out))),
-                message=f"in-place `{op_label}` output shape must match target shape",
                 location=loc,
             )
         )

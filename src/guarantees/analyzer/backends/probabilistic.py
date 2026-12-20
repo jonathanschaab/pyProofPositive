@@ -68,6 +68,7 @@ from guarantees.analyzer.static_types import (
     IntType,
     ListType,
     MappingType,
+    NoneType,
     OptionalType,
     SequenceType,
     SetType,
@@ -892,7 +893,26 @@ def _infer_expr_type_flow(
                 return INT_T
             return None
         return None
+    if isinstance(expr, ast.Tuple):
+        if not expr.elts:
+            return TupleType((), homogeneous=False)
+        if any(isinstance(e, ast.Starred) for e in expr.elts):
+            return TupleType((UnknownType("unknown"),), homogeneous=True)
+        elem_types = [_infer_expr_type_flow(e, mod, fn_sid, cfg, local_types) for e in expr.elts]
+        if all(t is not None for t in elem_types):
+            return TupleType(tuple(t for t in elem_types if t is not None), homogeneous=False)
+        return TupleType((UnknownType("unknown"),), homogeneous=True)
     return _infer_expr_static_type_simple(expr, mod, fn_sid, cfg)
+
+
+def _is_provably_hashable_type(t: StaticType | None) -> bool:
+    if t is None:
+        return False
+    if isinstance(t, (IntType, FloatType, BoolType, StrType, BytesType, NoneType)):
+        return True
+    if isinstance(t, TupleType):
+        return all(_is_provably_hashable_type(e) for e in t.elems)
+    return False
 
 
 def _binop_may_raise(
@@ -1018,6 +1038,44 @@ def _stmts_may_raise_at_runtime(
                 step = eval_numeric_literal(node.slice.step)
                 if type(step) is not int or step == 0:
                     return True
+        elif isinstance(node, ast.Set):
+            for elt in node.elts:
+                if isinstance(elt, ast.Starred):
+                    return True
+                if not _is_provably_hashable_type(_infer_expr_type_flow(elt, mod, fn_sid, cfg, ltypes)):
+                    return True
+        elif isinstance(node, ast.Dict):
+            for k in node.keys:
+                if k is None:
+                    return True
+                if not _is_provably_hashable_type(_infer_expr_type_flow(k, mod, fn_sid, cfg, ltypes)):
+                    return True
+        elif isinstance(node, ast.Compare):
+            left_expr = node.left
+            for op, comp in zip(node.ops, node.comparators):
+                lt = _infer_expr_type_flow(left_expr, mod, fn_sid, cfg, ltypes)
+                rt = _infer_expr_type_flow(comp, mod, fn_sid, cfg, ltypes)
+                if isinstance(op, (ast.Lt, ast.LtE, ast.Gt, ast.GtE)):
+                    compat = (
+                        (isinstance(lt, _NUMERIC_TYPES) and isinstance(rt, _NUMERIC_TYPES))
+                        or (isinstance(lt, StrType) and isinstance(rt, StrType))
+                        or (isinstance(lt, BytesType) and isinstance(rt, BytesType))
+                    )
+                    if not compat:
+                        return True
+                elif isinstance(op, (ast.In, ast.NotIn)):
+                    compat = (
+                        (isinstance(rt, StrType) and isinstance(lt, StrType))
+                        or (isinstance(rt, BytesType) and isinstance(lt, (IntType, BoolType, BytesType)))
+                        or isinstance(rt, (ListType, TupleType, EmptyListType))
+                        or (
+                            isinstance(rt, (SetType, FrozenSetType, DictType, EmptyDictType))
+                            and _is_provably_hashable_type(lt)
+                        )
+                    )
+                    if not compat:
+                        return True
+                left_expr = comp
         elif isinstance(node, ast.Call):
             if not _is_total_call(node, mod, fn_sid, callgraph, stubs, cfg):
                 return True

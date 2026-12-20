@@ -36,6 +36,7 @@ F = TypeVar("F", bound=Callable[..., Any])
 
 _ATTACH_LOCK = threading.RLock()
 _GENERATED_WRAPPERS: WeakSet[Callable[..., Any]] = WeakSet()
+_STATICMETHOD_WRAPPERS: WeakSet[Any] = WeakSet()
 _ENFORCED_SPEC_IDS: WeakKeyDictionary[Callable[..., Any], frozenset[int]] = WeakKeyDictionary()
 
 _RUNTIME_CHECKABLE_KINDS = frozenset(
@@ -67,6 +68,20 @@ def _is_generated_wrapper(fn: Any) -> bool:
         return fn in _GENERATED_WRAPPERS
     except TypeError:
         return False
+
+
+def _is_staticmethod_target(fn: Any) -> bool:
+    try:
+        return fn in _STATICMETHOD_WRAPPERS
+    except TypeError:
+        return False
+
+
+def _mark_staticmethod_target(fn: Any) -> None:
+    try:
+        _STATICMETHOD_WRAPPERS.add(fn)
+    except TypeError:
+        pass
 
 
 def _collect_downstream_enforced_ids(fn: Callable[..., Any]) -> frozenset[int]:
@@ -115,8 +130,15 @@ def get_guarantees(fn: Any) -> tuple[GuaranteeSpec, ...]:
 
 def attach_guarantee(fn: F, spec: GuaranteeSpec) -> F:
     """Attach ``spec`` to ``fn.__guarantees__`` and optionally compile a runtime wrapper."""
+    return _attach_guarantee(fn, spec, is_staticmethod=False)
+
+
+def _attach_guarantee(fn: F, spec: GuaranteeSpec, *, is_staticmethod: bool) -> F:
     if isinstance(fn, staticmethod):
-        return staticmethod(attach_guarantee(fn.__func__, spec))  # type: ignore[return-value]
+        inner = _attach_guarantee(fn.__func__, spec, is_staticmethod=True)
+        with _ATTACH_LOCK:
+            _mark_staticmethod_target(inner)
+        return staticmethod(inner)  # type: ignore[return-value]
     if isinstance(fn, classmethod):
         return classmethod(attach_guarantee(fn.__func__, spec))  # type: ignore[return-value]
     if isinstance(fn, type):
@@ -129,6 +151,13 @@ def attach_guarantee(fn: F, spec: GuaranteeSpec) -> F:
     with _ATTACH_LOCK:
         was_wrapper = _is_generated_wrapper(fn)
         target: Callable[..., Any] = getattr(fn, "__wrapped__", fn) if was_wrapper else fn
+        effective_static = (
+            is_staticmethod
+            or _is_staticmethod_target(fn)
+            or _is_staticmethod_target(target)
+        )
+        if effective_static:
+            _mark_staticmethod_target(target)
         existing = get_guarantees(fn)
         _validate_spec_combination(existing, spec)
         updated = (spec, *existing)
@@ -136,13 +165,17 @@ def attach_guarantee(fn: F, spec: GuaranteeSpec) -> F:
         if was_wrapper and __debug__:
             downstream_ids = _collect_downstream_enforced_ids(target)
             active_specs = tuple(s for s in updated if id(s) not in downstream_ids)
-            return _build_wrapper(target, updated, active_specs)  # type: ignore[return-value]
+            return _build_wrapper(  # type: ignore[return-value]
+                target, updated, active_specs, is_staticmethod=effective_static
+            )
 
         if is_runtime_check_enabled() and _has_active_runtime_check(updated):
             downstream_ids = _collect_downstream_enforced_ids(fn)
             active_specs = tuple(s for s in updated if id(s) not in downstream_ids)
             if _has_active_runtime_check(active_specs):
-                return _build_wrapper(target, updated, active_specs)  # type: ignore[return-value]
+                return _build_wrapper(  # type: ignore[return-value]
+                    target, updated, active_specs, is_staticmethod=effective_static
+                )
 
         try:
             target.__guarantees__ = updated  # type: ignore[attr-defined]
@@ -161,8 +194,15 @@ def enforce_runtime(fn: F) -> F:
     Returns ``fn`` unchanged under ``PYTHONOPTIMIZE=1`` (``python -O``) or when
     no single-call runtime-checkable guarantees are attached.
     """
+    return _enforce_runtime(fn, is_staticmethod=False)
+
+
+def _enforce_runtime(fn: F, *, is_staticmethod: bool) -> F:
     if isinstance(fn, staticmethod):
-        return staticmethod(enforce_runtime(fn.__func__))  # type: ignore[return-value]
+        inner = _enforce_runtime(fn.__func__, is_staticmethod=True)
+        with _ATTACH_LOCK:
+            _mark_staticmethod_target(inner)
+        return staticmethod(inner)  # type: ignore[return-value]
     if isinstance(fn, classmethod):
         return classmethod(enforce_runtime(fn.__func__))  # type: ignore[return-value]
     if isinstance(fn, type) or not callable(fn):
@@ -174,6 +214,13 @@ def enforce_runtime(fn: F) -> F:
     with _ATTACH_LOCK:
         was_wrapper = _is_generated_wrapper(fn)
         target: Callable[..., Any] = getattr(fn, "__wrapped__", fn) if was_wrapper else fn
+        effective_static = (
+            is_staticmethod
+            or _is_staticmethod_target(fn)
+            or _is_staticmethod_target(target)
+        )
+        if effective_static:
+            _mark_staticmethod_target(target)
         specs = get_guarantees(fn)
         if not _has_active_runtime_check(specs):
             return fn
@@ -181,7 +228,9 @@ def enforce_runtime(fn: F) -> F:
         active_specs = tuple(s for s in specs if id(s) not in downstream_ids)
         if not _has_active_runtime_check(active_specs):
             return fn
-        return _build_wrapper(target, specs, active_specs)  # type: ignore[return-value]
+        return _build_wrapper(  # type: ignore[return-value]
+            target, specs, active_specs, is_staticmethod=effective_static
+        )
 
 
 def _validate_spec_combination(
@@ -442,10 +491,17 @@ def _is_async_callable(orig: Callable[..., Any]) -> bool:
     return False
 
 
-def _default_shape_param(orig: Callable[..., Any], sig: inspect.Signature) -> str | None:
+def _default_shape_param(
+    orig: Callable[..., Any],
+    sig: inspect.Signature,
+    *,
+    is_staticmethod: bool = False,
+) -> str | None:
     names = list(sig.parameters.keys())
     if not names:
         return None
+    if is_staticmethod:
+        return names[0]
     qual = getattr(orig, "__qualname__", "")
     # Skip implicit receiver on methods when a subsequent parameter exists.
     parts = qual.split(".")
@@ -562,6 +618,8 @@ def _build_wrapper(
     orig: Callable[..., Any],
     all_specs: tuple[GuaranteeSpec, ...],
     active_specs: tuple[GuaranteeSpec, ...],
+    *,
+    is_staticmethod: bool = False,
 ) -> Callable[..., Any]:
     sig = inspect.signature(orig)
     if any(
@@ -590,7 +648,7 @@ def _build_wrapper(
     check_finite = any(s.kind is GuaranteeKind.NO_NAN_OR_INF for s in active_specs)
     shape_specs = [s for s in active_specs if isinstance(s, PreservesShapeSpec)]
 
-    default_shape_arg = _default_shape_param(orig, sig)
+    default_shape_arg = _default_shape_param(orig, sig, is_staticmethod=is_staticmethod)
     resolved_shape_args: list[str] = []
     for sspec in shape_specs:
         if sspec.arg is not None:
@@ -747,6 +805,8 @@ def _build_wrapper(
         fn_obj.__guarantees__ = all_specs  # type: ignore[attr-defined]
         fn_obj.__wrapped__ = orig  # type: ignore[attr-defined]
         _GENERATED_WRAPPERS.add(fn_obj)
+        if is_staticmethod:
+            _mark_staticmethod_target(fn_obj)
         _ENFORCED_SPEC_IDS[fn_obj] = frozenset(id(s) for s in active_specs)
         return fn_obj
 

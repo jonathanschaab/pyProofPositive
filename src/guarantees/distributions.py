@@ -398,8 +398,8 @@ class JointDist(Distribution):
             nxt: list[tuple[dict[str, Any], float]] = []
             for base_map, base_p in acc:
                 for val, p in pmf:
-                    merged = dict(base_map)
-                    merged[name] = val
+                    merged = {k: _clone_element(v) for k, v in base_map.items()}
+                    merged[name] = _clone_element(val)
                     nxt.append((merged, base_p * p))
             acc = nxt
         return acc

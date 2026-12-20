@@ -428,8 +428,9 @@ def _bind_lambda_env(
             env[arg.arg] = copied[fn_ordered[idx]]
         elif idx >= pos_defaults_start:
             dnode = largs.defaults[idx - pos_defaults_start]
-            if isinstance(dnode, ast.Constant):
-                env[arg.arg] = copy.deepcopy(dnode.value)
+            lit = _eval_immutable_const_literal(dnode)
+            if lit is not None:
+                env[arg.arg] = lit[0]
             else:
                 raise InterpreterUnsupportedError(
                     f"Non-constant default for @requires parameter `{arg.arg}`."
@@ -442,8 +443,8 @@ def _bind_lambda_env(
     for arg, dnode in zip(kw_params, largs.kw_defaults):
         if arg.arg in copied:
             env[arg.arg] = copied[arg.arg]
-        elif dnode is not None and isinstance(dnode, ast.Constant):
-            env[arg.arg] = copy.deepcopy(dnode.value)
+        elif dnode is not None and (lit := _eval_immutable_const_literal(dnode)) is not None:
+            env[arg.arg] = lit[0]
         else:
             raise InterpreterUnsupportedError(
                 f"Cannot bind keyword-only @requires parameter `{arg.arg}` from sampled inputs."
@@ -4330,21 +4331,23 @@ class _SSAInterpreter:
                 if i < pos_def_start:
                     raise TypeError(f"{callee_fn.name}() missing required positional argument {pa.arg!r}")
                 dnode = cargs.defaults[i - pos_def_start]
-                if not isinstance(dnode, ast.Constant):
+                lit = _eval_immutable_const_literal(dnode)
+                if lit is None:
                     raise InterpreterUnsupportedError(
                         f"Non-literal default on `{callee_fn.qualname}` parameter `{pa.arg}`."
                     )
-                cenv[pa.arg] = copy.deepcopy(dnode.value)
+                cenv[pa.arg] = lit[0]
                 c_var_sizes[pa.arg] = BigO.constant()
         for ka, dnode in zip(kw_params, cargs.kw_defaults):
             if ka.arg not in cenv:
                 if dnode is None:
                     raise TypeError(f"{callee_fn.name}() missing required keyword-only argument {ka.arg!r}")
-                if not isinstance(dnode, ast.Constant):
+                lit = _eval_immutable_const_literal(dnode)
+                if lit is None:
                     raise InterpreterUnsupportedError(
                         f"Non-literal default on `{callee_fn.qualname}` parameter `{ka.arg}`."
                     )
-                cenv[ka.arg] = copy.deepcopy(dnode.value)
+                cenv[ka.arg] = lit[0]
                 c_var_sizes[ka.arg] = BigO.constant()
 
         # Recursion soundness: never record O(1) when an unanalyzed recursive call executes.

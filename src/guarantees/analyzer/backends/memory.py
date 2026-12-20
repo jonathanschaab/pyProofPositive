@@ -15,6 +15,7 @@ from guarantees.analyzer.backends.complexity import (
     _alias_peers,
     _bind_target_static_types,
     _callee_mutated_arg_roots,
+    _collect_walrus_targets,
     _infer_expr_kind,
     _infer_expr_static_type,
     _initial_var_static_types,
@@ -1426,48 +1427,51 @@ def _stmts_alloc_impl(
             st.compact_dicts.discard(nm)
             st.fresh_containers.discard(nm)
 
-    def _update_binding(tgt: ast.AST, rhs: ast.expr) -> None:
+    def _update_binding_in(st: _MemState, tgt: ast.AST, rhs: ast.expr) -> None:
         if isinstance(tgt, ast.Name):
-            is_fresh_compact = _is_fresh_compact_dict_expr(rhs, cur, mod, fn_sid)
-            is_fresh_cont = _is_fresh_container_expr(rhs, cur, mod, fn_sid)
-            _invalidate_compact_dicts_in_expr(rhs, cur, mod, fn_sid)
+            val_expr = rhs
+            while isinstance(val_expr, ast.NamedExpr):
+                val_expr = val_expr.value
+            is_fresh_compact = _is_fresh_compact_dict_expr(val_expr, st, mod, fn_sid)
+            is_fresh_cont = _is_fresh_container_expr(val_expr, st, mod, fn_sid)
+            _invalidate_compact_dicts_in_expr(val_expr, st, mod, fn_sid)
             if is_fresh_compact:
-                cur.compact_dicts.add(tgt.id)
+                st.compact_dicts.add(tgt.id)
             else:
-                cur.compact_dicts.discard(tgt.id)
+                st.compact_dicts.discard(tgt.id)
             if is_fresh_cont:
-                cur.fresh_containers.add(tgt.id)
+                st.fresh_containers.add(tgt.id)
             else:
-                cur.fresh_containers.discard(tgt.id)
-            rk = _infer_kind(rhs, cur, mod, fn_sid, callgraph=callgraph, stubs=stubs)
-            rst = _infer_static_type(rhs, cur, mod, fn_sid, callgraph=callgraph, stubs=stubs)
+                st.fresh_containers.discard(tgt.id)
+            rk = _infer_kind(val_expr, st, mod, fn_sid, callgraph=callgraph, stubs=stubs)
+            rst = _infer_static_type(val_expr, st, mod, fn_sid, callgraph=callgraph, stubs=stubs)
             if rk is not None:
-                cur.types[tgt.id] = rk
+                st.types[tgt.id] = rk
             else:
-                cur.types.pop(tgt.id, None)
+                st.types.pop(tgt.id, None)
             if rst is not None:
-                cur.static_types[tgt.id] = rst
+                st.static_types[tgt.id] = rst
             else:
-                cur.static_types.pop(tgt.id, None)
-            rlen = _expr_result_len_z3(rhs, cur, cur_pc, ctx, mod, fn_sid)
+                st.static_types.pop(tgt.id, None)
+            rlen = _expr_result_len_z3(val_expr, st, cur_pc, ctx, mod, fn_sid)
             unsup_b = len(ctx.unsupported)
-            sv = encode_expr(rhs, cur.env, ctx, cur_pc, record_checks=False)
+            sv = encode_expr(val_expr, st.env, ctx, cur_pc, record_checks=False)
             ok = sv is not None and len(ctx.unsupported) == unsup_b
             del ctx.unsupported[unsup_b:]
             if ok and sv is not None:
-                cur.env[tgt.id] = sv
+                st.env[tgt.id] = sv
                 if sv.length is not None:
-                    cur.lengths[tgt.id] = sv.length
+                    st.lengths[tgt.id] = sv.length
                 elif rlen is not None:
-                    cur.lengths[tgt.id] = rlen
+                    st.lengths[tgt.id] = rlen
                 else:
-                    cur.lengths.pop(tgt.id, None)
+                    st.lengths.pop(tgt.id, None)
             else:
-                cur.env.pop(tgt.id, None)
+                st.env.pop(tgt.id, None)
                 if rlen is not None:
-                    cur.lengths[tgt.id] = rlen
+                    st.lengths[tgt.id] = rlen
                 else:
-                    cur.lengths.pop(tgt.id, None)
+                    st.lengths.pop(tgt.id, None)
             return
         if (
             isinstance(tgt, (ast.Tuple, ast.List))
@@ -1475,54 +1479,136 @@ def _stmts_alloc_impl(
             and len(tgt.elts) == len(rhs.elts)
             and not any(isinstance(e, ast.Starred) for e in (*tgt.elts, *rhs.elts))
         ):
-            snap = cur.copy()
+            snap = st.copy()
             for te, re in zip(tgt.elts, rhs.elts):
                 if isinstance(te, ast.Name):
                     is_fc = _is_fresh_compact_dict_expr(re, snap, mod, fn_sid)
                     is_fcont = _is_fresh_container_expr(re, snap, mod, fn_sid)
-                    _invalidate_compact_dicts_in_expr(re, cur, mod, fn_sid)
+                    _invalidate_compact_dicts_in_expr(re, st, mod, fn_sid)
                     if is_fc:
-                        cur.compact_dicts.add(te.id)
+                        st.compact_dicts.add(te.id)
                     else:
-                        cur.compact_dicts.discard(te.id)
+                        st.compact_dicts.discard(te.id)
                     if is_fcont:
-                        cur.fresh_containers.add(te.id)
+                        st.fresh_containers.add(te.id)
                     else:
-                        cur.fresh_containers.discard(te.id)
+                        st.fresh_containers.discard(te.id)
                     rk = _infer_kind(re, snap, mod, fn_sid, callgraph=callgraph, stubs=stubs)
                     rst = _infer_static_type(re, snap, mod, fn_sid, callgraph=callgraph, stubs=stubs)
                     if rk is not None:
-                        cur.types[te.id] = rk
+                        st.types[te.id] = rk
                     else:
-                        cur.types.pop(te.id, None)
+                        st.types.pop(te.id, None)
                     if rst is not None:
-                        cur.static_types[te.id] = rst
+                        st.static_types[te.id] = rst
                     else:
-                        cur.static_types.pop(te.id, None)
+                        st.static_types.pop(te.id, None)
                     rlen = _expr_result_len_z3(re, snap, cur_pc, ctx, mod, fn_sid)
                     unsup_b = len(ctx.unsupported)
                     sv = encode_expr(re, snap.env, ctx, cur_pc, record_checks=False)
                     ok = sv is not None and len(ctx.unsupported) == unsup_b
                     del ctx.unsupported[unsup_b:]
                     if ok and sv is not None:
-                        cur.env[te.id] = sv
+                        st.env[te.id] = sv
                     else:
-                        cur.env.pop(te.id, None)
+                        st.env.pop(te.id, None)
                     if rlen is not None:
-                        cur.lengths[te.id] = rlen
+                        st.lengths[te.id] = rlen
                     elif ok and sv is not None and sv.length is not None:
-                        cur.lengths[te.id] = sv.length
+                        st.lengths[te.id] = sv.length
                     else:
-                        cur.lengths.pop(te.id, None)
+                        st.lengths.pop(te.id, None)
                 else:
-                    _havoc_mem_state(cur, {nm for nm, _ in collect_target_names(te)})
+                    _havoc_mem_state(st, {nm for nm, _ in collect_target_names(te)})
             return
         mv = collect_modified_vars(
             [ast.Assign(targets=[tgt], value=rhs)] if isinstance(tgt, ast.expr) else [],
-            alias_map=build_alias_map(cur.env, fn.node.body, include_syntactic=True),
+            alias_map=build_alias_map(st.env, fn.node.body, include_syntactic=True),
             callee_mutates_arg=callee_mut,
         )
-        _havoc_mem_state(cur, mv)
+        _havoc_mem_state(st, mv)
+
+    def _update_binding(tgt: ast.AST, rhs: ast.expr) -> None:
+        _update_binding_in(cur, tgt, rhs)
+
+    def _apply_named_exprs(
+        node: ast.AST,
+        st_override: _MemState | None = None,
+        *,
+        conditional: bool = False,
+    ) -> None:
+        target_st = cur if st_override is None else st_override
+
+        def _walk(n: ast.AST, is_cond: bool) -> None:
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                return
+            if isinstance(n, ast.Lambda):
+                for d in n.args.defaults:
+                    _walk(d, is_cond)
+                for d in n.args.kw_defaults:
+                    if d is not None:
+                        _walk(d, is_cond)
+                return
+            if isinstance(n, ast.NamedExpr):
+                _walk(n.value, is_cond)
+                if isinstance(n.target, ast.Name):
+                    if not is_cond:
+                        _update_binding_in(target_st, n.target, n.value)
+                    else:
+                        nm = n.target.id
+                        rk = _infer_kind(n.value, target_st, mod, fn_sid, callgraph=callgraph, stubs=stubs)
+                        rst = _infer_static_type(n.value, target_st, mod, fn_sid, callgraph=callgraph, stubs=stubs)
+                        target_st.env.pop(nm, None)
+                        target_st.lengths.pop(nm, None)
+                        target_st.fresh_containers.discard(nm)
+                        target_st.compact_dicts.discard(nm)
+                        if rk is None or target_st.types.get(nm) != rk:
+                            target_st.types.pop(nm, None)
+                        if rst is None or target_st.static_types.get(nm) != rst:
+                            target_st.static_types.pop(nm, None)
+                return
+            if isinstance(n, ast.BoolOp):
+                for idx, val in enumerate(n.values):
+                    _walk(val, is_cond or idx > 0)
+                return
+            if isinstance(n, ast.IfExp):
+                _walk(n.test, is_cond)
+                _walk(n.body, True)
+                _walk(n.orelse, True)
+                return
+            if isinstance(n, ast.Compare):
+                _walk(n.left, is_cond)
+                for idx, comp in enumerate(n.comparators):
+                    _walk(comp, is_cond or idx > 0)
+                return
+            if isinstance(n, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                for gi, gen in enumerate(n.generators):
+                    _walk(gen.iter, is_cond or gi > 0)
+                    for cond in gen.ifs:
+                        _walk(cond, True)
+                if isinstance(n, ast.DictComp):
+                    _walk(n.key, True)
+                    _walk(n.value, True)
+                else:
+                    _walk(n.elt, True)
+                return
+            if isinstance(n, ast.Dict):
+                for k, v in zip(n.keys, n.values):
+                    if k is not None:
+                        _walk(k, is_cond)
+                    _walk(v, is_cond)
+                return
+            if isinstance(n, ast.Call):
+                _walk(n.func, is_cond)
+                for a in n.args:
+                    _walk(a, is_cond)
+                for kw in n.keywords:
+                    _walk(kw.value, is_cond)
+                return
+            for ch in ast.iter_child_nodes(n):
+                _walk(ch, is_cond)
+
+        _walk(node, conditional)
 
     def _sub(sub_stmts: Sequence[ast.stmt], st_in: _MemState, pc_in: Any) -> tuple[_AllocBound, _MemState, Any, bool] | None:
         return _stmts_alloc_impl(
@@ -1570,6 +1656,7 @@ def _stmts_alloc_impl(
             if eb is None:
                 return None
             up, lo = up + eb.upper, lo + eb.lower
+            _apply_named_exprs(stmt.value)
             _apply_mutations(stmt.value)
         elif isinstance(stmt, ast.Assign):
             eb = _ea(stmt.value)
@@ -1581,8 +1668,11 @@ def _stmts_alloc_impl(
                 if tb is None:
                     return None
                 up, lo = up + tb.upper, lo + tb.lower
+            _apply_named_exprs(stmt.value)
             _apply_mutations(stmt.value)
             for tgt in stmt.targets:
+                if not isinstance(tgt, ast.Name):
+                    _apply_named_exprs(tgt)
                 if isinstance(tgt, ast.Subscript):
                     _apply_mutations(tgt.value)
                     _apply_mutations(tgt.slice)
@@ -1602,7 +1692,10 @@ def _stmts_alloc_impl(
                 if eb is None:
                     return None
                 up, lo = up + eb.upper, lo + eb.lower
+                _apply_named_exprs(stmt.value)
                 _apply_mutations(stmt.value)
+                if not isinstance(stmt.target, ast.Name):
+                    _apply_named_exprs(stmt.target)
                 if isinstance(stmt.target, ast.Subscript):
                     _apply_mutations(stmt.target.value)
                     _apply_mutations(stmt.target.slice)
@@ -1625,7 +1718,10 @@ def _stmts_alloc_impl(
             if tb is None or eb is None:
                 return None
             up, lo = up + tb.upper + eb.upper, lo + tb.lower + eb.lower
+            _apply_named_exprs(stmt.value)
             _apply_mutations(stmt.value)
+            if not isinstance(stmt.target, ast.Name):
+                _apply_named_exprs(stmt.target)
             if isinstance(stmt.target, ast.Subscript):
                 _apply_mutations(stmt.target.value)
                 _apply_mutations(stmt.target.slice)
@@ -1909,6 +2005,7 @@ def _stmts_alloc_impl(
                 if eb is None:
                     return None
                 up, lo = up + eb.upper, lo + eb.lower
+                _apply_named_exprs(stmt.value)
                 _apply_mutations(stmt.value)
             return (_AllocBound(up, lo), cur, cur_pc, True)
         elif isinstance(stmt, ast.Raise):
@@ -1928,6 +2025,7 @@ def _stmts_alloc_impl(
             if tb is None:
                 return None
             up, lo = up + tb.upper, lo + tb.lower
+            _apply_named_exprs(stmt.test)
             unsup_b = len(ctx.unsupported)
             tsv = encode_expr(stmt.test, cur.env, ctx, cur_pc, record_checks=False)
             ok = tsv is not None and len(ctx.unsupported) == unsup_b
@@ -1978,6 +2076,7 @@ def _stmts_alloc_impl(
             if tb_alloc is None:
                 return None
             up, lo = up + tb_alloc.upper, lo + tb_alloc.lower
+            _apply_named_exprs(stmt.test)
 
             unsup_b = len(ctx.unsupported)
             tsv = encode_expr(stmt.test, cur.env, ctx, cur_pc, record_checks=False)
@@ -2050,6 +2149,7 @@ def _stmts_alloc_impl(
                 return None
             up, lo = up + ib.upper, lo + ib.lower
             iters = _iter_len_z3(stmt.iter, cur, cur_pc, ctx, mod, fn_sid)
+            _apply_named_exprs(stmt.iter)
             if iters is not None and _is_z3_zero(iters):
                 # 0-iteration loop: execute only `orelse`!
                 if stmt.orelse:
@@ -2174,6 +2274,7 @@ def _stmts_alloc_impl(
             entry_test_b = _ea(stmt.test)
             if entry_test_b is None:
                 return None
+            _apply_named_exprs(stmt.test)
             if entry_cond is not None and not _is_sat_under(ctx.axioms, conjoin(cur_pc, entry_cond), timeout_ms):
                 up, lo = up + entry_test_b.upper, lo + entry_test_b.lower
                 if stmt.orelse:
@@ -2195,6 +2296,7 @@ def _stmts_alloc_impl(
             )
             _havoc_mem_state(havoc_st, mv_w)
             test_iter_b = _ea(stmt.test, st_override=havoc_st)
+            _apply_named_exprs(stmt.test, st_override=havoc_st)
             br_probe = _sub(stmt.body, havoc_st.copy(), cur_pc)
             if test_iter_b is None or br_probe is None:
                 # Could be because a container length grew inside the loop; proceed if `# decreases:` proves iters.
@@ -2298,6 +2400,7 @@ def _stmts_alloc_impl(
                     )
                     return None
                 test_b2 = _ea(stmt.test, st_override=loop_st)
+                _apply_named_exprs(stmt.test, st_override=loop_st)
                 br2 = _sub(stmt.body, loop_st.copy(), cur_pc)
                 if test_b2 is None or br2 is None:
                     return None
@@ -2322,6 +2425,7 @@ def _stmts_alloc_impl(
                 if cb is None:
                     return None
                 up, lo = up + cb.upper, lo + cb.lower
+                _apply_named_exprs(item.context_expr)
                 if item.optional_vars is not None:
                     tb = _target_alloc(item.optional_vars)
                     if tb is None:
@@ -2395,6 +2499,7 @@ def _stmts_alloc_impl(
             if sb is None:
                 return None
             up, lo = up + sb.upper, lo + sb.lower
+            _apply_named_exprs(stmt.subject)
             c_max_up: Any = zero
             for case in stmt.cases:
                 c_st = cur.copy()
@@ -2407,6 +2512,8 @@ def _stmts_alloc_impl(
                     if gb is None:
                         return None
                     g_up = gb.upper
+                    _apply_named_exprs(case.guard, st_override=c_st)
+                    _apply_named_exprs(case.guard, conditional=True)
                 cr = _sub(case.body, c_st, cur_pc)
                 if cr is None:
                     return None
@@ -2927,6 +3034,8 @@ def _var_len_z3(name: str, state: _MemState) -> Any | None:
 def _encode_int_z3(
     expr: ast.expr, env: Mapping[str, SymVal], ctx: EncodeContext, path_cond: Any
 ) -> Any | None:
+    while isinstance(expr, ast.NamedExpr):
+        expr = expr.value
     c = const_int(expr)
     if c is not None:
         return require_z3().IntVal(c)
@@ -3011,6 +3120,8 @@ def _expr_result_len_z3(
     scope_id: int,
 ) -> Any | None:
     """Return a sound Z3 Int upper bound on ``len(expr)``, or ``None`` if unknown."""
+    while isinstance(expr, ast.NamedExpr):
+        expr = expr.value
     z3 = require_z3()
     if isinstance(expr, ast.Constant) and isinstance(expr.value, (str, bytes)):
         return z3.IntVal(len(expr.value))
@@ -3245,9 +3356,73 @@ def _expr_alloc_bytes(
     def _note(code: ReasonCode, msg: str, node: ast.AST, sugg: str) -> None:
         hints.append(Hint(code, msg, SourceLocation.from_node(fn.filename, node), sugg))
 
-    def _rec(node: ast.AST, st: _MemState = state, pc: Any = path_cond, sid: int = scope_id) -> _AllocBound | None:
+    work_state = state.copy()
+
+    def _invalidate_mem_walrus(st: _MemState, names: AbstractSet[str]) -> None:
+        for nm in names:
+            st.env.pop(nm, None)
+            st.lengths.pop(nm, None)
+            st.fresh_containers.discard(nm)
+            st.compact_dicts.discard(nm)
+
+    def _bind_expr_named_expr(ne: ast.NamedExpr, st: _MemState, pc: Any, sid: int) -> None:
+        if not isinstance(ne.target, ast.Name):
+            return
+        nm = ne.target.id
+        val_expr = ne.value
+        while isinstance(val_expr, ast.NamedExpr):
+            val_expr = val_expr.value
+        is_fc = _is_fresh_compact_dict_expr(val_expr, st, mod, sid)
+        is_fcont = _is_fresh_container_expr(val_expr, st, mod, sid)
+        _invalidate_compact_dicts_in_expr(val_expr, st, mod, sid)
+        if is_fc:
+            st.compact_dicts.add(nm)
+        else:
+            st.compact_dicts.discard(nm)
+        if is_fcont:
+            st.fresh_containers.add(nm)
+        else:
+            st.fresh_containers.discard(nm)
+        rk = _infer_kind(val_expr, st, mod, sid, callgraph=callgraph, stubs=stubs)
+        rst = _infer_static_type(val_expr, st, mod, sid, callgraph=callgraph, stubs=stubs)
+        if rk is not None:
+            st.types[nm] = rk
+        else:
+            st.types.pop(nm, None)
+        if rst is not None:
+            st.static_types[nm] = rst
+        else:
+            st.static_types.pop(nm, None)
+        rlen = _expr_result_len_z3(val_expr, st, pc, ctx, mod, sid)
+        unsup_b = len(ctx.unsupported)
+        sv = encode_expr(val_expr, st.env, ctx, pc, record_checks=False)
+        ok = sv is not None and len(ctx.unsupported) == unsup_b
+        del ctx.unsupported[unsup_b:]
+        if ok and sv is not None:
+            st.env[nm] = sv
+            if sv.length is not None:
+                st.lengths[nm] = sv.length
+            elif rlen is not None:
+                st.lengths[nm] = rlen
+            else:
+                st.lengths.pop(nm, None)
+        else:
+            st.env.pop(nm, None)
+            if rlen is not None:
+                st.lengths[nm] = rlen
+            else:
+                st.lengths.pop(nm, None)
+
+    def _rec(node: ast.AST, st: _MemState = work_state, pc: Any = path_cond, sid: int = scope_id) -> _AllocBound | None:
         if isinstance(node, (ast.Constant, ast.Name)):
             return _AllocBound(zero, zero)
+
+        if isinstance(node, ast.NamedExpr):
+            vb = _rec(node.value, st, pc, sid)
+            if vb is None:
+                return None
+            _bind_expr_named_expr(node, st, pc, sid)
+            return vb
 
         if isinstance(node, ast.Lambda):
             tu, tl = z3.IntVal(mem.base_frame_bytes), zero
@@ -3286,6 +3461,7 @@ def _expr_alloc_bytes(
             ok = tsv is not None and len(ctx.unsupported) == unsup_b
             del ctx.unsupported[unsup_b:]
             cond_b = truthy_bool(tsv) if (ok and tsv is not None) else None
+            arm_walrus = _collect_walrus_targets(node.body) | _collect_walrus_targets(node.orelse)
             if cond_b is not None:
                 t_pc = conjoin(pc, cond_b)
                 f_pc = conjoin(pc, z3.Not(cond_b))
@@ -3297,16 +3473,18 @@ def _expr_alloc_bytes(
                 if f_r and not t_r:
                     ob = _rec(node.orelse, st, f_pc, sid)
                     return _AllocBound(tb.upper + ob.upper, tb.lower + ob.lower) if ob is not None else None
-                bb = _rec(node.body, st, t_pc, sid)
-                ob = _rec(node.orelse, st, f_pc, sid)
+                bb = _rec(node.body, st.copy(), t_pc, sid)
+                ob = _rec(node.orelse, st.copy(), f_pc, sid)
+                _invalidate_mem_walrus(st, arm_walrus)
                 if bb is None or ob is None:
                     return None
                 return _AllocBound(
                     tb.upper + z3.If(cond_b, bb.upper, ob.upper),
                     tb.lower + z3.If(cond_b, bb.lower, ob.lower),
                 )
-            bb = _rec(node.body, st, pc, sid)
-            ob = _rec(node.orelse, st, pc, sid)
+            bb = _rec(node.body, st.copy(), pc, sid)
+            ob = _rec(node.orelse, st.copy(), pc, sid)
+            _invalidate_mem_walrus(st, arm_walrus)
             if bb is None or ob is None:
                 return None
             return _AllocBound(
@@ -3320,8 +3498,17 @@ def _expr_alloc_bytes(
             cur_g: Any = z3.BoolVal(True)
             cur_p = pc
             exact_g = True
+            cond_st: _MemState | None = None
+            cond_walrus: set[str] = set()
             for idx, val in enumerate(node.values):
-                vb = _rec(val, st, cur_p, sid)
+                if idx == 0:
+                    use_st = st
+                else:
+                    if cond_st is None:
+                        cond_st = st.copy()
+                    use_st = cond_st
+                    cond_walrus |= _collect_walrus_targets(val)
+                vb = _rec(val, use_st, cur_p, sid)
                 if vb is None:
                     return None
                 if idx == 0:
@@ -3332,7 +3519,7 @@ def _expr_alloc_bytes(
                 else:
                     tu = tu + vb.upper
                 unsup_b = len(ctx.unsupported)
-                vsv = encode_expr(val, st.env, ctx, cur_p, record_checks=False)
+                vsv = encode_expr(val, use_st.env, ctx, cur_p, record_checks=False)
                 ok = vsv is not None and len(ctx.unsupported) == unsup_b
                 del ctx.unsupported[unsup_b:]
                 v_b = truthy_bool(vsv) if (ok and vsv is not None) else None
@@ -3342,6 +3529,29 @@ def _expr_alloc_bytes(
                     cur_p = conjoin(cur_p, step)
                 else:
                     exact_g = False
+            _invalidate_mem_walrus(st, cond_walrus)
+            return _AllocBound(tu, tl)
+
+        if isinstance(node, ast.Compare):
+            lb = _rec(node.left, st, pc, sid)
+            if lb is None:
+                return None
+            tu, tl = lb.upper, lb.lower
+            cond_st_c: _MemState | None = None
+            cond_walrus_c: set[str] = set()
+            for idx, comp in enumerate(node.comparators):
+                if idx == 0:
+                    use_st = st
+                else:
+                    if cond_st_c is None:
+                        cond_st_c = st.copy()
+                    use_st = cond_st_c
+                    cond_walrus_c |= _collect_walrus_targets(comp)
+                cb = _rec(comp, use_st, pc, sid)
+                if cb is None:
+                    return None
+                tu, tl = tu + cb.upper, tl + cb.lower
+            _invalidate_mem_walrus(st, cond_walrus_c)
             return _AllocBound(tu, tl)
 
         if isinstance(node, ast.BinOp):
@@ -3680,14 +3890,23 @@ def _expr_alloc_bytes(
         iter_alloc_lo: Any = zero
         mult: Any = z3.IntVal(1)
         all_unfiltered = True
+        leaked_walrus: set[str] = set()
 
         for gi, gen in enumerate(node.generators):
-            use_st = st if gi == 0 else inner
-            use_sid = sid if gi == 0 else child_sid
-            ib = _rec(gen.iter, use_st, pc, use_sid)
+            if gi == 0:
+                use_st = st
+                use_sid = sid
+                ib = _rec(gen.iter, use_st, pc, use_sid)
+                cnt = _iter_len_z3(gen.iter, use_st, pc, ctx, mod, use_sid)
+                inner = st.copy()
+            else:
+                use_st = inner
+                use_sid = child_sid
+                ib = _rec(gen.iter, use_st, pc, use_sid)
+                cnt = _iter_len_z3(gen.iter, use_st, pc, ctx, mod, use_sid)
+                leaked_walrus |= _collect_walrus_targets(gen.iter)
             if ib is None:
                 return None
-            cnt = _iter_len_z3(gen.iter, use_st, pc, ctx, mod, use_sid)
             if cnt is None:
                 if (
                     gi > 0
@@ -3734,6 +3953,7 @@ def _expr_alloc_bytes(
             for cond in gen.ifs:
                 all_unfiltered = False
                 fb = _rec(cond, inner, pc, child_sid)
+                leaked_walrus |= _collect_walrus_targets(cond)
                 if fb is None:
                     return None
                 iter_alloc_up = iter_alloc_up + mult * fb.upper
@@ -3741,6 +3961,7 @@ def _expr_alloc_bytes(
         if isinstance(node, ast.DictComp):
             kb = _rec(node.key, inner, pc, child_sid)
             vb = _rec(node.value, inner, pc, child_sid)
+            leaked_walrus |= _collect_walrus_targets(node.key) | _collect_walrus_targets(node.value)
             if kb is None or vb is None:
                 return None
             body_up = kb.upper + vb.upper
@@ -3755,6 +3976,7 @@ def _expr_alloc_bytes(
             item_lo = 0  # duplicate keys can collapse dict size
         elif isinstance(node, ast.SetComp):
             eb = _rec(node.elt, inner, pc, child_sid)
+            leaked_walrus |= _collect_walrus_targets(node.elt)
             if eb is None:
                 return None
             body_up, body_lo = eb.upper, eb.lower
@@ -3764,6 +3986,7 @@ def _expr_alloc_bytes(
             item_lo = 0  # duplicates can collapse set size
         else:
             eb = _rec(node.elt, inner, pc, child_sid)
+            leaked_walrus |= _collect_walrus_targets(node.elt)
             if eb is None:
                 return None
             body_up, body_lo = eb.upper, eb.lower
@@ -3772,6 +3995,7 @@ def _expr_alloc_bytes(
             item_up = mem.list_append_slot_bytes + mem.int_bytes
             item_lo = mem.list_slot_bytes
 
+        _invalidate_mem_walrus(st, leaked_walrus)
         tu = iter_alloc_up + hdr + mult * (item_up + body_up)
         tl = iter_alloc_lo + hdr_lo + (mult * (item_lo + body_lo) if all_unfiltered else zero)
         return _AllocBound(tu, tl)

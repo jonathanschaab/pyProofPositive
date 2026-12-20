@@ -882,6 +882,12 @@ class TryIR:
     every intermediate potentially-raising block inside ``body_ids``.
     Downstream consumers must not assume strict SSA dominance on exception-entry
     phis.
+
+    Invariant on ``finally_exc_entry_id``: the exceptional-finally entry block
+    (``finally_exc_bb``) is lowered using ``dict(pre_env)``, so ``ins.reads``
+    inside ``finally_exc_bb`` carry pre-try SSA versions rather than merged
+    post-body/post-handler versions. Downstream consumers must not assume strict
+    SSA version dominance across exception-triggered ``finally`` blocks.
     """
 
     try_id: int

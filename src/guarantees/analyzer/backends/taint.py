@@ -2326,6 +2326,72 @@ def _run_taint_cfg(
             ret_tn = "frozenset"
         return _TaintVal(combined, frozenset(all_c), ret_tn)
 
+    def _eval_pattern_taint(
+        pattern: ast.pattern,
+        pc: frozenset[str],
+        bb: BasicBlock,
+        vt: dict[str, frozenset[str]],
+        vc: dict[str, frozenset[str]],
+        vty: dict[str, str],
+        ct: dict[str, frozenset[str]],
+        gt: dict[str, frozenset[str]],
+        cur_exc_acc: set[str],
+        scope_id: int,
+    ) -> frozenset[str]:
+        acc: set[str] = set()
+        if isinstance(pattern, ast.MatchValue):
+            acc.update(
+                _eval_expr(
+                    pattern.value, pc, bb, vt, vc, vty, ct, gt, cur_exc_acc, scope_id
+                ).taint
+            )
+        elif isinstance(pattern, ast.MatchAs) and pattern.pattern is not None:
+            acc.update(
+                _eval_pattern_taint(
+                    pattern.pattern, pc, bb, vt, vc, vty, ct, gt, cur_exc_acc, scope_id
+                )
+            )
+        elif isinstance(pattern, ast.MatchSequence):
+            for p in pattern.patterns:
+                acc.update(
+                    _eval_pattern_taint(
+                        p, pc, bb, vt, vc, vty, ct, gt, cur_exc_acc, scope_id
+                    )
+                )
+        elif isinstance(pattern, ast.MatchMapping):
+            for k in pattern.keys:
+                acc.update(
+                    _eval_expr(
+                        k, pc, bb, vt, vc, vty, ct, gt, cur_exc_acc, scope_id
+                    ).taint
+                )
+            for p in pattern.patterns:
+                acc.update(
+                    _eval_pattern_taint(
+                        p, pc, bb, vt, vc, vty, ct, gt, cur_exc_acc, scope_id
+                    )
+                )
+        elif isinstance(pattern, ast.MatchClass):
+            acc.update(
+                _eval_expr(
+                    pattern.cls, pc, bb, vt, vc, vty, ct, gt, cur_exc_acc, scope_id
+                ).taint
+            )
+            for p in (*pattern.patterns, *pattern.kwd_patterns):
+                acc.update(
+                    _eval_pattern_taint(
+                        p, pc, bb, vt, vc, vty, ct, gt, cur_exc_acc, scope_id
+                    )
+                )
+        elif isinstance(pattern, ast.MatchOr):
+            for p in pattern.patterns:
+                acc.update(
+                    _eval_pattern_taint(
+                        p, pc, bb, vt, vc, vty, ct, gt, cur_exc_acc, scope_id
+                    )
+                )
+        return frozenset(acc)
+
     while worklist:
         if steps >= max_steps:
             converged = False
@@ -2530,8 +2596,22 @@ def _run_taint_cfg(
                             expr=ins.subject if is_top_level else None,
                         )
                     )
+                pat_taint = _eval_pattern_taint(
+                    ins.pattern, pc, bb, vt, vc, vty, ct, gt, cur_exc_taint, sid
+                )
+                if ctx.mode == "constant_time" and pat_taint:
+                    ctx.add_finding(
+                        TaintFinding(
+                            code=ReasonCode.SECRET_BRANCH,
+                            message=f"`match` pattern `{ast.unparse(ins.pattern)}` depends on secret {sorted(pat_taint)}",
+                            location=SourceLocation.from_node(fn.filename, ins.pattern),
+                            kind="branch",
+                            secret_sources=pat_taint,
+                            expr=None,
+                        )
+                    )
                 c_vt, c_vc, c_vty, c_ct, c_gt = dict(vt), dict(vc), dict(vty), dict(ct), dict(gt)
-                case_pc = pc | sv.taint
+                case_pc = pc | sv.taint | pat_taint
                 for bv in ins.bound_vars:
                     _bind_name(bv.name, sv, case_pc, c_vt, c_vc, c_vty, c_ct, c_gt, ins.location)
                 guard_t = frozenset[str]()

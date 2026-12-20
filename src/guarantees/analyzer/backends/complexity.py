@@ -1840,6 +1840,9 @@ def expr_size_bigo(
             return left
         return None
 
+    if isinstance(expr, ast.NamedExpr):
+        return expr_size_bigo(expr.value, size_map, var_sizes=var_sizes, mod=mod, scope_id=scope_id)
+
     if isinstance(expr, ast.IfExp):
         b = expr_size_bigo(expr.body, size_map, var_sizes=var_sizes, mod=mod, scope_id=scope_id)
         o = expr_size_bigo(expr.orelse, size_map, var_sizes=var_sizes, mod=mod, scope_id=scope_id)
@@ -2170,13 +2173,31 @@ def infer_expr_complexity(
 
     def _eval(
         node: ast.AST,
-        cur_sizes: Mapping[str, BigO | None],
-        cur_types: Mapping[str, str],
-        cur_st: Mapping[str, StaticType],
+        cur_sizes: dict[str, BigO | None],
+        cur_types: dict[str, str],
+        cur_st: dict[str, StaticType],
         cur_sid: int,
     ) -> CostBound | None:
         if isinstance(node, (ast.Constant, ast.Name)):
             return CostBound(BigO.constant(), BigO.constant())
+
+        if isinstance(node, ast.NamedExpr):
+            vc = _eval(node.value, cur_sizes, cur_types, cur_st, cur_sid)
+            if vc is None:
+                return None
+            _update_named_expr_state(
+                node,
+                cur_sizes,
+                cur_types,
+                cur_st,
+                size_map,
+                mod,
+                cur_sid,
+                callgraph=callgraph,
+                stubs=stubs,
+                conditional=False,
+            )
+            return vc
 
         if isinstance(node, ast.Lambda):
             up = BigO.constant()
@@ -2205,10 +2226,25 @@ def infer_expr_complexity(
 
         if isinstance(node, ast.IfExp):
             tc = _eval(node.test, cur_sizes, cur_types, cur_st, cur_sid)
-            bc = _eval(node.body, cur_sizes, cur_types, cur_st, cur_sid)
-            oc = _eval(node.orelse, cur_sizes, cur_types, cur_st, cur_sid)
+            b_sz, b_tp, b_st = dict(cur_sizes), dict(cur_types), dict(cur_st)
+            o_sz, o_tp, o_st = dict(cur_sizes), dict(cur_types), dict(cur_st)
+            bc = _eval(node.body, b_sz, b_tp, b_st, cur_sid)
+            oc = _eval(node.orelse, o_sz, o_tp, o_st, cur_sid)
             if tc is None or bc is None or oc is None:
                 return None
+            arm_walrus = _collect_walrus_targets(node.body) | _collect_walrus_targets(node.orelse)
+            if arm_walrus:
+                merged_sz = _merge_var_sizes(b_sz, o_sz)
+                for nm in arm_walrus:
+                    cur_sizes[nm] = merged_sz.get(nm)
+                    if nm in b_tp and b_tp.get(nm) == o_tp.get(nm):
+                        cur_types[nm] = b_tp[nm]
+                    else:
+                        cur_types.pop(nm, None)
+                    if nm in b_st and b_st.get(nm) == o_st.get(nm):
+                        cur_st[nm] = b_st[nm]
+                    else:
+                        cur_st.pop(nm, None)
             return CostBound(
                 upper=tc.upper.add(bc.upper).add(oc.upper),
                 lower=tc.lower.add(_min_comparable(bc.lower, oc.lower)),
@@ -2217,13 +2253,56 @@ def infer_expr_complexity(
         if isinstance(node, ast.BoolOp):
             up = BigO.constant()
             lo = BigO.constant()
+            cond_sz: dict[str, BigO | None] | None = None
+            cond_tp: dict[str, str] | None = None
+            cond_st: dict[str, StaticType] | None = None
+            joined_sz: dict[str, BigO | None] = {}
+            joined_tp: dict[str, str | None] = {}
+            joined_st: dict[str, StaticType | None] = {}
+            cond_walrus: set[str] = set()
             for idx, val in enumerate(node.values):
-                vc = _eval(val, cur_sizes, cur_types, cur_st, cur_sid)
+                if idx == 0:
+                    vc = _eval(val, cur_sizes, cur_types, cur_st, cur_sid)
+                else:
+                    if cond_sz is None or cond_tp is None or cond_st is None:
+                        cond_sz = dict(cur_sizes)
+                        cond_tp = dict(cur_types)
+                        cond_st = dict(cur_st)
+                    vc = _eval(val, cond_sz, cond_tp, cond_st, cur_sid)
+                    for nm in _collect_walrus_targets(val):
+                        if nm not in cond_walrus:
+                            cond_walrus.add(nm)
+                            joined_sz[nm] = cur_sizes.get(nm)
+                            joined_tp[nm] = cur_types.get(nm)
+                            joined_st[nm] = cur_st.get(nm)
+                        old_s = joined_sz.get(nm)
+                        new_s = cond_sz.get(nm)
+                        joined_sz[nm] = (
+                            old_s.add(new_s)
+                            if (old_s is not None and new_s is not None and nm in cond_sz)
+                            else None
+                        )
+                        if joined_tp.get(nm) != cond_tp.get(nm):
+                            joined_tp[nm] = None
+                        if joined_st.get(nm) != cond_st.get(nm):
+                            joined_st[nm] = None
                 if vc is None:
                     return None
                 up = up.add(vc.upper)
                 if idx == 0:
                     lo = lo.add(vc.lower)
+            for nm in cond_walrus:
+                cur_sizes[nm] = joined_sz[nm]
+                jt = joined_tp[nm]
+                if jt is not None:
+                    cur_types[nm] = jt
+                else:
+                    cur_types.pop(nm, None)
+                jst = joined_st[nm]
+                if jst is not None:
+                    cur_st[nm] = jst
+                else:
+                    cur_st.pop(nm, None)
             return CostBound(up, lo)
 
         if isinstance(node, ast.Compare):
@@ -2231,16 +2310,52 @@ def infer_expr_complexity(
             if lc is None:
                 return None
             up, lo = lc.upper, lc.lower
+            cond_sz_c: dict[str, BigO | None] | None = None
+            cond_tp_c: dict[str, str] | None = None
+            cond_st_c: dict[str, StaticType] | None = None
+            joined_sz_c: dict[str, BigO | None] = {}
+            joined_tp_c: dict[str, str | None] = {}
+            joined_st_c: dict[str, StaticType | None] = {}
+            cond_walrus_c: set[str] = set()
             for idx, (op, comp) in enumerate(zip(node.ops, node.comparators)):
-                cc = _eval(comp, cur_sizes, cur_types, cur_st, cur_sid)
+                if idx == 0:
+                    use_sz, use_tp, use_st = cur_sizes, cur_types, cur_st
+                else:
+                    if cond_sz_c is None or cond_tp_c is None or cond_st_c is None:
+                        cond_sz_c = dict(cur_sizes)
+                        cond_tp_c = dict(cur_types)
+                        cond_st_c = dict(cur_st)
+                    use_sz, use_tp, use_st = cond_sz_c, cond_tp_c, cond_st_c
+                pre_comp_sz = dict(use_sz)
+                pre_comp_tp = dict(use_tp)
+                pre_comp_st = dict(use_st)
+                cc = _eval(comp, use_sz, use_tp, use_st, cur_sid)
                 if cc is None:
                     return None
+                if idx > 0:
+                    for nm in _collect_walrus_targets(comp):
+                        if nm not in cond_walrus_c:
+                            cond_walrus_c.add(nm)
+                            joined_sz_c[nm] = cur_sizes.get(nm)
+                            joined_tp_c[nm] = cur_types.get(nm)
+                            joined_st_c[nm] = cur_st.get(nm)
+                        old_s = joined_sz_c.get(nm)
+                        new_s = use_sz.get(nm)
+                        joined_sz_c[nm] = (
+                            old_s.add(new_s)
+                            if (old_s is not None and new_s is not None and nm in use_sz)
+                            else None
+                        )
+                        if joined_tp_c.get(nm) != use_tp.get(nm):
+                            joined_tp_c[nm] = None
+                        if joined_st_c.get(nm) != use_st.get(nm):
+                            joined_st_c[nm] = None
                 up = up.add(cc.upper)
                 if idx == 0:
                     lo = lo.add(cc.lower)
                 if isinstance(op, (ast.In, ast.NotIn)):
                     left_expr = node.left if idx == 0 else node.comparators[idx - 1]
-                    ck = _kind_of(comp, cur_types, cur_st, cur_sid)
+                    ck = _kind_of(comp, use_tp, use_st, cur_sid)
                     if ck not in _HASH_KINDS:
                         if ck in ("str", "bytes", "bytearray") and isinstance(comp, ast.Constant):
                             continue
@@ -2250,9 +2365,9 @@ def infer_expr_complexity(
                             is_substring=(ck in ("str", "bytes", "bytearray")),
                             fn=fn,
                             size_map=size_map,
-                            cur_sizes=cur_sizes,
-                            cur_types=cur_types,
-                            cur_static_types=cur_st,
+                            cur_sizes=use_sz,
+                            cur_types=use_tp,
+                            cur_static_types=use_st,
                             mod=mod,
                             cur_sid=cur_sid,
                         )
@@ -2267,8 +2382,8 @@ def infer_expr_complexity(
                         up = up.add(msz)
                 elif isinstance(op, (ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE)):
                     left_expr = node.left if idx == 0 else node.comparators[idx - 1]
-                    lk = _kind_of(left_expr, cur_types, cur_st, cur_sid)
-                    rk = _kind_of(comp, cur_types, cur_st, cur_sid)
+                    lk = _kind_of(left_expr, pre_comp_tp, pre_comp_st, cur_sid)
+                    rk = _kind_of(comp, use_tp, use_st, cur_sid)
                     if lk in _SCALAR_EQ_KINDS and rk in _SCALAR_EQ_KINDS:
                         continue
                     if lk == "none" or rk == "none":
@@ -2292,13 +2407,13 @@ def infer_expr_complexity(
                         l_flat = (
                             lk in ("str", "bytes", "bytearray")
                             or _is_flat_compare_expr(
-                                left_expr, cur_types, cur_st, mod, cur_sid, callgraph=callgraph, stubs=stubs
+                                left_expr, pre_comp_tp, pre_comp_st, mod, cur_sid, callgraph=callgraph, stubs=stubs
                             )
                         )
                         r_flat = (
                             rk in ("str", "bytes", "bytearray")
                             or _is_flat_compare_expr(
-                                comp, cur_types, cur_st, mod, cur_sid, callgraph=callgraph, stubs=stubs
+                                comp, use_tp, use_st, mod, cur_sid, callgraph=callgraph, stubs=stubs
                             )
                         )
                         if not (l_flat and r_flat):
@@ -2310,8 +2425,8 @@ def infer_expr_complexity(
                                 "Compare only flat scalar-element containers or strings/bytes.",
                             )
                             return None
-                        lsz = expr_size_bigo(left_expr, size_map, var_sizes=cur_sizes, mod=mod, scope_id=cur_sid)
-                        rsz = expr_size_bigo(comp, size_map, var_sizes=cur_sizes, mod=mod, scope_id=cur_sid)
+                        lsz = expr_size_bigo(left_expr, size_map, var_sizes=pre_comp_sz, mod=mod, scope_id=cur_sid)
+                        rsz = expr_size_bigo(comp, size_map, var_sizes=use_sz, mod=mod, scope_id=cur_sid)
                         if (lsz is not None and lsz == BigO.constant()) or (
                             rsz is not None and rsz == BigO.constant()
                         ):
@@ -2331,6 +2446,18 @@ def infer_expr_complexity(
                             up = up.add(rsz)
                         else:
                             up = up.add(lsz.add(rsz))
+            for nm in cond_walrus_c:
+                cur_sizes[nm] = joined_sz_c[nm]
+                jt = joined_tp_c[nm]
+                if jt is not None:
+                    cur_types[nm] = jt
+                else:
+                    cur_types.pop(nm, None)
+                jst = joined_st_c[nm]
+                if jst is not None:
+                    cur_st[nm] = jst
+                else:
+                    cur_st.pop(nm, None)
             return CostBound(up, lo)
 
         if isinstance(node, ast.Subscript):
@@ -2365,17 +2492,20 @@ def infer_expr_complexity(
 
         if isinstance(node, ast.BinOp):
             lc = _eval(node.left, cur_sizes, cur_types, cur_st, cur_sid)
+            pre_r_sizes = dict(cur_sizes)
+            pre_r_types = dict(cur_types)
+            pre_r_st = dict(cur_st)
             rc = _eval(node.right, cur_sizes, cur_types, cur_st, cur_sid)
             if lc is None or rc is None:
                 return None
             up, lo = lc.upper.add(rc.upper), lc.lower.add(rc.lower)
-            lk = _kind_of(node.left, cur_types, cur_st, cur_sid)
+            lk = _kind_of(node.left, pre_r_types, pre_r_st, cur_sid)
             rk = _kind_of(node.right, cur_types, cur_st, cur_sid)
             if isinstance(node.op, ast.Add):
                 if lk in _NUMERIC_KINDS and rk in _NUMERIC_KINDS:
                     pass
                 elif lk in _SEQ_KINDS and rk in _SEQ_KINDS:
-                    lsz = expr_size_bigo(node.left, size_map, var_sizes=cur_sizes, mod=mod, scope_id=cur_sid)
+                    lsz = expr_size_bigo(node.left, size_map, var_sizes=pre_r_sizes, mod=mod, scope_id=cur_sid)
                     rsz = expr_size_bigo(node.right, size_map, var_sizes=cur_sizes, mod=mod, scope_id=cur_sid)
                     if lsz is None or rsz is None:
                         _note(
@@ -2401,7 +2531,7 @@ def infer_expr_complexity(
                 elif (lk in _SEQ_KINDS and rk in ("int", "bool")) or (
                     rk in _SEQ_KINDS and lk in ("int", "bool")
                 ):
-                    lsz = expr_size_bigo(node.left, size_map, var_sizes=cur_sizes, mod=mod, scope_id=cur_sid)
+                    lsz = expr_size_bigo(node.left, size_map, var_sizes=pre_r_sizes, mod=mod, scope_id=cur_sid)
                     rsz = expr_size_bigo(node.right, size_map, var_sizes=cur_sizes, mod=mod, scope_id=cur_sid)
                     if lsz is None or rsz is None:
                         _note(
@@ -2448,7 +2578,7 @@ def infer_expr_complexity(
                 if lk in _NUMERIC_KINDS and rk in _NUMERIC_KINDS:
                     pass
                 elif lk in ("set", "frozenset") and rk in ("set", "frozenset"):
-                    lsz = expr_size_bigo(node.left, size_map, var_sizes=cur_sizes, mod=mod, scope_id=cur_sid)
+                    lsz = expr_size_bigo(node.left, size_map, var_sizes=pre_r_sizes, mod=mod, scope_id=cur_sid)
                     rsz = expr_size_bigo(node.right, size_map, var_sizes=cur_sizes, mod=mod, scope_id=cur_sid)
                     if lsz is None or rsz is None:
                         _note(
@@ -2474,7 +2604,7 @@ def infer_expr_complexity(
                 elif (lk == "dict" and rk == "dict") or (
                     lk in ("set", "frozenset") and rk in ("set", "frozenset")
                 ):
-                    lsz = expr_size_bigo(node.left, size_map, var_sizes=cur_sizes, mod=mod, scope_id=cur_sid)
+                    lsz = expr_size_bigo(node.left, size_map, var_sizes=pre_r_sizes, mod=mod, scope_id=cur_sid)
                     rsz = expr_size_bigo(node.right, size_map, var_sizes=cur_sizes, mod=mod, scope_id=cur_sid)
                     if lsz is None or rsz is None:
                         _note(
@@ -2499,7 +2629,7 @@ def infer_expr_complexity(
                 if lk in ("int", "bool") and rk in ("int", "bool"):
                     pass
                 elif lk in ("set", "frozenset") and rk in ("set", "frozenset"):
-                    lsz = expr_size_bigo(node.left, size_map, var_sizes=cur_sizes, mod=mod, scope_id=cur_sid)
+                    lsz = expr_size_bigo(node.left, size_map, var_sizes=pre_r_sizes, mod=mod, scope_id=cur_sid)
                     rsz = expr_size_bigo(node.right, size_map, var_sizes=cur_sizes, mod=mod, scope_id=cur_sid)
                     if lsz is None or rsz is None:
                         _note(
@@ -2596,33 +2726,45 @@ def infer_expr_complexity(
 
     def _eval_comp(
         node: ast.ListComp | ast.SetComp | ast.DictComp | ast.GeneratorExp,
-        cur_sizes: Mapping[str, BigO | None],
-        cur_types: Mapping[str, str],
-        cur_st: Mapping[str, StaticType],
+        cur_sizes: dict[str, BigO | None],
+        cur_types: dict[str, str],
+        cur_st: dict[str, StaticType],
         cur_sid: int,
         *,
         materialize: bool,
     ) -> CostBound | None:
         del materialize
         child_sid = id(node) if id(node) in scope.scopes else cur_sid
-        inner_sizes = dict(cur_sizes)
-        inner_types = dict(cur_types)
-        inner_st = dict(cur_st)
+        inner_sizes: dict[str, BigO | None] = {}
+        inner_types: dict[str, str] = {}
+        inner_st: dict[str, StaticType] = {}
         up = BigO.constant()
         lo = BigO.constant()
         mult_up = BigO.constant()
         mult_lo = BigO.constant()
         all_unfiltered = True
+        leaked_walrus: set[str] = set()
 
         for gi, gen in enumerate(node.generators):
             eval_sid = cur_sid if gi == 0 else child_sid
-            eval_sizes = cur_sizes if gi == 0 else inner_sizes
-            eval_types = cur_types if gi == 0 else inner_types
-            eval_st = cur_st if gi == 0 else inner_st
-            ic = _eval(gen.iter, eval_sizes, eval_types, eval_st, eval_sid)
+            if gi == 0:
+                ic = _eval(gen.iter, cur_sizes, cur_types, cur_st, eval_sid)
+                gsz = iter_size_bigo(gen.iter, size_map, var_sizes=cur_sizes, mod=mod, scope_id=eval_sid)
+                inner_sizes = dict(cur_sizes)
+                inner_types = dict(cur_types)
+                inner_st = dict(cur_st)
+                eval_types: Mapping[str, str] = cur_types
+                eval_st: Mapping[str, StaticType] = cur_st
+                eval_sizes: Mapping[str, BigO | None] = cur_sizes
+            else:
+                ic = _eval(gen.iter, inner_sizes, inner_types, inner_st, eval_sid)
+                gsz = iter_size_bigo(gen.iter, size_map, var_sizes=inner_sizes, mod=mod, scope_id=eval_sid)
+                leaked_walrus |= _collect_walrus_targets(gen.iter)
+                eval_types = inner_types
+                eval_st = inner_st
+                eval_sizes = inner_sizes
             if ic is None:
                 return None
-            gsz = iter_size_bigo(gen.iter, size_map, var_sizes=eval_sizes, mod=mod, scope_id=eval_sid)
             if gsz is None:
                 _note(
                     ReasonCode.COMPLEXITY_UNPROVEN,
@@ -2662,6 +2804,7 @@ def infer_expr_complexity(
             for cond in gen.ifs:
                 all_unfiltered = False
                 fc = _eval(cond, inner_sizes, inner_types, inner_st, child_sid)
+                leaked_walrus |= _collect_walrus_targets(cond)
                 if fc is None:
                     return None
                 try:
@@ -2672,16 +2815,23 @@ def infer_expr_complexity(
         if isinstance(node, ast.DictComp):
             kc = _eval(node.key, inner_sizes, inner_types, inner_st, child_sid)
             vc = _eval(node.value, inner_sizes, inner_types, inner_st, child_sid)
+            leaked_walrus |= _collect_walrus_targets(node.key) | _collect_walrus_targets(node.value)
             if kc is None or vc is None:
                 return None
             body_up = kc.upper.add(vc.upper)
             body_lo = kc.lower.add(vc.lower)
         else:
             ec = _eval(node.elt, inner_sizes, inner_types, inner_st, child_sid)
+            leaked_walrus |= _collect_walrus_targets(node.elt)
             if ec is None:
                 return None
             body_up = ec.upper
             body_lo = ec.lower
+
+        for nm in leaked_walrus:
+            cur_sizes[nm] = None
+            cur_types.pop(nm, None)
+            cur_st.pop(nm, None)
 
         try:
             up = up.add(mult_up.mul(body_up))
@@ -2693,9 +2843,9 @@ def infer_expr_complexity(
 
     def _eval_call(
         node: ast.Call,
-        cur_sizes: Mapping[str, BigO | None],
-        cur_types: Mapping[str, str],
-        cur_st: Mapping[str, StaticType],
+        cur_sizes: dict[str, BigO | None],
+        cur_types: dict[str, str],
+        cur_st: dict[str, StaticType],
         cur_sid: int,
     ) -> CostBound | None:
         fc = _eval(node.func, cur_sizes, cur_types, cur_st, cur_sid)
@@ -3020,7 +3170,7 @@ def infer_expr_complexity(
         )
         return None
 
-    return _eval(expr, eff_sizes, eff_types, eff_static_types, fn_sid)
+    return _eval(expr, dict(eff_sizes), dict(eff_types), dict(eff_static_types), fn_sid)
 
 
 _NUMERIC_SUM_KINDS: frozenset[str] = _NUMERIC_KINDS
@@ -4064,6 +4214,208 @@ def infer_stmts_complexity(
     return res.bound if res is not None else None
 
 
+def _collect_walrus_targets(node: ast.AST) -> set[str]:
+    """Return all ``ast.NamedExpr`` target names reachable without entering nested scopes."""
+    out: set[str] = set()
+    stack: list[ast.AST] = [node]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        if isinstance(cur, ast.Lambda):
+            stack.extend(cur.args.defaults)
+            stack.extend(d for d in cur.args.kw_defaults if d is not None)
+            continue
+        if isinstance(cur, ast.NamedExpr) and isinstance(cur.target, ast.Name):
+            out.add(cur.target.id)
+        stack.extend(ast.iter_child_nodes(cur))
+    return out
+
+
+def _update_named_expr_state(
+    ne: ast.NamedExpr,
+    sizes: dict[str, BigO | None],
+    types: dict[str, str],
+    static_types: dict[str, StaticType],
+    size_map: Mapping[str, str],
+    mod: ParsedModule,
+    scope_id: int,
+    *,
+    callgraph: CallGraph | None,
+    stubs: StubRegistry | None,
+    conditional: bool,
+    alias_map: Mapping[str, AbstractSet[str]] | None = None,
+) -> None:
+    if not isinstance(ne.target, ast.Name):
+        return
+    nm = ne.target.id
+    val_sz = expr_size_bigo(ne.value, size_map, var_sizes=sizes, mod=mod, scope_id=scope_id)
+    vk = _infer_expr_kind(
+        ne.value, types, mod, scope_id, var_static_types=static_types, callgraph=callgraph, stubs=stubs
+    )
+    vst = _infer_expr_static_type(
+        ne.value, types, static_types, mod, scope_id, callgraph=callgraph, stubs=stubs
+    )
+    if not conditional:
+        sizes[nm] = val_sz
+        if vk is not None:
+            types[nm] = vk
+        else:
+            types.pop(nm, None)
+        if vst is not None:
+            static_types[nm] = vst
+        else:
+            static_types.pop(nm, None)
+    else:
+        old_sz = sizes.get(nm)
+        if nm in sizes and old_sz is not None and val_sz is not None:
+            sizes[nm] = old_sz.add(val_sz)
+        else:
+            sizes[nm] = None
+        if vk is None or types.get(nm) != vk:
+            types.pop(nm, None)
+        if vst is None or static_types.get(nm) != vst:
+            static_types.pop(nm, None)
+    if alias_map is not None:
+        for al in _alias_peers(nm, alias_map, include_self=False):
+            sizes[al] = None
+
+
+def _apply_named_exprs_in_expr(
+    node: ast.AST,
+    sizes: dict[str, BigO | None],
+    types: dict[str, str],
+    static_types: dict[str, StaticType],
+    size_map: Mapping[str, str],
+    mod: ParsedModule,
+    scope_id: int,
+    *,
+    callgraph: CallGraph | None,
+    stubs: StubRegistry | None,
+    alias_map: Mapping[str, AbstractSet[str]] | None = None,
+    conditional: bool = False,
+) -> None:
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        return
+    if isinstance(node, ast.Lambda):
+        for d in node.args.defaults:
+            _apply_named_exprs_in_expr(
+                d, sizes, types, static_types, size_map, mod, scope_id,
+                callgraph=callgraph, stubs=stubs, alias_map=alias_map, conditional=conditional,
+            )
+        for d in node.args.kw_defaults:
+            if d is not None:
+                _apply_named_exprs_in_expr(
+                    d, sizes, types, static_types, size_map, mod, scope_id,
+                    callgraph=callgraph, stubs=stubs, alias_map=alias_map, conditional=conditional,
+                )
+        return
+    if isinstance(node, ast.NamedExpr):
+        _apply_named_exprs_in_expr(
+            node.value, sizes, types, static_types, size_map, mod, scope_id,
+            callgraph=callgraph, stubs=stubs, alias_map=alias_map, conditional=conditional,
+        )
+        _update_named_expr_state(
+            node, sizes, types, static_types, size_map, mod, scope_id,
+            callgraph=callgraph, stubs=stubs, conditional=conditional, alias_map=alias_map,
+        )
+        return
+    if isinstance(node, ast.BoolOp):
+        for idx, val in enumerate(node.values):
+            _apply_named_exprs_in_expr(
+                val, sizes, types, static_types, size_map, mod, scope_id,
+                callgraph=callgraph, stubs=stubs, alias_map=alias_map,
+                conditional=(conditional or idx > 0),
+            )
+        return
+    if isinstance(node, ast.IfExp):
+        _apply_named_exprs_in_expr(
+            node.test, sizes, types, static_types, size_map, mod, scope_id,
+            callgraph=callgraph, stubs=stubs, alias_map=alias_map, conditional=conditional,
+        )
+        _apply_named_exprs_in_expr(
+            node.body, sizes, types, static_types, size_map, mod, scope_id,
+            callgraph=callgraph, stubs=stubs, alias_map=alias_map, conditional=True,
+        )
+        _apply_named_exprs_in_expr(
+            node.orelse, sizes, types, static_types, size_map, mod, scope_id,
+            callgraph=callgraph, stubs=stubs, alias_map=alias_map, conditional=True,
+        )
+        return
+    if isinstance(node, ast.Compare):
+        _apply_named_exprs_in_expr(
+            node.left, sizes, types, static_types, size_map, mod, scope_id,
+            callgraph=callgraph, stubs=stubs, alias_map=alias_map, conditional=conditional,
+        )
+        for idx, comp in enumerate(node.comparators):
+            _apply_named_exprs_in_expr(
+                comp, sizes, types, static_types, size_map, mod, scope_id,
+                callgraph=callgraph, stubs=stubs, alias_map=alias_map,
+                conditional=(conditional or idx > 0),
+            )
+        return
+    if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+        for gi, gen in enumerate(node.generators):
+            _apply_named_exprs_in_expr(
+                gen.iter, sizes, types, static_types, size_map, mod, scope_id,
+                callgraph=callgraph, stubs=stubs, alias_map=alias_map,
+                conditional=(conditional or gi > 0),
+            )
+            for cond in gen.ifs:
+                _apply_named_exprs_in_expr(
+                    cond, sizes, types, static_types, size_map, mod, scope_id,
+                    callgraph=callgraph, stubs=stubs, alias_map=alias_map, conditional=True,
+                )
+        if isinstance(node, ast.DictComp):
+            _apply_named_exprs_in_expr(
+                node.key, sizes, types, static_types, size_map, mod, scope_id,
+                callgraph=callgraph, stubs=stubs, alias_map=alias_map, conditional=True,
+            )
+            _apply_named_exprs_in_expr(
+                node.value, sizes, types, static_types, size_map, mod, scope_id,
+                callgraph=callgraph, stubs=stubs, alias_map=alias_map, conditional=True,
+            )
+        else:
+            _apply_named_exprs_in_expr(
+                node.elt, sizes, types, static_types, size_map, mod, scope_id,
+                callgraph=callgraph, stubs=stubs, alias_map=alias_map, conditional=True,
+            )
+        return
+    if isinstance(node, ast.Dict):
+        for k, v in zip(node.keys, node.values):
+            if k is not None:
+                _apply_named_exprs_in_expr(
+                    k, sizes, types, static_types, size_map, mod, scope_id,
+                    callgraph=callgraph, stubs=stubs, alias_map=alias_map, conditional=conditional,
+                )
+            _apply_named_exprs_in_expr(
+                v, sizes, types, static_types, size_map, mod, scope_id,
+                callgraph=callgraph, stubs=stubs, alias_map=alias_map, conditional=conditional,
+            )
+        return
+    if isinstance(node, ast.Call):
+        _apply_named_exprs_in_expr(
+            node.func, sizes, types, static_types, size_map, mod, scope_id,
+            callgraph=callgraph, stubs=stubs, alias_map=alias_map, conditional=conditional,
+        )
+        for a in node.args:
+            _apply_named_exprs_in_expr(
+                a, sizes, types, static_types, size_map, mod, scope_id,
+                callgraph=callgraph, stubs=stubs, alias_map=alias_map, conditional=conditional,
+            )
+        for kw in node.keywords:
+            _apply_named_exprs_in_expr(
+                kw.value, sizes, types, static_types, size_map, mod, scope_id,
+                callgraph=callgraph, stubs=stubs, alias_map=alias_map, conditional=conditional,
+            )
+        return
+    for ch in ast.iter_child_nodes(node):
+        _apply_named_exprs_in_expr(
+            ch, sizes, types, static_types, size_map, mod, scope_id,
+            callgraph=callgraph, stubs=stubs, alias_map=alias_map, conditional=conditional,
+        )
+
+
 def _infer_stmts_impl(
     *,
     stmts: Sequence[ast.stmt],
@@ -4111,6 +4463,28 @@ def _infer_stmts_impl(
             alias_map=alias_map,
             callee_mut=callee_mut,
             var_types=types,
+        )
+
+    def _apply_named_exprs(
+        e: ast.AST,
+        *,
+        target_sizes: dict[str, BigO | None] | None = None,
+        target_types: dict[str, str] | None = None,
+        target_st: dict[str, StaticType] | None = None,
+        conditional: bool = False,
+    ) -> None:
+        _apply_named_exprs_in_expr(
+            e,
+            sizes if target_sizes is None else target_sizes,
+            types if target_types is None else target_types,
+            static_types if target_st is None else target_st,
+            size_map,
+            mod,
+            fn_sid,
+            callgraph=callgraph,
+            stubs=stubs,
+            alias_map=alias_map,
+            conditional=conditional,
         )
 
     def _ec(e: ast.AST) -> CostBound | None:
@@ -4304,6 +4678,7 @@ def _infer_stmts_impl(
             if cb is None:
                 return None
             upper, lower = upper.add(cb.upper), lower.add(cb.lower)
+            _apply_named_exprs(stmt.value)
             _apply_mutations(stmt.value)
         elif isinstance(stmt, ast.Assign):
             cb = _ec(stmt.value)
@@ -4315,8 +4690,11 @@ def _infer_stmts_impl(
                 if tc is None:
                     return None
                 upper, lower = upper.add(tc.upper), lower.add(tc.lower)
+            _apply_named_exprs(stmt.value)
             _apply_mutations(stmt.value)
             for tgt in stmt.targets:
+                if not isinstance(tgt, ast.Name):
+                    _apply_named_exprs(tgt)
                 if isinstance(tgt, ast.Subscript):
                     _apply_mutations(tgt.value)
                     _apply_mutations(tgt.slice)
@@ -4331,7 +4709,10 @@ def _infer_stmts_impl(
                 if cb is None:
                     return None
                 upper, lower = upper.add(cb.upper), lower.add(cb.lower)
+                _apply_named_exprs(stmt.value)
                 _apply_mutations(stmt.value)
+                if not isinstance(stmt.target, ast.Name):
+                    _apply_named_exprs(stmt.target)
                 if isinstance(stmt.target, ast.Subscript):
                     _apply_mutations(stmt.target.value)
                     _apply_mutations(stmt.target.slice)
@@ -4350,7 +4731,10 @@ def _infer_stmts_impl(
                 return None
             upper = upper.add(tc.upper).add(cb.upper)
             lower = lower.add(tc.lower).add(cb.lower)
+            _apply_named_exprs(stmt.value)
             _apply_mutations(stmt.value)
+            if not isinstance(stmt.target, ast.Name):
+                _apply_named_exprs(stmt.target)
             if isinstance(stmt.target, ast.Subscript):
                 _apply_mutations(stmt.target.value)
                 _apply_mutations(stmt.target.slice)
@@ -4703,6 +5087,7 @@ def _infer_stmts_impl(
                 if cb is None:
                     return None
                 upper, lower = upper.add(cb.upper), lower.add(cb.lower)
+                _apply_named_exprs(stmt.value)
                 _apply_mutations(stmt.value)
             return _StmtFlowResult(CostBound(upper, lower), sizes, types, static_types, True)
         elif isinstance(stmt, ast.Raise):
@@ -4722,6 +5107,7 @@ def _infer_stmts_impl(
             if tc is None:
                 return None
             upper, lower = upper.add(tc.upper), lower.add(tc.lower)
+            _apply_named_exprs(stmt.test)
             if stmt.msg is not None:
                 mc = _ec(stmt.msg)
                 if mc is None:
@@ -4775,6 +5161,7 @@ def _infer_stmts_impl(
             tc = _ec(stmt.test)
             if tc is None:
                 return None
+            _apply_named_exprs(stmt.test)
             _apply_mutations(stmt.test)
             br = _sub(stmt.body, dict(sizes), dict(types), dict(static_types))
             er = _sub(stmt.orelse, dict(sizes), dict(types), dict(static_types))
@@ -4823,6 +5210,7 @@ def _infer_stmts_impl(
                 pre_ctx=pre_ctx,
                 timeout_ms=timeout_ms,
             )
+            _apply_named_exprs(stmt.iter)
             is_rng = _is_range_call(stmt.iter, mod, fn_sid)
             outer_tgt_sizes = (
                 {stmt.target.id: iter_up}
@@ -4963,6 +5351,12 @@ def _infer_stmts_impl(
                 unbounded_vars=unbounded_vars,
                 cfgs=cfgs,
             )
+            _apply_named_exprs(
+                stmt.test,
+                target_sizes=loop_sizes,
+                target_types=loop_types,
+                target_st=loop_st,
+            )
             br = _sub(stmt.body, dict(loop_sizes), dict(loop_types), dict(loop_st))
             if test_c is None or br is None:
                 return None
@@ -4992,6 +5386,7 @@ def _infer_stmts_impl(
                 if cc is None:
                     return None
                 upper, lower = upper.add(cc.upper), lower.add(cc.lower)
+                _apply_named_exprs(item.context_expr)
                 if item.optional_vars is not None:
                     tc = _target_cost(item.optional_vars)
                     if tc is None:
@@ -5061,6 +5456,7 @@ def _infer_stmts_impl(
             if sc is None:
                 return None
             upper, lower = upper.add(sc.upper), lower.add(sc.lower)
+            _apply_named_exprs(stmt.subject)
             case_sizes: list[dict[str, BigO | None]] = []
             for case in stmt.cases:
                 c_sz = dict(sizes)
@@ -5092,6 +5488,13 @@ def _infer_stmts_impl(
                     if gc is None:
                         return None
                     upper = upper.add(gc.upper)
+                    _apply_named_exprs(
+                        case.guard,
+                        target_sizes=c_sz,
+                        target_types=c_tp,
+                        target_st=c_st,
+                    )
+                    _apply_named_exprs(case.guard, conditional=True)
                 cr = _sub(case.body, c_sz, c_tp, c_st)
                 if cr is None:
                     return None

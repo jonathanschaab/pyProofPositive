@@ -406,28 +406,84 @@ def _is_immutable_tuple_call(
     return False
 
 
-def _is_literal_immutable_expr(expr: ast.AST) -> bool:
+def _is_builtin_unshadowed(
+    cname: str,
+    scope: ModuleScope | None,
+    scope_id: int | None,
+    shadowed_builtins: frozenset[str],
+) -> bool:
+    if cname in shadowed_builtins:
+        return False
+    if scope is not None and scope_id is not None:
+        return scope.is_builtin_shadowed(cname, scope_id) is None
+    return True
+
+
+def _is_literal_immutable_expr(
+    expr: ast.AST,
+    *,
+    scope: ModuleScope | None = None,
+    scope_id: int | None = None,
+    shadowed_builtins: frozenset[str] = frozenset(),
+) -> bool:
     """Return True for literal or pure-operator expressions that yield immutable values."""
     if isinstance(expr, ast.Constant):
         return True
     if isinstance(expr, ast.UnaryOp) and isinstance(
         expr.op, (ast.UAdd, ast.USub, ast.Invert, ast.Not)
     ):
-        return _is_literal_immutable_expr(expr.operand)
+        return _is_literal_immutable_expr(
+            expr.operand,
+            scope=scope,
+            scope_id=scope_id,
+            shadowed_builtins=shadowed_builtins,
+        )
     if isinstance(expr, ast.Tuple):
-        return all(not isinstance(e, ast.Starred) and _is_literal_immutable_expr(e) for e in expr.elts)
+        return all(
+            not isinstance(e, ast.Starred)
+            and _is_literal_immutable_expr(
+                e,
+                scope=scope,
+                scope_id=scope_id,
+                shadowed_builtins=shadowed_builtins,
+            )
+            for e in expr.elts
+        )
     if isinstance(expr, ast.Call):
         return _is_immutable_tuple_call(
             expr,
-            _is_literal_immutable_expr,
-            is_tuple_fn=lambda f: isinstance(f, ast.Name) and f.id == "tuple",
-            is_range_fn=lambda f: isinstance(f, ast.Name) and f.id == "range",
+            lambda e: _is_literal_immutable_expr(
+                e,
+                scope=scope,
+                scope_id=scope_id,
+                shadowed_builtins=shadowed_builtins,
+            ),
+            is_tuple_fn=lambda f: (
+                isinstance(f, ast.Name)
+                and f.id == "tuple"
+                and _is_builtin_unshadowed("tuple", scope, scope_id, shadowed_builtins)
+            ),
+            is_range_fn=lambda f: (
+                isinstance(f, ast.Name)
+                and f.id == "range"
+                and _is_builtin_unshadowed("range", scope, scope_id, shadowed_builtins)
+            ),
             is_str_or_bytes_expr=lambda a: (
                 isinstance(a, ast.Constant) and isinstance(a.value, (str, bytes))
             ),
         )
     if isinstance(expr, ast.BinOp):
-        return _is_literal_immutable_expr(expr.left) and _is_literal_immutable_expr(expr.right)
+        return _is_literal_immutable_expr(
+            expr.left,
+            scope=scope,
+            scope_id=scope_id,
+            shadowed_builtins=shadowed_builtins,
+        ) and _is_literal_immutable_expr(
+            expr.right,
+            scope=scope,
+            scope_id=scope_id,
+            shadowed_builtins=shadowed_builtins,
+        )
     return False
 
 
@@ -458,6 +514,10 @@ def _is_immutable_rebind_expr(
     expr: ast.AST,
     self_name: str,
     known_imm_names: frozenset[str] = frozenset(),
+    *,
+    scope: ModuleScope | None = None,
+    scope_id: int | None = None,
+    shadowed_builtins: frozenset[str] = frozenset(),
 ) -> bool:
     """Return True when a rebind of ``self_name`` preserves an immutable value."""
     if isinstance(expr, ast.Name):
@@ -467,47 +527,115 @@ def _is_immutable_rebind_expr(
     if isinstance(expr, ast.UnaryOp) and isinstance(
         expr.op, (ast.UAdd, ast.USub, ast.Invert, ast.Not)
     ):
-        return _is_immutable_rebind_expr(expr.operand, self_name, known_imm_names)
+        return _is_immutable_rebind_expr(
+            expr.operand,
+            self_name,
+            known_imm_names,
+            scope=scope,
+            scope_id=scope_id,
+            shadowed_builtins=shadowed_builtins,
+        )
     if isinstance(expr, ast.Tuple):
         return all(
             not isinstance(e, ast.Starred)
-            and _is_immutable_rebind_expr(e, self_name, known_imm_names)
+            and _is_immutable_rebind_expr(
+                e,
+                self_name,
+                known_imm_names,
+                scope=scope,
+                scope_id=scope_id,
+                shadowed_builtins=shadowed_builtins,
+            )
             for e in expr.elts
         )
     if isinstance(expr, ast.BinOp) and isinstance(expr.op, _IMMUTABLE_BINOPS):
         return _is_immutable_rebind_expr(
-            expr.left, self_name, known_imm_names
-        ) and _is_immutable_rebind_expr(expr.right, self_name, known_imm_names)
+            expr.left,
+            self_name,
+            known_imm_names,
+            scope=scope,
+            scope_id=scope_id,
+            shadowed_builtins=shadowed_builtins,
+        ) and _is_immutable_rebind_expr(
+            expr.right,
+            self_name,
+            known_imm_names,
+            scope=scope,
+            scope_id=scope_id,
+            shadowed_builtins=shadowed_builtins,
+        )
     if isinstance(expr, ast.Compare):
         return True
     if isinstance(expr, ast.BoolOp):
-        return all(_is_immutable_rebind_expr(v, self_name, known_imm_names) for v in expr.values)
+        return all(
+            _is_immutable_rebind_expr(
+                v,
+                self_name,
+                known_imm_names,
+                scope=scope,
+                scope_id=scope_id,
+                shadowed_builtins=shadowed_builtins,
+            )
+            for v in expr.values
+        )
     if isinstance(expr, ast.IfExp):
         return _is_immutable_rebind_expr(
-            expr.body, self_name, known_imm_names
-        ) and _is_immutable_rebind_expr(expr.orelse, self_name, known_imm_names)
+            expr.body,
+            self_name,
+            known_imm_names,
+            scope=scope,
+            scope_id=scope_id,
+            shadowed_builtins=shadowed_builtins,
+        ) and _is_immutable_rebind_expr(
+            expr.orelse,
+            self_name,
+            known_imm_names,
+            scope=scope,
+            scope_id=scope_id,
+            shadowed_builtins=shadowed_builtins,
+        )
     if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name):
-        if expr.func.id in _IMMUTABLE_BUILTIN_SHORT_NAMES:
-            return True
-        if expr.func.id == "tuple":
-            return _is_immutable_tuple_call(
+        cname = expr.func.id
+        if cname in _IMMUTABLE_BUILTIN_SHORT_NAMES:
+            return _is_builtin_unshadowed(cname, scope, scope_id, shadowed_builtins)
+        if cname == "tuple":
+            return _is_builtin_unshadowed(
+                "tuple", scope, scope_id, shadowed_builtins
+            ) and _is_immutable_tuple_call(
                 expr,
-                lambda e: _is_immutable_rebind_expr(e, self_name, known_imm_names),
+                lambda e: _is_immutable_rebind_expr(
+                    e,
+                    self_name,
+                    known_imm_names,
+                    scope=scope,
+                    scope_id=scope_id,
+                    shadowed_builtins=shadowed_builtins,
+                ),
                 is_tuple_fn=lambda _: True,
-                is_range_fn=lambda f: isinstance(f, ast.Name) and f.id == "range",
+                is_range_fn=lambda f: (
+                    isinstance(f, ast.Name)
+                    and f.id == "range"
+                    and _is_builtin_unshadowed("range", scope, scope_id, shadowed_builtins)
+                ),
                 is_str_or_bytes_expr=lambda a: (
                     (isinstance(a, ast.Constant) and isinstance(a.value, (str, bytes)))
                     or (
                         isinstance(a, ast.Call)
                         and isinstance(a.func, ast.Name)
                         and a.func.id in ("str", "bytes")
+                        and _is_builtin_unshadowed(a.func.id, scope, scope_id, shadowed_builtins)
                     )
                 ),
             )
     return False
 
 
-def _collect_local_immutable_names(fn_node: ast.FunctionDef | ast.AsyncFunctionDef) -> frozenset[str]:
+def _collect_local_immutable_names(
+    fn_node: ast.FunctionDef | ast.AsyncFunctionDef,
+    *,
+    scope: ModuleScope | None = None,
+    scope_id: int | None = None,
+) -> frozenset[str]:
     """Compute local variable and parameter names in ``fn_node`` proven to hold immutable values."""
     param_imm: set[str] = set()
     param_all: set[str] = set()
@@ -671,23 +799,21 @@ def _collect_local_immutable_names(fn_node: ast.FunctionDef | ast.AsyncFunctionD
 
     _walk_body(fn_node.body)
 
+    frozen_shadowed = frozenset(shadowed_builtins)
+
     def _entry_is_imm(
         entry: ast.expr | tuple[str, ...], self_name: str, cur_imm: frozenset[str]
     ) -> bool:
         if isinstance(entry, tuple):
             return False
-        if isinstance(entry, ast.Call) and isinstance(entry.func, ast.Name):
-            if entry.func.id in shadowed_builtins:
-                return False
-            if (
-                entry.func.id == "tuple"
-                and len(entry.args) == 1
-                and isinstance(entry.args[0], ast.Call)
-                and isinstance(entry.args[0].func, ast.Name)
-                and entry.args[0].func.id in shadowed_builtins
-            ):
-                return False
-        return _is_immutable_rebind_expr(entry, self_name, cur_imm)
+        return _is_immutable_rebind_expr(
+            entry,
+            self_name,
+            cur_imm,
+            scope=scope,
+            scope_id=scope_id,
+            shadowed_builtins=frozen_shadowed,
+        )
 
     known: set[str] = set(param_imm - set(bindings.keys()))
     # Include annotated params only if all in-body rebinds also preserve immutability.
@@ -715,6 +841,8 @@ def _is_global_init_immutable(name: str, mod: ParsedModule) -> bool:
     """Return True when module-level binding ``name`` is initialized to (and only rebound as) an immutable value."""
     if mod.tree is None:
         return False
+    mod_scope = mod.scope
+    mod_sid = mod_scope.module_scope_id if mod_scope is not None else None
     saw_assign = False
     rebound_mutable = False
 
@@ -725,7 +853,7 @@ def _is_global_init_immutable(name: str, mod: ParsedModule) -> bool:
         for ne in collect_walrus_targets(expr):
             if ne.target.id == name:
                 saw_assign = True
-                if not _is_literal_immutable_expr(ne.value):
+                if not _is_literal_immutable_expr(ne.value, scope=mod_scope, scope_id=mod_sid):
                     rebound_mutable = True
                     return
 
@@ -766,7 +894,9 @@ def _is_global_init_immutable(name: str, mod: ParsedModule) -> bool:
                         return
                 if hits:
                     saw_assign = True
-                    if not _is_literal_immutable_expr(stmt.value):
+                    if not _is_literal_immutable_expr(
+                        stmt.value, scope=mod_scope, scope_id=mod_sid
+                    ):
                         rebound_mutable = True
                         return
             elif isinstance(stmt, ast.AnnAssign):
@@ -775,7 +905,9 @@ def _is_global_init_immutable(name: str, mod: ParsedModule) -> bool:
                 if isinstance(stmt.target, ast.Name) and stmt.target.id == name:
                     saw_assign = True
                     if stmt.value is not None:
-                        if not _is_literal_immutable_expr(stmt.value):
+                        if not _is_literal_immutable_expr(
+                            stmt.value, scope=mod_scope, scope_id=mod_sid
+                        ):
                             rebound_mutable = True
                             return
                     elif not _is_known_immutable_type(ast.unparse(stmt.annotation)):
@@ -786,7 +918,7 @@ def _is_global_init_immutable(name: str, mod: ParsedModule) -> bool:
                 _scan_expr_walrus(stmt.value)
                 if isinstance(stmt.target, ast.Name) and stmt.target.id == name:
                     if not isinstance(stmt.op, _IMMUTABLE_BINOPS) or not _is_literal_immutable_expr(
-                        stmt.value
+                        stmt.value, scope=mod_scope, scope_id=mod_sid
                     ):
                         rebound_mutable = True
                         return
@@ -862,31 +994,56 @@ def _is_global_init_immutable(name: str, mod: ParsedModule) -> bool:
         )
         if not declares_global:
             continue
-        local_imm = _collect_local_immutable_names(node)
+        fn_sid = id(node) if mod_scope is not None and id(node) in mod_scope.scopes else mod_sid
+        local_imm = _collect_local_immutable_names(node, scope=mod_scope, scope_id=fn_sid)
         for sub in ast.walk(node):
             if isinstance(sub, ast.Assign):
                 if any(tname == name for t in sub.targets for tname, _ in collect_target_names(t)):
                     if not (
                         len(sub.targets) == 1
                         and isinstance(sub.targets[0], ast.Name)
-                        and _is_immutable_rebind_expr(sub.value, name, local_imm)
+                        and _is_immutable_rebind_expr(
+                            sub.value, name, local_imm, scope=mod_scope, scope_id=fn_sid
+                        )
                     ):
                         return False
             elif isinstance(sub, ast.AnnAssign) and isinstance(sub.target, ast.Name) and sub.target.id == name:
-                if sub.value is not None and not _is_immutable_rebind_expr(sub.value, name, local_imm):
+                if sub.value is not None and not _is_immutable_rebind_expr(
+                    sub.value, name, local_imm, scope=mod_scope, scope_id=fn_sid
+                ):
                     return False
             elif isinstance(sub, ast.AugAssign) and isinstance(sub.target, ast.Name) and sub.target.id == name:
                 if not isinstance(sub.op, _IMMUTABLE_BINOPS) or not _is_immutable_rebind_expr(
-                    sub.value, name, local_imm
+                    sub.value, name, local_imm, scope=mod_scope, scope_id=fn_sid
                 ):
                     return False
             elif isinstance(sub, ast.NamedExpr) and sub.target.id == name:
-                if not _is_immutable_rebind_expr(sub.value, name, local_imm):
+                if not _is_immutable_rebind_expr(
+                    sub.value, name, local_imm, scope=mod_scope, scope_id=fn_sid
+                ):
                     return False
             elif isinstance(sub, ast.Match):
                 for case in sub.cases:
                     if any(pname == name for pname, _ in collect_pattern_names(case.pattern)):
                         return False
+            elif isinstance(sub, (ast.For, ast.AsyncFor)):
+                if any(tname == name for tname, _ in collect_target_names(sub.target)):
+                    return False
+            elif isinstance(sub, (ast.With, ast.AsyncWith)):
+                for item in sub.items:
+                    if item.optional_vars is not None and any(
+                        tname == name for tname, _ in collect_target_names(item.optional_vars)
+                    ):
+                        return False
+            elif isinstance(sub, ast.ExceptHandler) and sub.name == name:
+                return False
+            elif isinstance(sub, (ast.Import, ast.ImportFrom)):
+                for alias in sub.names:
+                    bound = alias.asname or alias.name.split(".", 1)[0]
+                    if bound == name:
+                        return False
+            elif isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and sub.name == name:
+                return False
     return True
 
 
@@ -917,6 +1074,12 @@ def _is_class_attr_immutable(
     cls_node = _find_class_def(cmod.tree.body, cls_pair[1])
     if cls_node is None:
         return False
+    cmod_scope = cmod.scope
+    cls_sid = (
+        id(cls_node)
+        if cmod_scope is not None and id(cls_node) in cmod_scope.scopes
+        else (cmod_scope.module_scope_id if cmod_scope is not None else None)
+    )
     saw_evidence = False
     for member in cls_node.body:
         if isinstance(member, ast.AnnAssign) and isinstance(member.target, ast.Name) and member.target.id == attr:
@@ -925,24 +1088,37 @@ def _is_class_attr_immutable(
             elif member.value is None:
                 return False
             if member.value is not None:
-                if not _is_literal_immutable_expr(member.value):
+                if not _is_literal_immutable_expr(
+                    member.value, scope=cmod_scope, scope_id=cls_sid
+                ):
                     return False
                 saw_evidence = True
         elif isinstance(member, ast.Assign):
             for t in member.targets:
                 if isinstance(t, ast.Name) and t.id == attr:
-                    if not _is_literal_immutable_expr(member.value):
+                    if not _is_literal_immutable_expr(
+                        member.value, scope=cmod_scope, scope_id=cls_sid
+                    ):
                         return False
                     saw_evidence = True
                 elif any(tname == attr for tname, _ in collect_target_names(t)):
                     return False
         elif isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            local_imm = _collect_local_immutable_names(member)
+            m_sid = (
+                id(member)
+                if cmod_scope is not None and id(member) in cmod_scope.scopes
+                else cls_sid
+            )
+            local_imm = _collect_local_immutable_names(
+                member, scope=cmod_scope, scope_id=m_sid
+            )
             for sub in ast.walk(member):
                 if isinstance(sub, ast.Assign):
                     for t in sub.targets:
                         if isinstance(t, ast.Attribute) and t.attr == attr:
-                            if not _is_immutable_rebind_expr(sub.value, "", local_imm):
+                            if not _is_immutable_rebind_expr(
+                                sub.value, "", local_imm, scope=cmod_scope, scope_id=m_sid
+                            ):
                                 # Allow `self.attr = self.attr + x` / `other.attr = other.attr + x`
                                 recv_id = t.value.id if isinstance(t.value, ast.Name) else None
                                 if not (
@@ -953,12 +1129,24 @@ def _is_class_attr_immutable(
                                         (
                                             isinstance(sub.value.left, ast.Attribute)
                                             and sub.value.left.attr == attr
-                                            and _is_immutable_rebind_expr(sub.value.right, "", local_imm)
+                                            and _is_immutable_rebind_expr(
+                                                sub.value.right,
+                                                "",
+                                                local_imm,
+                                                scope=cmod_scope,
+                                                scope_id=m_sid,
+                                            )
                                         )
                                         or (
                                             isinstance(sub.value.right, ast.Attribute)
                                             and sub.value.right.attr == attr
-                                            and _is_immutable_rebind_expr(sub.value.left, "", local_imm)
+                                            and _is_immutable_rebind_expr(
+                                                sub.value.left,
+                                                "",
+                                                local_imm,
+                                                scope=cmod_scope,
+                                                scope_id=m_sid,
+                                            )
                                         )
                                     )
                                 ):
@@ -970,12 +1158,14 @@ def _is_class_attr_immutable(
                     elif sub.value is None:
                         return False
                     if sub.value is not None:
-                        if not _is_immutable_rebind_expr(sub.value, "", local_imm):
+                        if not _is_immutable_rebind_expr(
+                            sub.value, "", local_imm, scope=cmod_scope, scope_id=m_sid
+                        ):
                             return False
                         saw_evidence = True
                 elif isinstance(sub, ast.AugAssign) and isinstance(sub.target, ast.Attribute) and sub.target.attr == attr:
                     if not isinstance(sub.op, _IMMUTABLE_BINOPS) or not _is_immutable_rebind_expr(
-                        sub.value, "", local_imm
+                        sub.value, "", local_imm, scope=cmod_scope, scope_id=m_sid
                     ):
                         return False
                     saw_evidence = True

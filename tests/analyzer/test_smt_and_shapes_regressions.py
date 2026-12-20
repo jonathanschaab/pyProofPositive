@@ -1896,7 +1896,7 @@ def inplace_imatmul_shape_change_rejected(
 """,
             Outcome.REFUTED,
             ProofBasis.COUNTEREXAMPLE_SMT,
-            ReasonCode.BROADCAST_INCOMPATIBLE,
+            ReasonCode.SHAPE_MISMATCH,
         ),
         (
             "inplace_imatmul_square_ok",
