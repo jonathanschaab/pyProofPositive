@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import ast
+import math
 from collections.abc import Callable, Mapping, Sequence, Set as AbstractSet
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple
 
 from guarantees.analyzer.backends._smt_try_loop import safe_solver_check
 from guarantees.analyzer.backends.complexity import (
+    _MUTABLE_CONTAINER_KINDS,
     _NUMERIC_KINDS,
     _SEQ_KINDS,
     _alias_peers,
@@ -18,12 +20,14 @@ from guarantees.analyzer.backends.complexity import (
     _infer_expr_kind,
     _infer_expr_static_type,
     _initial_var_static_types,
+    _intersect_mappings,
     _is_concrete_static_type,
     _is_known_container_mut_call,
     _iterable_elem_static_type,
     _kind_from_raw_str,
     _kind_from_type,
     _max_same_path_rec_calls,
+    _preserved_region_types,
 )
 from guarantees.analyzer.backends.smt_expr import (
     EncodeContext,
@@ -118,7 +122,7 @@ from guarantees.analyzer.scope import collect_pattern_names, collect_target_name
 from guarantees.analyzer.stubs import StubRegistry
 from guarantees.specs import GuaranteeKind
 
-_MAX_SAFE_SHIFT_BITS = 50
+_MAX_EXACT_CONST_VAL = 1 << 60
 _MAX_SAFE_MODULUS = 1 << 58
 _BYTEARRAY_HEADER_BYTES = 56
 _TYPE_ALIAS_NODE: type[ast.AST] | None = getattr(ast, "TypeAlias", None)
@@ -1462,17 +1466,47 @@ def _stmts_alloc_impl(
             callee_mut=callee_mut,
         )
 
-    def _havoc_mem_state(st: _MemState, names: set[str] | frozenset[str]) -> None:
+    def _havoc_mem_state(
+        st: _MemState,
+        names: set[str] | frozenset[str],
+        *,
+        preserved_types: Mapping[str, str] | None = None,
+        preserved_static_types: Mapping[str, StaticType] | None = None,
+    ) -> None:
         for nm in sorted(names):
-            if nm in st.env:
-                fr = havoc_symval(ctx, f"mem_{nm}", st.env[nm])
-                if fr is not None:
-                    st.env[nm] = fr
-                else:
-                    st.env.pop(nm, None)
+            if preserved_types is not None and nm in preserved_types:
+                st.types[nm] = preserved_types[nm]
+            else:
+                st.types.pop(nm, None)
+            if preserved_static_types is not None and nm in preserved_static_types:
+                st.static_types[nm] = preserved_static_types[nm]
+                if nm in st.env:
+                    fr = havoc_symval(ctx, f"mem_{nm}", st.env[nm])
+                    if fr is not None:
+                        st.env[nm] = fr
+                    else:
+                        st.env.pop(nm, None)
+            else:
+                st.static_types.pop(nm, None)
+                st.env.pop(nm, None)
             st.lengths.pop(nm, None)
             st.compact_dicts.discard(nm)
             st.fresh_containers.discard(nm)
+
+    def _preserved_for(
+        st: _MemState, region: Sequence[ast.stmt]
+    ) -> tuple[dict[str, str], dict[str, StaticType]]:
+        return _preserved_region_types(
+            region,
+            _effective_types(st),
+            _effective_static_types(st),
+            mod,
+            fn_sid,
+            alias_map=_alias_map(st),
+            callee_mut=callee_mut,
+            callgraph=callgraph,
+            stubs=stubs,
+        )
 
     def _update_binding_in(st: _MemState, tgt: ast.AST, rhs: ast.expr) -> None:
         if isinstance(tgt, ast.Name):
@@ -1570,12 +1604,14 @@ def _stmts_alloc_impl(
                 else:
                     _havoc_mem_state(st, {nm for nm, _ in collect_target_names(te)})
             return
+        assign_stmts = [ast.Assign(targets=[tgt], value=rhs)] if isinstance(tgt, ast.expr) else []
         mv = collect_modified_vars(
-            [ast.Assign(targets=[tgt], value=rhs)] if isinstance(tgt, ast.expr) else [],
+            assign_stmts,
             alias_map=build_alias_map(st.env, fn.node.body, include_syntactic=True),
             callee_mutates_arg=callee_mut,
         )
-        _havoc_mem_state(st, mv)
+        p_types, p_st = _preserved_for(st, assign_stmts)
+        _havoc_mem_state(st, mv, preserved_types=p_types, preserved_static_types=p_st)
 
     def _update_binding(tgt: ast.AST, rhs: ast.expr) -> None:
         _update_binding_in(cur, tgt, rhs)
@@ -1954,7 +1990,9 @@ def _stmts_alloc_impl(
                     return None
                 rn = root_name(stmt.target)
                 if rn is not None:
-                    _havoc_mem_state(cur, {rn})
+                    rk_c = _effective_types(cur).get(rn)
+                    p_t = {rn: rk_c} if rk_c in _MUTABLE_CONTAINER_KINDS else None
+                    _havoc_mem_state(cur, {rn}, preserved_types=p_t)
                     _invalidate_mem_aliases(cur, rn, _alias_map(cur), include_self=False)
         elif isinstance(stmt, ast.Return):
             if stmt.value is not None:
@@ -2024,7 +2062,9 @@ def _stmts_alloc_impl(
                     _add_alloc(vb.upper + sb.upper, vb.lower + sb.lower)
                     rn = root_name(tgt.value)
                     if rn is not None:
-                        _havoc_mem_state(cur, {rn})
+                        rk_c = _effective_types(cur).get(rn)
+                        p_t = {rn: rk_c} if rk_c in _MUTABLE_CONTAINER_KINDS else None
+                        _havoc_mem_state(cur, {rn}, preserved_types=p_t)
                         _invalidate_mem_aliases(cur, rn, _alias_map(cur), include_self=False)
                 elif isinstance(tgt, ast.Attribute):
                     vb = _ea(tgt.value)
@@ -2150,7 +2190,13 @@ def _stmts_alloc_impl(
                         callee_mutates_arg=callee_mut,
                     )
                     cont_st = cur.copy()
-                    _havoc_mem_state(cont_st, mv)
+                    surv_st = e_res.state if t_res.must_term else t_res.state
+                    _havoc_mem_state(
+                        cont_st,
+                        mv,
+                        preserved_types=_effective_types(surv_st),
+                        preserved_static_types=_effective_static_types(surv_st),
+                    )
                     rem_res = _sub(rem, cont_st, eff_pc)
                     if rem_res is None:
                         return None
@@ -2240,7 +2286,10 @@ def _stmts_alloc_impl(
                     alias_map=build_alias_map(cur.env, fn.node.body, include_syntactic=True),
                     callee_mutates_arg=callee_mut,
                 )
-                _havoc_mem_state(cur, mv)
+                surv_states = [r.state for r in (t_res, e_res) if not r.must_term]
+                p_types = _intersect_mappings([_effective_types(s) for s in surv_states])
+                p_st = _intersect_mappings([_effective_static_types(s) for s in surv_states])
+                _havoc_mem_state(cur, mv, preserved_types=p_types, preserved_static_types=p_st)
         elif isinstance(stmt, ast.For):
             ib = _ea(stmt.iter)
             if ib is None:
@@ -2274,21 +2323,6 @@ def _stmts_alloc_impl(
                     cur_exact_alive = cur_exact_alive and orr.exact_alive
                 continue
 
-            loop_st, concat_extra_up = _prepare_loop_mem_state(
-                stmt.body, cur, iters, eff_pc, ctx, fn, mod, callgraph, stubs, mem
-            )
-            if loop_st is None:
-                hints.append(
-                    Hint(
-                        code=ReasonCode.MEMORY_UNPROVEN,
-                        message=f"Unbounded container/string growth inside `for` loop on line {stmt.lineno}.",
-                        location=SourceLocation.from_node(fn.filename, stmt),
-                        suggestion="Pre-allocate or avoid repeated self-concatenation inside loops.",
-                    )
-                )
-                return None
-            # Constrain simple `for i in range(...)` target and bind element types inside body.
-            body_pc = eff_pc
             is_rng = _is_range_node(stmt.iter, mod, fn_sid)
             elem_st = (
                 INT_T
@@ -2303,11 +2337,63 @@ def _stmts_alloc_impl(
                     stubs=stubs,
                 )
             )
-            _bind_target_static_types(stmt.target, elem_st, loop_st.types, loop_st.static_types)
-            for tname, _ in collect_target_names(stmt.target):
+            tgt_types: dict[str, str] = {}
+            tgt_st: dict[str, StaticType] = {}
+            _bind_target_static_types(stmt.target, elem_st, tgt_types, tgt_st)
+            target_names = [tname for tname, _ in collect_target_names(stmt.target)]
+            pre_loop_types = dict(cur.types)
+            pre_loop_st = dict(cur.static_types)
+
+            loop_st, concat_extra_up = _prepare_loop_mem_state(
+                stmt.body,
+                cur,
+                iters,
+                eff_pc,
+                ctx,
+                fn,
+                mod,
+                callgraph,
+                stubs,
+                mem,
+                loop_target_types=tgt_types,
+                loop_target_static_types=tgt_st,
+            )
+            if loop_st is None:
+                hints.append(
+                    Hint(
+                        code=ReasonCode.MEMORY_UNPROVEN,
+                        message=f"Unbounded container/string growth inside `for` loop on line {stmt.lineno}.",
+                        location=SourceLocation.from_node(fn.filename, stmt),
+                        suggestion="Pre-allocate or avoid repeated self-concatenation inside loops.",
+                    )
+                )
+                return None
+            # Constrain simple `for i in range(...)` target and bind element types inside body.
+            body_pc = eff_pc
+            body_mod = collect_modified_vars(
+                stmt.body,
+                alias_map=_alias_map(cur),
+                callee_mutates_arg=callee_mut,
+                mod=mod,
+                scope_id=fn_sid,
+            )
+            for tname in target_names:
                 loop_st.env.pop(tname, None)
                 loop_st.lengths.pop(tname, None)
-            if isinstance(stmt.target, ast.Name) and is_rng:
+                if tname not in body_mod:
+                    if tname in tgt_types:
+                        loop_st.types[tname] = tgt_types[tname]
+                    else:
+                        loop_st.types.pop(tname, None)
+                    if tname in tgt_st:
+                        loop_st.static_types[tname] = tgt_st[tname]
+                    else:
+                        loop_st.static_types.pop(tname, None)
+            if (
+                isinstance(stmt.target, ast.Name)
+                and is_rng
+                and stmt.target.id not in body_mod
+            ):
                 loop_st.types[stmt.target.id] = "int"
                 loop_st.static_types[stmt.target.id] = INT_T
                 idx_v = z3.Int(ctx.fresh_name(f"fi_{stmt.target.id}"))
@@ -2341,6 +2427,12 @@ def _stmts_alloc_impl(
                 )
 
             cur = loop_st
+            for tname in target_names:
+                cur.env.pop(tname, None)
+                if tname not in pre_loop_types or cur.types.get(tname) != pre_loop_types[tname]:
+                    cur.types.pop(tname, None)
+                if tname not in pre_loop_st or cur.static_types.get(tname) != pre_loop_st[tname]:
+                    cur.static_types.pop(tname, None)
             if stmt.orelse:
                 orr = _sub(stmt.orelse, cur.copy(), eff_pc)
                 if orr is None:
@@ -2360,7 +2452,8 @@ def _stmts_alloc_impl(
                     alias_map=build_alias_map(cur.env, fn.node.body, include_syntactic=True),
                     callee_mutates_arg=callee_mut,
                 )
-                _havoc_mem_state(cur, mv)
+                or_types, or_st = _preserved_for(cur, stmt.orelse)
+                _havoc_mem_state(cur, mv, preserved_types=or_types, preserved_static_types=or_st)
             if br.must_term or not z3.is_true(br.alive_cond) or not br.exact_alive:
                 cur_exact_alive = False
         elif isinstance(stmt, ast.AsyncFor):
@@ -2429,7 +2522,8 @@ def _stmts_alloc_impl(
                 alias_map=build_alias_map(cur.env, fn.node.body, include_syntactic=True),
                 callee_mutates_arg=callee_mut,
             )
-            _havoc_mem_state(havoc_st, mv_w)
+            w_types, w_st = _preserved_for(cur, stmt.body)
+            _havoc_mem_state(havoc_st, mv_w, preserved_types=w_types, preserved_static_types=w_st)
             test_iter_b = _ea(stmt.test, st_override=havoc_st)
             _apply_named_exprs(stmt.test, st_override=havoc_st)
             br_probe = _sub(stmt.body, havoc_st.copy(), eff_pc)
@@ -2571,7 +2665,8 @@ def _stmts_alloc_impl(
                     alias_map=build_alias_map(cur.env, fn.node.body, include_syntactic=True),
                     callee_mutates_arg=callee_mut,
                 )
-                _havoc_mem_state(cur, mv_o)
+                or_types, or_st = _preserved_for(cur, stmt.orelse)
+                _havoc_mem_state(cur, mv_o, preserved_types=or_types, preserved_static_types=or_st)
             if body_may_term:
                 cur_exact_alive = False
         elif isinstance(stmt, (ast.With, ast.AsyncWith)):
@@ -2613,6 +2708,7 @@ def _stmts_alloc_impl(
             if br is None:
                 return None
             exc_st = cur.copy()
+            exc_types, exc_st_map = _preserved_for(cur, stmt.body)
             _havoc_mem_state(
                 exc_st,
                 collect_modified_vars(
@@ -2620,6 +2716,8 @@ def _stmts_alloc_impl(
                     alias_map=build_alias_map(cur.env, fn.node.body, include_syntactic=True),
                     callee_mutates_arg=callee_mut,
                 ),
+                preserved_types=exc_types,
+                preserved_static_types=exc_st_map,
             )
             h_max_up: Any = zero
             any_handler_may_term = False
@@ -2633,6 +2731,8 @@ def _stmts_alloc_impl(
                 if h.name is not None:
                     h_st.env.pop(h.name, None)
                     h_st.lengths.pop(h.name, None)
+                    h_st.types.pop(h.name, None)
+                    h_st.static_types.pop(h.name, None)
                 hr = _sub(h.body, h_st, eff_pc)
                 if hr is None:
                     return None
@@ -2656,6 +2756,13 @@ def _stmts_alloc_impl(
             )
             try_may_term = body_may_term or any_handler_may_term or orelse_may_term
             fin_st = cur.copy()
+            try_no_fin = ast.Try(
+                body=stmt.body,
+                handlers=stmt.handlers,
+                orelse=stmt.orelse,
+                finalbody=[],
+            )
+            fin_types, fin_st_map = _preserved_for(cur, [try_no_fin])
             _havoc_mem_state(
                 fin_st,
                 collect_modified_vars(
@@ -2663,6 +2770,8 @@ def _stmts_alloc_impl(
                     alias_map=build_alias_map(cur.env, fn.node.body, include_syntactic=True),
                     callee_mutates_arg=callee_mut,
                 ),
+                preserved_types=fin_types,
+                preserved_static_types=fin_st_map,
             )
             if stmt.finalbody:
                 fr = _sub(stmt.finalbody, fin_st, eff_pc)
@@ -2702,6 +2811,8 @@ def _stmts_alloc_impl(
                 for pname, _ in collect_pattern_names(case.pattern):
                     c_st.env.pop(pname, None)
                     c_st.lengths.pop(pname, None)
+                    c_st.types.pop(pname, None)
+                    c_st.static_types.pop(pname, None)
                 g_up: Any = zero
                 if case.guard is not None:
                     gb = _ea(case.guard, st_override=c_st)
@@ -2719,6 +2830,7 @@ def _stmts_alloc_impl(
             _add_alloc(c_max_up, zero)
             if case_may_term:
                 cur_exact_alive = False
+            m_types, m_st = _preserved_for(cur, [stmt])
             _havoc_mem_state(
                 cur,
                 collect_modified_vars(
@@ -2726,6 +2838,8 @@ def _stmts_alloc_impl(
                     alias_map=build_alias_map(cur.env, fn.node.body, include_syntactic=True),
                     callee_mutates_arg=callee_mut,
                 ),
+                preserved_types=m_types,
+                preserved_static_types=m_st,
             )
         elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
             for dec in stmt.decorator_list:
@@ -2821,8 +2935,11 @@ def _prepare_loop_mem_state(
     callgraph: CallGraph,
     stubs: StubRegistry,
     mem: MemoryModel,
+    *,
+    loop_target_types: Mapping[str, str] | None = None,
+    loop_target_static_types: Mapping[str, StaticType] | None = None,
 ) -> tuple[_MemState | None, Any]:
-    """Build worst-case container lengths inside a loop to account for nested/quadratic growth.
+    """Build worst-case container lengths and preserved types across a loop.
 
     Walks ``body`` structurally so mutations inside nested ``for`` loops are multiplied by
     every enclosing inner loop's iteration bound, failing closed (clearing length) whenever
@@ -2841,6 +2958,23 @@ def _prepare_loop_mem_state(
         callee_mutates_arg=callee_mut,
         mod=mod,
         scope_id=fn_sid,
+    )
+    entry_types = _effective_types(base)
+    entry_st = _effective_static_types(base)
+    if loop_target_types:
+        entry_types.update(loop_target_types)
+    if loop_target_static_types:
+        entry_st.update(loop_target_static_types)
+    preserved_types, preserved_st = _preserved_region_types(
+        body,
+        entry_types,
+        entry_st,
+        mod,
+        fn_sid,
+        alias_map=alias_map,
+        callee_mut=callee_mut,
+        callgraph=callgraph,
+        stubs=stubs,
     )
     invariant_st = base.copy()
     for nm in mv:
@@ -3068,12 +3202,21 @@ def _prepare_loop_mem_state(
     for nm in sorted(mv):
         out.compact_dicts.discard(nm)
         out.fresh_containers.discard(nm)
-        if nm in out.env:
-            fr = havoc_symval(ctx, f"lp_{nm}", out.env[nm])
-            if fr is not None:
-                out.env[nm] = fr
-            else:
-                out.env.pop(nm, None)
+        if nm in preserved_types:
+            out.types[nm] = preserved_types[nm]
+        else:
+            out.types.pop(nm, None)
+        if nm in preserved_st:
+            out.static_types[nm] = preserved_st[nm]
+            if nm in out.env:
+                fr = havoc_symval(ctx, f"lp_{nm}", out.env[nm])
+                if fr is not None:
+                    out.env[nm] = fr
+                else:
+                    out.env.pop(nm, None)
+        else:
+            out.static_types.pop(nm, None)
+            out.env.pop(nm, None)
         if nm in chunk_lens and iters is not None:
             init_l = _var_len_z3(nm, base)
             ch_l = chunk_lens[nm]
@@ -4714,49 +4857,146 @@ def _find_unbounded_bigint_growth(
     z3 = require_z3()
     fn_sid = id(fn.node)
 
+    param_names = {a.arg for a in fn.iter_arg_nodes()}
+
     def _is_float_expr(e: ast.expr) -> bool:
         return _infer_kind(e, state, mod, fn_sid) == "float"
 
-    def _exp_is_small(exp_expr: ast.expr, pc: Any) -> bool:
-        ec = const_int(exp_expr)
-        if ec is not None:
-            return ec <= _MAX_SAFE_SHIFT_BITS
-        ev = _encode_int_z3(exp_expr, state.env, ctx, pc)
+    def _is_non_int_param(base: ast.expr, assigned_vars: AbstractSet[str]) -> bool:
+        return (
+            isinstance(base, ast.Name)
+            and base.id in param_names
+            and base.id not in assigned_vars
+            and state.types.get(base.id) not in ("int", "bool")
+        )
+
+    def _z3_int_le(
+        expr: ast.expr, max_val: int, pc: Any, mutated_names: AbstractSet[str]
+    ) -> bool:
+        if load_names(expr) & mutated_names:
+            return False
+        ev = _encode_int_z3(expr, state.env, ctx, pc)
         if ev is None:
             return False
         s = make_solver(min(timeout_ms, 1_000))
         for ax in ctx.axioms:
             s.add(ax)
-        s.add(pc, ev > _MAX_SAFE_SHIFT_BITS)
+        s.add(pc, ev > max_val)
         v, _, _ = safe_solver_check(s, z3)
         return v == z3.unsat
 
-    def _check_non_loop_expr(expr: ast.AST, pc: Any) -> Hint | None:
+    def _z3_abs_lt(
+        expr: ast.expr, limit: int, pc: Any, mutated_names: AbstractSet[str]
+    ) -> bool:
+        if load_names(expr) & mutated_names:
+            return False
+        bv = _encode_int_z3(expr, state.env, ctx, pc)
+        if bv is None:
+            return False
+        s = make_solver(min(timeout_ms, 1_000))
+        for ax in ctx.axioms:
+            s.add(ax)
+        s.add(pc, z3.Or(bv >= limit, bv <= -limit))
+        v, _, _ = safe_solver_check(s, z3)
+        return v == z3.unsat
+
+    def _pow_is_bounded(
+        base: ast.expr,
+        exp: ast.expr,
+        pc: Any,
+        const_init_bits: Mapping[str, int | None],
+        const_init_vals: Mapping[str, int | None],
+        assigned_vars: AbstractSet[str],
+    ) -> bool:
+        bv = _const_expr_val(base, const_init_vals)
+        if bv in (-1, 0, 1):
+            return True
+        ec = _const_expr_val(exp, const_init_vals)
+        if ec is not None and ec <= 1:
+            return True
+        if bv is not None:
+            abs_bv = abs(bv)
+            max_exp = int(60 / math.log2(abs_bv))
+            while max_exp > 1 and (abs_bv ** max_exp) >= _MAX_EXACT_CONST_VAL:
+                max_exp -= 1
+            return (ec is not None and ec <= max_exp) or _z3_int_le(exp, max_exp, pc, assigned_vars)
+        bb = _const_expr_bits(base, const_init_bits, const_init_vals=const_init_vals)
+        if bb is not None:
+            max_exp = 60 // max(bb, 1)
+            return (ec is not None and ec <= max_exp) or _z3_int_le(exp, max_exp, pc, assigned_vars)
+        if ec is not None and ec >= 2:
+            max_base_bits = 60 // ec
+            return max_base_bits >= 1 and _z3_abs_lt(base, 1 << max_base_bits, pc, assigned_vars)
+        return False
+
+    def _lshift_is_bounded(
+        base: ast.expr,
+        shift: ast.expr,
+        pc: Any,
+        const_init_bits: Mapping[str, int | None],
+        const_init_vals: Mapping[str, int | None],
+        assigned_vars: AbstractSet[str],
+    ) -> bool:
+        if _const_expr_val(base, const_init_vals) == 0:
+            return True
+        sc = _const_expr_val(shift, const_init_vals)
+        if sc is not None and sc <= 0:
+            return True
+        bb = _const_expr_bits(base, const_init_bits, const_init_vals=const_init_vals)
+        if bb is not None:
+            max_shift = 60 - bb
+            if max_shift < 0:
+                return False
+            return (sc is not None and sc <= max_shift) or _z3_int_le(shift, max_shift, pc, assigned_vars)
+        if sc is not None and 0 < sc < 60:
+            return _z3_abs_lt(base, 1 << (60 - sc), pc, assigned_vars)
+        return False
+
+    def _check_non_loop_expr(
+        expr: ast.AST,
+        pc: Any,
+        const_init_bits: Mapping[str, int | None],
+        const_init_vals: Mapping[str, int | None],
+        assigned_vars: AbstractSet[str],
+    ) -> Hint | None:
         if isinstance(expr, ast.Lambda):
             return None
         if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Pow):
-            if not _is_float_expr(expr.left) and not _is_float_expr(expr.right):
-                bc = const_int(expr.left)
-                if bc not in (-1, 0, 1) and not _exp_is_small(expr.right, pc):
+            if (
+                not _is_float_expr(expr.left)
+                and not _is_float_expr(expr.right)
+                and not _is_non_int_param(expr.left, assigned_vars)
+            ):
+                if not _pow_is_bounded(
+                    expr.left, expr.right, pc, const_init_bits, const_init_vals, assigned_vars
+                ):
                     return _bigint_hint(fn, expr, f"Exponentiation `{ast.unparse(expr)}`", mem)
         elif isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.LShift):
-            lc = const_int(expr.left)
-            if lc != 0 and not _exp_is_small(expr.right, pc):
-                return _bigint_hint(fn, expr, f"Left shift `{ast.unparse(expr)}`", mem)
+            if not _is_non_int_param(expr.left, assigned_vars):
+                if not _lshift_is_bounded(
+                    expr.left, expr.right, pc, const_init_bits, const_init_vals, assigned_vars
+                ):
+                    return _bigint_hint(fn, expr, f"Left shift `{ast.unparse(expr)}`", mem)
         elif isinstance(expr, ast.Call) and mod.scope is not None and fn_sid in mod.scope.scopes:
             ref = mod.scope.resolve_call(expr.func, fn_sid)
             if not ref.is_shadowed_builtin and ref.canonical == "builtins.pow":
                 if len(expr.args) == 3:
-                    mc = const_int(expr.args[2])
+                    mc = _const_expr_val(expr.args[2], const_init_vals)
                     if mc is not None and 0 < abs(mc) <= _MAX_SAFE_MODULUS:
                         return None
                     return _bigint_hint(fn, expr, f"Modular `pow` with unbounded modulus `{ast.unparse(expr)}`", mem)
-                if len(expr.args) >= 2 and not _is_float_expr(expr.args[0]) and not _is_float_expr(expr.args[1]):
-                    bc = const_int(expr.args[0])
-                    if bc not in (-1, 0, 1) and not _exp_is_small(expr.args[1], pc):
+                if (
+                    len(expr.args) >= 2
+                    and not _is_float_expr(expr.args[0])
+                    and not _is_float_expr(expr.args[1])
+                    and not _is_non_int_param(expr.args[0], assigned_vars)
+                ):
+                    if not _pow_is_bounded(
+                        expr.args[0], expr.args[1], pc, const_init_bits, const_init_vals, assigned_vars
+                    ):
                         return _bigint_hint(fn, expr, f"Call `{ast.unparse(expr)}`", mem)
         for ch in ast.iter_child_nodes(expr):
-            hit = _check_non_loop_expr(ch, pc)
+            hit = _check_non_loop_expr(ch, pc, const_init_bits, const_init_vals, assigned_vars)
             if hit is not None:
                 return hit
         return None
@@ -4790,10 +5030,10 @@ def _find_unbounded_bigint_growth(
     def _check_loop_cycle(
         loop: ast.While | ast.For | ast.AsyncFor,
         const_init_bits: Mapping[str, int | None],
-    ) -> Hint | None:
+    ) -> tuple[Hint | None, dict[str, int], dict[str, int]]:
         const_iters = _const_range_count(loop, mod, fn_sid)
         if const_iters == 0:
-            return None
+            return (None, {}, {})
 
         # Directed edges: dst -> list of (src, kind, step_bits, node),
         # where kind in {"add", "mul", "square"}.
@@ -4966,6 +5206,8 @@ def _find_unbounded_bigint_growth(
                 return False
             return init_b + const_iters * step_b <= 60
 
+        pre_last_bits: dict[str, int] = {}
+        post_loop_bits: dict[str, int] = {}
         cyclic_nodes = {v for v in edges if _can_reach(v, v)}
         for dst in sorted(cyclic_nodes):
             init_bits = const_init_bits.get(dst)
@@ -4978,38 +5220,57 @@ def _find_unbounded_bigint_growth(
             mul_preds = [p for p in cyc_preds if p[1] == "mul"]
             for _, _, sb, nd in square_preds:
                 if not _square_bounded(init_bits, sb):
-                    return _bigint_hint(
-                        fn,
-                        nd,
-                        f"Super-exponential integer squaring/power inside loop (`{ast.unparse(nd)}`)",
-                        mem,
+                    return (
+                        _bigint_hint(
+                            fn,
+                            nd,
+                            f"Super-exponential integer squaring/power inside loop (`{ast.unparse(nd)}`)",
+                            mem,
+                        ),
+                        {},
+                        {},
                     )
             if square_preds and (len(square_preds) > 1 or mul_preds) and init_bits != 0:
                 first_sq_nd = square_preds[0][3]
-                return _bigint_hint(
-                    fn,
-                    first_sq_nd,
-                    f"Compounded integer squaring/growth inside loop (`{ast.unparse(first_sq_nd)}`)",
-                    mem,
+                return (
+                    _bigint_hint(
+                        fn,
+                        first_sq_nd,
+                        f"Compounded integer squaring/growth inside loop (`{ast.unparse(first_sq_nd)}`)",
+                        mem,
+                    ),
+                    {},
+                    {},
                 )
             if mul_preds:
                 unknown_mul = next((nd for _, _, sb, nd in mul_preds if sb is None), None)
                 if unknown_mul is not None:
-                    return _bigint_hint(
-                        fn,
-                        unknown_mul,
-                        f"Multiplicative/doubling integer growth inside loop (`{ast.unparse(unknown_mul)}`)",
-                        mem,
+                    return (
+                        _bigint_hint(
+                            fn,
+                            unknown_mul,
+                            f"Multiplicative/doubling integer growth inside loop (`{ast.unparse(unknown_mul)}`)",
+                            mem,
+                        ),
+                        {},
+                        {},
                     )
                 total_mul_bits = sum(sb for _, _, sb, _ in mul_preds if sb is not None)
                 if not _mul_bounded(init_bits, total_mul_bits):
                     first_mul_nd = mul_preds[0][3]
-                    return _bigint_hint(
-                        fn,
-                        first_mul_nd,
-                        f"Multiplicative/doubling integer growth inside loop (`{ast.unparse(first_mul_nd)}`)",
-                        mem,
+                    return (
+                        _bigint_hint(
+                            fn,
+                            first_mul_nd,
+                            f"Multiplicative/doubling integer growth inside loop (`{ast.unparse(first_mul_nd)}`)",
+                            mem,
+                        ),
+                        {},
+                        {},
                     )
+                if const_iters is not None and const_iters >= 1 and init_bits is not None:
+                    pre_last_bits[dst] = init_bits + (const_iters - 1) * total_mul_bits
+                    post_loop_bits[dst] = init_bits + const_iters * total_mul_bits
             # Multiple distinct cyclic additive predecessors (e.g. Fibonacci `a, b = b, a + b`) grow exponentially!
             distinct_add_srcs = {src for src, _, _, _ in cyc_preds}
             if len(distinct_add_srcs) >= 2:
@@ -5021,13 +5282,17 @@ def _find_unbounded_bigint_growth(
                     and max((b for b in known_inits if b is not None), default=0) + const_iters <= 60
                 ):
                     first_nd = cyc_preds[0][3]
-                    return _bigint_hint(
-                        fn,
-                        first_nd,
-                        f"Exponential multi-variable recurrence inside loop (`{ast.unparse(first_nd)}`)",
-                        mem,
+                    return (
+                        _bigint_hint(
+                            fn,
+                            first_nd,
+                            f"Exponential multi-variable recurrence inside loop (`{ast.unparse(first_nd)}`)",
+                            mem,
+                        ),
+                        {},
+                        {},
                     )
-        return None
+        return (None, pre_last_bits, post_loop_bits)
 
     def _merge_bits(
         dst: dict[str, int | None], a: Mapping[str, int | None], b: Mapping[str, int | None]
@@ -5043,11 +5308,15 @@ def _find_unbounded_bigint_growth(
                 dst[k] = None
 
     def _walk_stmts(
-        seq: Sequence[ast.stmt], pc: Any, const_init_bits: dict[str, int | None]
+        seq: Sequence[ast.stmt],
+        pc: Any,
+        const_init_bits: dict[str, int | None],
+        const_init_vals: dict[str, int | None],
+        assigned_vars: set[str],
     ) -> Hint | None:
         for stmt in seq:
             if isinstance(stmt, ast.If):
-                hit = _check_non_loop_expr(stmt.test, pc)
+                hit = _check_non_loop_expr(stmt.test, pc, const_init_bits, const_init_vals, assigned_vars)
                 if hit is not None:
                     return hit
                 unsup_b = len(ctx.unsupported)
@@ -5062,111 +5331,171 @@ def _find_unbounded_bigint_growth(
                     f_sat = _is_sat_under(ctx.axioms, f_pc, timeout_ms)
                     t_bits = dict(const_init_bits)
                     f_bits = dict(const_init_bits)
+                    t_vals = dict(const_init_vals)
+                    f_vals = dict(const_init_vals)
+                    t_asgn = set(assigned_vars)
+                    f_asgn = set(assigned_vars)
                     if t_sat:
-                        hit = _walk_stmts(stmt.body, t_pc, t_bits)
+                        hit = _walk_stmts(stmt.body, t_pc, t_bits, t_vals, t_asgn)
                         if hit is not None:
                             return hit
                     if f_sat:
-                        hit = _walk_stmts(stmt.orelse, f_pc, f_bits)
+                        hit = _walk_stmts(stmt.orelse, f_pc, f_bits, f_vals, f_asgn)
                         if hit is not None:
                             return hit
                     if t_sat and f_sat:
                         _merge_bits(const_init_bits, t_bits, f_bits)
+                        _merge_bits(const_init_vals, t_vals, f_vals)
+                        assigned_vars |= t_asgn | f_asgn
                     elif t_sat:
                         const_init_bits.clear()
                         const_init_bits.update(t_bits)
+                        const_init_vals.clear()
+                        const_init_vals.update(t_vals)
+                        assigned_vars |= t_asgn
                     elif f_sat:
                         const_init_bits.clear()
                         const_init_bits.update(f_bits)
+                        const_init_vals.clear()
+                        const_init_vals.update(f_vals)
+                        assigned_vars |= f_asgn
                 else:
                     t_bits = dict(const_init_bits)
                     f_bits = dict(const_init_bits)
-                    hit = _walk_stmts(stmt.body, pc, t_bits) or _walk_stmts(stmt.orelse, pc, f_bits)
+                    t_vals = dict(const_init_vals)
+                    f_vals = dict(const_init_vals)
+                    t_asgn = set(assigned_vars)
+                    f_asgn = set(assigned_vars)
+                    hit = _walk_stmts(stmt.body, pc, t_bits, t_vals, t_asgn) or _walk_stmts(
+                        stmt.orelse, pc, f_bits, f_vals, f_asgn
+                    )
                     if hit is not None:
                         return hit
                     _merge_bits(const_init_bits, t_bits, f_bits)
+                    _merge_bits(const_init_vals, t_vals, f_vals)
+                    assigned_vars |= t_asgn | f_asgn
             elif isinstance(stmt, (ast.While, ast.For, ast.AsyncFor)):
                 hdr_expr = stmt.test if isinstance(stmt, ast.While) else stmt.iter
-                hit = _check_non_loop_expr(hdr_expr, pc)
+                hit = _check_non_loop_expr(hdr_expr, pc, const_init_bits, const_init_vals, assigned_vars)
                 if hit is not None:
                     return hit
-                hit = _check_loop_cycle(stmt, const_init_bits)
+                hit, pre_last_bits, post_loop_bits = _check_loop_cycle(stmt, const_init_bits)
                 if hit is not None:
                     return hit
                 assigned = _collected_assigned_names([stmt])
                 for nm in assigned:
                     const_init_bits[nm] = None
+                    const_init_vals[nm] = None
+                inner_asgn = assigned_vars | assigned
                 body_bits = dict(const_init_bits)
+                for nm, bmax in pre_last_bits.items():
+                    body_bits[nm] = bmax
                 else_bits = dict(const_init_bits)
-                hit = _walk_stmts(stmt.body, pc, body_bits) or _walk_stmts(stmt.orelse, pc, else_bits)
+                body_vals = dict(const_init_vals)
+                else_vals = dict(const_init_vals)
+                hit = _walk_stmts(stmt.body, pc, body_bits, body_vals, set(inner_asgn)) or _walk_stmts(
+                    stmt.orelse, pc, else_bits, else_vals, set(inner_asgn)
+                )
                 if hit is not None:
                     return hit
                 for nm in assigned:
-                    const_init_bits[nm] = None
+                    const_init_bits[nm] = post_loop_bits.get(nm)
+                    const_init_vals[nm] = None
+                assigned_vars |= assigned
             elif isinstance(stmt, (ast.With, ast.AsyncWith)):
                 for item in stmt.items:
-                    hit = _check_non_loop_expr(item.context_expr, pc)
+                    hit = _check_non_loop_expr(
+                        item.context_expr, pc, const_init_bits, const_init_vals, assigned_vars
+                    )
                     if hit is not None:
                         return hit
                     if item.optional_vars is not None:
                         for nm, _ in collect_target_names(item.optional_vars):
                             const_init_bits[nm] = None
-                hit = _walk_stmts(stmt.body, pc, const_init_bits)
+                            const_init_vals[nm] = None
+                            assigned_vars.add(nm)
+                hit = _walk_stmts(stmt.body, pc, const_init_bits, const_init_vals, assigned_vars)
                 if hit is not None:
                     return hit
             elif isinstance(stmt, (ast.Try, ast.TryStar)):
                 assigned = _collected_assigned_names([stmt])
                 body_bits = dict(const_init_bits)
-                hit = _walk_stmts(stmt.body, pc, body_bits)
+                body_vals = dict(const_init_vals)
+                body_asgn = set(assigned_vars)
+                hit = _walk_stmts(stmt.body, pc, body_bits, body_vals, body_asgn)
                 if hit is not None:
                     return hit
                 for h in stmt.handlers:
                     h_bits = dict(const_init_bits)
+                    h_vals = dict(const_init_vals)
+                    h_asgn = set(assigned_vars) | assigned
                     if h.name:
                         h_bits[h.name] = None
-                    hit = _walk_stmts(h.body, pc, h_bits)
+                        h_vals[h.name] = None
+                        h_asgn.add(h.name)
+                    hit = _walk_stmts(h.body, pc, h_bits, h_vals, h_asgn)
                     if hit is not None:
                         return hit
-                hit = _walk_stmts(stmt.orelse, pc, dict(body_bits)) or _walk_stmts(
-                    stmt.finalbody, pc, {**const_init_bits, **dict.fromkeys(assigned, None)}
+                fin_bits = {**const_init_bits, **dict.fromkeys(assigned, None)}
+                fin_vals = {**const_init_vals, **dict.fromkeys(assigned, None)}
+                hit = _walk_stmts(
+                    stmt.orelse, pc, dict(body_bits), dict(body_vals), set(body_asgn)
+                ) or _walk_stmts(
+                    stmt.finalbody, pc, fin_bits, fin_vals, assigned_vars | assigned
                 )
                 if hit is not None:
                     return hit
                 for nm in assigned:
                     const_init_bits[nm] = None
+                    const_init_vals[nm] = None
+                assigned_vars |= assigned
             elif isinstance(stmt, ast.Match):
-                hit = _check_non_loop_expr(stmt.subject, pc)
+                hit = _check_non_loop_expr(stmt.subject, pc, const_init_bits, const_init_vals, assigned_vars)
                 if hit is not None:
                     return hit
                 assigned = _collected_assigned_names([stmt])
                 for case in stmt.cases:
                     if case.guard is not None:
-                        hit = _check_non_loop_expr(case.guard, pc)
+                        hit = _check_non_loop_expr(
+                            case.guard, pc, const_init_bits, const_init_vals, assigned_vars
+                        )
                         if hit is not None:
                             return hit
                     c_bits = dict(const_init_bits)
+                    c_vals = dict(const_init_vals)
+                    c_asgn = set(assigned_vars)
                     for nm, _ in collect_pattern_names(case.pattern):
                         c_bits[nm] = None
-                    hit = _walk_stmts(case.body, pc, c_bits)
+                        c_vals[nm] = None
+                        c_asgn.add(nm)
+                    hit = _walk_stmts(case.body, pc, c_bits, c_vals, c_asgn)
                     if hit is not None:
                         return hit
                 for nm in assigned:
                     const_init_bits[nm] = None
+                    const_init_vals[nm] = None
+                assigned_vars |= assigned
             elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 continue
             elif isinstance(stmt, (ast.Return, ast.Raise)):
                 for ch in ast.iter_child_nodes(stmt):
-                    hit = _check_non_loop_expr(ch, pc)
+                    hit = _check_non_loop_expr(ch, pc, const_init_bits, const_init_vals, assigned_vars)
                     if hit is not None:
                         return hit
                 return None
             elif isinstance(stmt, ast.Assign):
-                hit = _check_non_loop_expr(stmt.value, pc)
+                hit = _check_non_loop_expr(stmt.value, pc, const_init_bits, const_init_vals, assigned_vars)
                 if hit is not None:
                     return hit
+                snap_bits = dict(const_init_bits)
+                snap_vals = dict(const_init_vals)
                 for tgt in stmt.targets:
                     if isinstance(tgt, ast.Name):
-                        const_init_bits[tgt.id] = _const_expr_bits(stmt.value)
+                        const_init_bits[tgt.id] = _const_expr_bits(
+                            stmt.value, snap_bits, const_init_vals=snap_vals
+                        )
+                        const_init_vals[tgt.id] = _const_expr_val(stmt.value, snap_vals)
+                        assigned_vars.add(tgt.id)
                     elif (
                         isinstance(tgt, (ast.Tuple, ast.List))
                         and isinstance(stmt.value, (ast.Tuple, ast.List))
@@ -5174,58 +5503,142 @@ def _find_unbounded_bigint_growth(
                     ):
                         for te, ve in zip(tgt.elts, stmt.value.elts):
                             if isinstance(te, ast.Name):
-                                const_init_bits[te.id] = _const_expr_bits(ve)
+                                const_init_bits[te.id] = _const_expr_bits(
+                                    ve, snap_bits, const_init_vals=snap_vals
+                                )
+                                const_init_vals[te.id] = _const_expr_val(ve, snap_vals)
+                                assigned_vars.add(te.id)
                             else:
                                 for nm, _ in collect_target_names(te):
                                     const_init_bits[nm] = None
+                                    const_init_vals[nm] = None
+                                    assigned_vars.add(nm)
                     else:
                         for nm, _ in collect_target_names(tgt):
                             const_init_bits[nm] = None
+                            const_init_vals[nm] = None
+                            assigned_vars.add(nm)
             elif isinstance(stmt, ast.AnnAssign):
                 if stmt.value is not None:
-                    hit = _check_non_loop_expr(stmt.value, pc)
+                    hit = _check_non_loop_expr(
+                        stmt.value, pc, const_init_bits, const_init_vals, assigned_vars
+                    )
                     if hit is not None:
                         return hit
                     if isinstance(stmt.target, ast.Name):
-                        const_init_bits[stmt.target.id] = _const_expr_bits(stmt.value)
+                        const_init_bits[stmt.target.id] = _const_expr_bits(
+                            stmt.value, const_init_bits, const_init_vals=const_init_vals
+                        )
+                        const_init_vals[stmt.target.id] = _const_expr_val(stmt.value, const_init_vals)
+                        assigned_vars.add(stmt.target.id)
                     else:
                         for nm, _ in collect_target_names(stmt.target):
                             const_init_bits[nm] = None
+                            const_init_vals[nm] = None
+                            assigned_vars.add(nm)
             elif isinstance(stmt, ast.AugAssign):
                 synth = ast.BinOp(left=stmt.target, op=stmt.op, right=stmt.value)
                 ast.copy_location(synth, stmt)
-                hit = _check_non_loop_expr(synth, pc)
+                hit = _check_non_loop_expr(synth, pc, const_init_bits, const_init_vals, assigned_vars)
                 if hit is not None:
                     return hit
+                if isinstance(stmt.target, ast.Name) and isinstance(stmt.op, ast.LShift):
+                    prev_b = const_init_bits.get(stmt.target.id)
+                    sc = _const_expr_val(stmt.value, const_init_vals)
+                    if prev_b is not None and sc is not None and sc >= 0 and prev_b + sc <= 60:
+                        const_init_bits[stmt.target.id] = prev_b + sc
+                        const_init_vals[stmt.target.id] = None
+                        assigned_vars.add(stmt.target.id)
+                        continue
                 for nm, _ in collect_target_names(stmt.target):
                     const_init_bits[nm] = None
+                    const_init_vals[nm] = None
+                    assigned_vars.add(nm)
             elif isinstance(stmt, ast.Delete):
                 for tgt in stmt.targets:
                     for nm, _ in collect_target_names(tgt):
                         const_init_bits[nm] = None
+                        const_init_vals[nm] = None
+                        assigned_vars.add(nm)
             else:
                 for ch in ast.iter_child_nodes(stmt):
-                    hit = _check_non_loop_expr(ch, pc)
+                    hit = _check_non_loop_expr(ch, pc, const_init_bits, const_init_vals, assigned_vars)
                     if hit is not None:
                         return hit
                 for sub in ast.walk(stmt):
                     if isinstance(sub, ast.NamedExpr):
                         const_init_bits[sub.target.id] = None
+                        const_init_vals[sub.target.id] = None
+                        assigned_vars.add(sub.target.id)
         return None
 
-    return _walk_stmts(stmts, path_cond, {})
+    return _walk_stmts(stmts, path_cond, {}, {}, set())
 
 
-def _const_expr_bits(expr: ast.expr) -> int | None:
-    """Return the bit-length of a constant integer or constant non-negative shift expression."""
+def _const_expr_val(
+    expr: ast.expr, const_init_vals: Mapping[str, int | None] | None = None
+) -> int | None:
+    """Return exact integer value when ``|val| < (1 << 60)``, else ``None``."""
+    if isinstance(expr, ast.Name):
+        return const_init_vals.get(expr.id) if const_init_vals is not None else None
+    c = const_int(expr)
+    if c is not None:
+        return c if abs(c) < _MAX_EXACT_CONST_VAL else None
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.LShift):
+        lv = _const_expr_val(expr.left, const_init_vals)
+        rv = _const_expr_val(expr.right, const_init_vals)
+        if lv is not None and rv is not None and rv >= 0:
+            if lv == 0:
+                return 0
+            if abs(lv).bit_length() + rv <= 60:
+                val = lv << rv
+                return val if abs(val) < _MAX_EXACT_CONST_VAL else None
+    elif isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Pow):
+        lv = _const_expr_val(expr.left, const_init_vals)
+        rv = _const_expr_val(expr.right, const_init_vals)
+        if lv is not None and rv is not None and rv >= 0:
+            if lv in (-1, 0, 1):
+                return lv ** rv
+            if rv == 0:
+                return 1
+            if rv <= 60 and (abs(lv).bit_length() - 1) * rv < 60:
+                val = lv ** rv
+                return val if abs(val) < _MAX_EXACT_CONST_VAL else None
+    return None
+
+
+def _const_expr_bits(
+    expr: ast.expr,
+    const_init_bits: Mapping[str, int | None] | None = None,
+    *,
+    const_init_vals: Mapping[str, int | None] | None = None,
+) -> int | None:
+    """Return bit-length of a constant integer, shift, or bounded power expression."""
+    if isinstance(expr, ast.Name):
+        return const_init_bits.get(expr.id) if const_init_bits is not None else None
     c = const_int(expr)
     if c is not None:
         return abs(c).bit_length()
     if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.LShift):
-        lc = const_int(expr.left)
-        rc = const_int(expr.right)
-        if lc is not None and rc is not None and rc >= 0:
-            return 0 if lc == 0 else abs(lc).bit_length() + rc
+        lb = _const_expr_bits(expr.left, const_init_bits, const_init_vals=const_init_vals)
+        rc = _const_expr_val(expr.right, const_init_vals)
+        if lb is not None and rc is not None and rc >= 0:
+            return 0 if lb == 0 else lb + rc
+    elif isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Pow):
+        lb = _const_expr_bits(expr.left, const_init_bits, const_init_vals=const_init_vals)
+        rc = _const_expr_val(expr.right, const_init_vals)
+        if lb is not None and rc is not None and rc >= 0:
+            if lb == 0:
+                return 0
+            if rc == 0 or lb == 1:
+                return 1
+            if rc == 1:
+                return lb
+            ev = _const_expr_val(expr, const_init_vals)
+            if ev is not None:
+                return abs(ev).bit_length()
+            if rc <= 60:
+                return lb * rc
     return None
 
 

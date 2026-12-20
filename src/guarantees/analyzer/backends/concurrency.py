@@ -3636,10 +3636,11 @@ def _analyze_fn_concurrency(
             return False
         if isinstance(expr, ast.Name):
             if isinstance(expr.ctx, ast.Load) and not is_call_target:
+                if expr.id in synthetic_names:
+                    return False
                 if expr.id in shared_al:
-                    if not expr.id.startswith("__ret_"):
-                        for sh in sorted(shared_al[expr.id]):
-                            _record_access(sh, must, _loc(expr), is_write=False, under_dyn=under_dyn)
+                    for sh in sorted(shared_al[expr.id]):
+                        _record_access(sh, must, _loc(expr), is_write=False, under_dyn=under_dyn)
                 else:
                     for sh in sorted(_shared_targets_of_name(expr.id, {}, scope_id)):
                         _record_access(sh, must, _loc(expr), is_write=False, under_dyn=under_dyn)
@@ -4410,9 +4411,8 @@ def _analyze_fn_concurrency(
                     # Scan subexpressions inside context_expr only when it is not a direct lock reference.
                     lks = _resolve_lock_expr(ins.context_expr, lock_al, fn, mod, scope, sid, mutex_index)
                     is_known_non_mutex = _is_known_non_mutex_expr(ins.context_expr, mod, scope, sid)
-                    if not (lks and _DYNAMIC_SENTINEL not in lks and ins.optional_var is None):
-                        if not (not lks or _DYNAMIC_SENTINEL in lks):
-                            _route_exception(None, ins.location, _snapshot())
+                    if lks and _DYNAMIC_SENTINEL not in lks and ins.optional_var is not None:
+                        _route_exception(None, ins.location, _snapshot())
                     if ins.is_async or not lks or _DYNAMIC_SENTINEL in lks:
                         if _scan_expr(
                             ins.context_expr, min_d, max_d, lock_al, shared_al, under_dyn, sid,

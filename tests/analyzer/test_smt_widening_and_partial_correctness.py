@@ -29,7 +29,9 @@ def caller(x: int) -> float:
 """
     rep = analyze_source(src)
     assert find_check(rep, "no_raise", function="g").outcome is Outcome.VERIFIED
-    assert find_check(rep, "no_raise", function="caller").outcome is Outcome.VERIFIED
+    caller_res = find_check(rep, "no_raise", function="caller")
+    assert caller_res.outcome is Outcome.INCONCLUSIVE
+    assert caller_res.reason_code is ReasonCode.UNSUPPORTED_CONSTRUCT
 
 
 def test_stub_callee_int_to_float_widening_verifies_caller_with_overflow_allowed(

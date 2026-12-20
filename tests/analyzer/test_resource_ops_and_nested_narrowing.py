@@ -271,7 +271,14 @@ def unguarded_else_still_linear(a: bool, n: int) -> int:
     [
         ("scalar_add", "1", None, "a: int, b: float", "float", "return a + b"),
         ("scalar_bitwise", "1", None, "a: int, b: int", "int", "return (a | b) & (a ^ b)"),
-        ("scalar_shift_const", "1", None, "a: int", "int", "return (a << 2) >> 1"),
+        (
+            "scalar_shift_const",
+            "1",
+            "lambda a: -1000 <= a <= 1000",
+            "a: int",
+            "int",
+            "return (a << 2) >> 1",
+        ),
         (
             "seq_concat_str",
             "a + b",

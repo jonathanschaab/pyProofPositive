@@ -2419,7 +2419,7 @@ class _SSABuilder:
                 # Hoist walrus-bearing iterables into a pre-loop synthetic binding so
                 # any loop-carried phi for the walrus target has a single SSA definition.
                 iter_tmp = self._fresh_var(
-                    f"__for_iter_L{stmt.lineno}",
+                    self._fresh_temp_name("for_iter"),
                     self._infer_expr_type(stmt.iter, cur_env),
                 )
                 iter_reads = self._reads_for(stmt.iter, env=cur_env)
@@ -2626,7 +2626,7 @@ class _SSABuilder:
                 stmt=stmt,
                 is_async=is_async,
                 cond_expr=stmt.test if isinstance(stmt, ast.While) else None,
-                iter_expr=stmt.iter if is_for else None,
+                iter_expr=loop_iter_expr if is_for else None,
                 target_ast=stmt.target if is_for else None,
                 orelse_entry_id=orelse_bb.id if orelse_bb is not None else None,
                 orelse_ids=orelse_ids,

@@ -3435,6 +3435,20 @@ def bind_sym_args(
                 elif actual_is_opt:
                     conv_path = conjoin(cur_path, z3.Not(sv.is_none))
                 arg_node = arg_node_map.get(pname, call_node)
+                is_stub_boundary = arity_mismatch is ArityMismatchPolicy.UNSUPPORTED
+                if not is_stub_boundary:
+                    # Python passes the exact int/bool object without coercion, whereas a
+                    # workspace callee contract was verified only under its narrower annotated
+                    # type (float/int). Implicit widening hides OverflowError (e.g. x + 1.0),
+                    # strict @returns(type=int) bool mismatches, and |n| > 2**53 precision loss,
+                    # while emitting OverflowError at the call site falsely refutes total bodies.
+                    ctx.add_unsupported(
+                        ReasonCode.UNSUPPORTED_CONSTRUCT,
+                        f"Implicit numeric widening from `{actual_t}` to `{expected_t}` for argument `{pname}` in workspace call `{fn.qualname}` is unsupported in SMT.",
+                        arg_node,
+                        f"Convert `{pname}` explicitly (e.g. `float(...)` or `int(...)`) before calling `{fn.qualname}`.",
+                    )
+                    return None
                 widened_sv: SymVal | None = None
                 if isinstance(actual_inner, BoolType) and isinstance(target_inner, IntType):
                     widened_sv = SymVal(
@@ -3451,7 +3465,6 @@ def bind_sym_args(
                         ),
                     )
                 elif isinstance(actual_inner, IntType) and isinstance(target_inner, FloatType):
-                    is_stub_boundary = arity_mismatch is ArityMismatchPolicy.UNSUPPORTED
                     before_fp = len(ctx.obligations)
                     fp_val = as_fp(
                         inner_sv,
@@ -3459,11 +3472,11 @@ def bind_sym_args(
                         conv_path,
                         arg_node,
                         branch_path,
-                        record_checks and is_stub_boundary,
+                        record_checks,
                         env=env,
                     )
                     if fp_val is not None:
-                        if record_checks and is_stub_boundary:
+                        if record_checks:
                             cur_path = gate_path_after_obligations(
                                 cur_path, ctx.obligations[before_fp:]
                             )

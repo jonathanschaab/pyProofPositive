@@ -64,12 +64,22 @@ def unguarded_lookup(d: dict[str, int], k: str) -> int:
     assert res.reason_code is ReasonCode.KEY_ERROR
 
 
-@pytest.mark.parametrize(
-    ("fn_name", "src"),
-    [
-        (
-            "widened_workspace_calls",
-            """
+def test_numeric_widening_verifies_in_call_binding() -> None:
+    src = """
+import time
+from guarantees import no_raise
+
+@no_raise(allowed=(ValueError, OverflowError, TypeError))
+def sleep_int_widening() -> None:
+    time.sleep(1)
+"""
+    res = find_check(analyze_source(src), "no_raise", function="sleep_int_widening")
+    assert res.outcome is Outcome.VERIFIED
+    assert res.proof_basis is ProofBasis.DEDUCTIVE_SMT
+
+
+def test_workspace_numeric_widening_is_inconclusive() -> None:
+    src = """
 from guarantees import no_raise
 
 @no_raise
@@ -93,25 +103,10 @@ def widened_workspace_calls() -> None:
     _ = accept_int(True)
     _ = opt_scale(2)
     _ = opt_scale(True)
-""",
-        ),
-        (
-            "sleep_int_widening",
-            """
-import time
-from guarantees import no_raise
-
-@no_raise(allowed=(ValueError, OverflowError, TypeError))
-def sleep_int_widening() -> None:
-    time.sleep(1)
-""",
-        ),
-    ],
-)
-def test_numeric_widening_verifies_in_call_binding(fn_name: str, src: str) -> None:
-    res = find_check(analyze_source(src), "no_raise", function=fn_name)
-    assert res.outcome is Outcome.VERIFIED
-    assert res.proof_basis is ProofBasis.DEDUCTIVE_SMT
+"""
+    res = find_check(analyze_source(src), "no_raise", function="widened_workspace_calls")
+    assert res.outcome is Outcome.INCONCLUSIVE
+    assert res.reason_code is ReasonCode.UNSUPPORTED_CONSTRUCT
 
 
 def test_int_to_float_widening_overflow_refutes_at_stub_boundary(tmp_path: Path) -> None:
@@ -155,6 +150,23 @@ def scale(x: float) -> float:
 @no_raise
 def caller(n: int) -> float:
     return scale(n)
+"""
+    res = find_check(analyze_source(src), "no_raise", function="caller")
+    assert res.outcome is Outcome.INCONCLUSIVE
+    assert res.reason_code is ReasonCode.UNSUPPORTED_CONSTRUCT
+
+
+def test_explicit_float_conversion_pure_python_callee_verifies() -> None:
+    src = """
+from guarantees import no_raise
+
+@no_raise
+def scale(x: float) -> float:
+    return x
+
+@no_raise(allowed=(OverflowError,))
+def caller(n: int) -> float:
+    return scale(float(n))
 """
     res = find_check(analyze_source(src), "no_raise", function="caller")
     assert res.outcome is Outcome.VERIFIED

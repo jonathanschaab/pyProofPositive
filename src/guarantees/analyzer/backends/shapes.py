@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import ast
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence, Set as AbstractSet
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -112,6 +112,7 @@ class _ShapePathState:
     env: dict[str, tuple[Any, ...]]
     bound_locals: frozenset[str]
     const_ints: dict[str, int]
+    int_like_vars: frozenset[str] = frozenset()
 
 
 @dataclass
@@ -698,6 +699,7 @@ def _analyze_shapes(
     )
     env: dict[str, tuple[Any, ...]] = {}
     param_shapes: dict[str, tuple[Any, ...]] = {}
+    init_int_like: set[str] = set()
 
     from guarantees.analyzer.static_types import annotation_scope_id
 
@@ -723,6 +725,8 @@ def _analyze_shapes(
                 param_shapes[pkey] = tup
         elif isinstance(pt, (IntType, FloatType, BoolType)):
             env[pkey] = ()  # Scalar broadcasts with any shape
+            if isinstance(pt, (IntType, BoolType)):
+                init_int_like.add(pkey)
 
     # Encode @requires predicates ONLY when every referenced identifier is a known
     # symbolic dimension name and NOT a function parameter name.
@@ -753,6 +757,7 @@ def _analyze_shapes(
         env=env,
         bound_locals=all_param_names,
         const_ints={},
+        int_like_vars=frozenset(init_int_like),
     )
     _walk_shape_cfg(active_cfg, init_state, ctx)
     return (ctx, param_shapes)
@@ -760,12 +765,30 @@ def _analyze_shapes(
 
 def _state_signature(
     bb_id: int, st: _ShapePathState
-) -> tuple[int, tuple[tuple[str, tuple[str, ...]], ...], tuple[tuple[str, int], ...]]:
+) -> tuple[
+    int,
+    tuple[tuple[str, tuple[str, ...]], ...],
+    tuple[tuple[str, int], ...],
+    tuple[str, ...],
+]:
     env_sig = tuple(
         (k, tuple(str(d) for d in v)) for k, v in sorted(st.env.items())
     )
     ci_sig = tuple(sorted(st.const_ints.items()))
-    return (bb_id, env_sig, ci_sig)
+    il_sig = tuple(sorted(st.int_like_vars))
+    return (bb_id, env_sig, ci_sig, il_sig)
+
+
+def _is_builtin_range_call(expr: ast.expr, ctx: _ShapeContext) -> bool:
+    if not (isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name)):
+        return False
+    if ctx.mod is None or ctx.mod.scope is None or ctx.fn is None:
+        return False
+    sid = id(ctx.fn.node)
+    if sid not in ctx.mod.scope.scopes:
+        return False
+    ref = ctx.mod.scope.resolve_name(expr.func.id, sid)
+    return not ref.is_shadowed_builtin and ref.canonical == "builtins.range"
 
 
 def _walk_shape_cfg(
@@ -815,10 +838,20 @@ def _walk_shape_cfg(
         cur_env = dict(st.env)
         bound = set(st.bound_locals)
         consts = dict(st.const_ints)
-        cur_st = _ShapePathState(cur_env, frozenset(bound), consts)
+        int_like = set(st.int_like_vars)
+        cur_st = _ShapePathState(cur_env, frozenset(bound), consts, frozenset(int_like))
 
         for ins in bb.instrs:
-            if isinstance(ins, (PhiInstr, GhostTick, GhostAlloc, GhostTaint, TryPopInstr, ExceptMatchInstr)):
+            if isinstance(ins, PhiInstr):
+                tname = ins.target.name
+                if len(cur_env.get(tname, ())) > 0 or not isinstance(
+                    ins.target.typ, (IntType, BoolType)
+                ):
+                    int_like.discard(tname)
+                cur_st = _ShapePathState(cur_env, frozenset(bound), consts, frozenset(int_like))
+                continue
+
+            if isinstance(ins, (GhostTick, GhostAlloc, GhostTaint, TryPopInstr, ExceptMatchInstr)):
                 continue
 
             if isinstance(ins, TryPushInstr):
@@ -835,6 +868,9 @@ def _walk_shape_cfg(
             if isinstance(ins, (WithEnterInstr, WithExitInstr)):
                 if isinstance(ins, WithEnterInstr):
                     _check_expr_for_side_shapes(ins.context_expr, cur_st, ctx)
+                    for dv in (*ins.defined_vars, *ins.walrus_defs):
+                        int_like.discard(dv.name)
+                    cur_st = _ShapePathState(cur_env, frozenset(bound), consts, frozenset(int_like))
                 ctx.hints.append(
                     Hint(
                         code=ReasonCode.UNSUPPORTED_CONSTRUCT,
@@ -911,6 +947,27 @@ def _walk_shape_cfg(
             ):
                 if isinstance(ins, UnpackAssignInstr):
                     _check_expr_for_side_shapes(ins.expr, cur_st, ctx)
+                    for dv in (*ins.defined_vars, *ins.walrus_defs):
+                        int_like.discard(dv.name)
+                    cur_st = _ShapePathState(cur_env, frozenset(bound), consts, frozenset(int_like))
+                elif isinstance(ins, ForIterStepInstr):
+                    range_target = (
+                        ins.target.var.name
+                        if (
+                            ins.target.kind == "name"
+                            and ins.target.var is not None
+                            and _is_builtin_range_call(ins.iter_expr, ctx)
+                        )
+                        else None
+                    )
+                    for dv in ins.defined_vars:
+                        if range_target is not None and dv.name == range_target:
+                            int_like.add(dv.name)
+                        else:
+                            int_like.discard(dv.name)
+                    for dv in ins.walrus_defs:
+                        int_like.discard(dv.name)
+                    cur_st = _ShapePathState(cur_env, frozenset(bound), consts, frozenset(int_like))
                 elif isinstance(ins, (IndexSetInstr, AttrSetInstr)):
                     _check_expr_for_side_shapes(ins.value, cur_st, ctx)
                 ctx.hints.append(
@@ -949,15 +1006,33 @@ def _walk_shape_cfg(
                         cval = int(bval)
                 if cval is not None:
                     consts[tname] = cval
-                    shp: tuple[Any, ...] | None = ()
+                    int_like.add(tname)
+                    cur_env[tname] = ()
                 else:
                     consts.pop(tname, None)
                     shp = _eval_shape(ins.expr, cur_st, ctx)
-                if shp is not None:
-                    cur_env[tname] = shp
-                else:
-                    cur_env.pop(tname, None)
-                cur_st = _ShapePathState(cur_env, frozenset(bound), consts)
+                    if shp is not None:
+                        cur_env[tname] = shp
+                    else:
+                        cur_env.pop(tname, None)
+                    if (
+                        (shp is not None and len(shp) > 0)
+                        or isinstance(ins.target.typ, (TensorType, FloatType))
+                    ):
+                        int_like.discard(tname)
+                        consts.pop(tname, None)
+                    elif isinstance(ins.expr, ast.Name):
+                        if ins.expr.id in int_like:
+                            int_like.add(tname)
+                        else:
+                            int_like.discard(tname)
+                    elif isinstance(ins.target.typ, (IntType, BoolType)) and (
+                        tname not in cur_env or cur_env[tname] == ()
+                    ):
+                        int_like.add(tname)
+                    else:
+                        int_like.discard(tname)
+                cur_st = _ShapePathState(cur_env, frozenset(bound), consts, frozenset(int_like))
                 continue
 
             if isinstance(ins, AugAssignInstr):
@@ -974,9 +1049,19 @@ def _walk_shape_cfg(
                     )
                     continue
                 tname = ins.target_ast.id
+                rhs_is_int_like = (
+                    _eval_const_int(ins.value, consts) is not None
+                    or (isinstance(ins.value, ast.Name) and ins.value.id in int_like)
+                )
+                if not (
+                    tname in int_like
+                    and not isinstance(ins.op, ast.Div)
+                    and rhs_is_int_like
+                ):
+                    int_like.discard(tname)
                 consts.pop(tname, None)
                 bound.add(tname)
-                cur_st = _ShapePathState(cur_env, frozenset(bound), consts)
+                cur_st = _ShapePathState(cur_env, frozenset(bound), consts, frozenset(int_like))
                 l_shp = cur_env.get(tname)
                 r_shp = _eval_shape(ins.value, cur_st, ctx)
                 if l_shp is None:
@@ -1032,19 +1117,25 @@ def _walk_shape_cfg(
             if isinstance(ins, BranchInstr):
                 _check_cond_expr(ins.cond, cur_st, ctx)
                 cb = _eval_const_bool(ins.cond, consts)
-                true_consts, false_consts = _refine_branch_consts(ins.cond, consts)
+                true_consts, false_consts = _refine_branch_consts(
+                    ins.cond, consts, int_like_vars=int_like, tensor_env=cur_env
+                )
                 if cb is not False:
                     work.append(
                         (
                             ins.true_bb,
-                            _ShapePathState(dict(cur_env), frozenset(bound), true_consts),
+                            _ShapePathState(
+                                dict(cur_env), frozenset(bound), true_consts, frozenset(int_like)
+                            ),
                         )
                     )
                 if cb is not True:
                     work.append(
                         (
                             ins.false_bb,
-                            _ShapePathState(dict(cur_env), frozenset(bound), false_consts),
+                            _ShapePathState(
+                                dict(cur_env), frozenset(bound), false_consts, frozenset(int_like)
+                            ),
                         )
                     )
                 break
@@ -1053,7 +1144,9 @@ def _walk_shape_cfg(
                 work.append(
                     (
                         ins.target_bb,
-                        _ShapePathState(dict(cur_env), frozenset(bound), dict(consts)),
+                        _ShapePathState(
+                            dict(cur_env), frozenset(bound), dict(consts), frozenset(int_like)
+                        ),
                     )
                 )
                 break
@@ -1105,25 +1198,34 @@ def _eval_const_int(expr: ast.expr, const_ints: Mapping[str, int]) -> int | None
 
 
 def _refine_branch_consts(
-    cond: ast.expr, consts: Mapping[str, int]
+    cond: ast.expr,
+    consts: Mapping[str, int],
+    int_like_vars: AbstractSet[str] = frozenset(),
+    tensor_env: Mapping[str, tuple[Any, ...]] | None = None,
 ) -> tuple[dict[str, int], dict[str, int]]:
     """Derive constant-integer bindings implied by simple equality/inequality guards."""
     true_consts = dict(consts)
     false_consts = dict(consts)
     if isinstance(cond, ast.UnaryOp) and isinstance(cond.op, ast.Not):
-        inner_true, inner_false = _refine_branch_consts(cond.operand, consts)
+        inner_true, inner_false = _refine_branch_consts(
+            cond.operand, consts, int_like_vars=int_like_vars, tensor_env=tensor_env
+        )
         return (inner_false, inner_true)
     if isinstance(cond, ast.BoolOp):
         if isinstance(cond.op, ast.And):
             for v in cond.values:
-                vt, _ = _refine_branch_consts(v, true_consts)
+                vt, _ = _refine_branch_consts(
+                    v, true_consts, int_like_vars=int_like_vars, tensor_env=tensor_env
+                )
                 for k, val in vt.items():
                     if k not in true_consts:
                         true_consts[k] = val
             return (true_consts, false_consts)
         if isinstance(cond.op, ast.Or):
             for v in cond.values:
-                _, vf = _refine_branch_consts(v, false_consts)
+                _, vf = _refine_branch_consts(
+                    v, false_consts, int_like_vars=int_like_vars, tensor_env=tensor_env
+                )
                 for k, val in vf.items():
                     if k not in false_consts:
                         false_consts[k] = val
@@ -1144,12 +1246,16 @@ def _refine_branch_consts(
             if c is not None:
                 name, cval = right.id, c
         if name is not None and cval is not None:
-            if isinstance(op, ast.Eq):
-                if name not in true_consts:
-                    true_consts[name] = cval
-            elif isinstance(op, ast.NotEq):
-                if name not in false_consts:
-                    false_consts[name] = cval
+            is_refinable = (name in consts or name in int_like_vars) and (
+                tensor_env is None or len(tensor_env.get(name, ())) == 0
+            )
+            if is_refinable:
+                if isinstance(op, ast.Eq):
+                    if name not in true_consts:
+                        true_consts[name] = cval
+                elif isinstance(op, ast.NotEq):
+                    if name not in false_consts:
+                        false_consts[name] = cval
     return (true_consts, false_consts)
 
 

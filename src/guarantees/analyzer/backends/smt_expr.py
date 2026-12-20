@@ -1988,10 +1988,11 @@ def encode_binop_vals(
                             branch_path=branch_path,
                             env=env,
                         )
-                    denom = a
+                    fp_a = z3.fpToFP(z3.RNE(), z3.ToReal(a), fp64_sort())
+                    fp_denom = fp_a
                     for _ in range((-exp) - 1):
-                        denom = denom * a
-                    res = int_div_to_fp64(z3.IntVal(1), denom)
+                        fp_denom = z3.fpMul(z3.RNE(), fp_denom, fp_a)
+                    res = z3.fpDiv(z3.RNE(), z3.FPVal(1.0, fp64_sort()), fp_denom)
                     if record_checks:
                         ctx.float_obligations.append(
                             FloatObligation(

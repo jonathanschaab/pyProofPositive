@@ -3790,6 +3790,666 @@ def _callee_mutated_arg_roots(
     return roots
 
 
+def _is_irrefutable_pattern(pattern: ast.pattern) -> bool:
+    """Return True if ``pattern`` matches every possible runtime value."""
+    if isinstance(pattern, ast.MatchAs):
+        return pattern.pattern is None or _is_irrefutable_pattern(pattern.pattern)
+    if isinstance(pattern, ast.MatchOr):
+        return any(_is_irrefutable_pattern(p) for p in pattern.patterns)
+    return False
+
+
+def _is_match_exhaustive(cases: Sequence[ast.match_case]) -> bool:
+    """Return True if ``cases`` contains an unguarded irrefutable pattern."""
+    return any(c.guard is None and _is_irrefutable_pattern(c.pattern) for c in cases)
+
+
+def _intersect_mappings(maps: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Return the exact key-value intersection across ``maps``."""
+    if not maps:
+        return {}
+    first = maps[0]
+    if len(maps) == 1:
+        return dict(first)
+    return {k: v for k, v in first.items() if all(k in m and m[k] == v for m in maps[1:])}
+
+
+_NON_GROWING_MUT_METHODS: frozenset[str] = frozenset(
+    {"clear", "pop", "popitem", "remove", "discard", "reverse", "sort"}
+)
+_MUTABLE_CONTAINER_KINDS: frozenset[str] = frozenset({"list", "dict", "set", "bytearray"})
+
+
+def _is_elem_preserving_container_call(
+    call: ast.Call,
+    recv_st: StaticType | None,
+    env_types: Mapping[str, str],
+    env_st: Mapping[str, StaticType],
+    mod: ParsedModule | None,
+    scope_id: int | None,
+    *,
+    callgraph: CallGraph | None,
+    stubs: StubRegistry | None,
+) -> bool:
+    """Return True when a mutating method call preserves ``recv_st`` element types."""
+    if not isinstance(call.func, ast.Attribute) or recv_st is None:
+        return False
+    attr = call.func.attr
+    if attr in _NON_GROWING_MUT_METHODS:
+        return True
+    unbound = (
+        mod is not None
+        and scope_id is not None
+        and is_unbound_container_call(call, mod, scope_id)
+    )
+    args = call.args[1:] if unbound else call.args
+    if call.keywords:
+        return False
+    flat = flatten_optional_type(recv_st)
+    if isinstance(flat, ListType):
+        elem = flatten_optional_type(flat.elem)
+        if not _is_concrete_static_type(elem):
+            return False
+        if attr == "append" and len(args) == 1:
+            at = _infer_expr_static_type(
+                args[0], env_types, env_st, mod, scope_id, callgraph=callgraph, stubs=stubs
+            )
+            return at is not None and flatten_optional_type(at) == elem
+        if attr == "insert" and len(args) == 2:
+            at = _infer_expr_static_type(
+                args[1], env_types, env_st, mod, scope_id, callgraph=callgraph, stubs=stubs
+            )
+            return at is not None and flatten_optional_type(at) == elem
+        if attr == "extend" and len(args) == 1:
+            et = _iterable_elem_static_type(
+                args[0], env_types, env_st, mod, scope_id, callgraph=callgraph, stubs=stubs
+            )
+            return et is not None and flatten_optional_type(et) == elem
+    elif isinstance(flat, SetType):
+        elem = flatten_optional_type(flat.elem)
+        if not _is_concrete_static_type(elem):
+            return False
+        if attr == "add" and len(args) == 1:
+            at = _infer_expr_static_type(
+                args[0], env_types, env_st, mod, scope_id, callgraph=callgraph, stubs=stubs
+            )
+            return at is not None and flatten_optional_type(at) == elem
+        if attr == "update" and args:
+            for a in args:
+                et = _iterable_elem_static_type(
+                    a, env_types, env_st, mod, scope_id, callgraph=callgraph, stubs=stubs
+                )
+                if et is None or flatten_optional_type(et) != elem:
+                    return False
+            return True
+    return False
+
+
+def _is_elem_preserving_subscript_store(
+    recv_st: StaticType | None,
+    slice_expr: ast.expr,
+    rhs: ast.expr,
+    env_types: Mapping[str, str],
+    env_st: Mapping[str, StaticType],
+    mod: ParsedModule | None,
+    scope_id: int | None,
+    *,
+    callgraph: CallGraph | None,
+    stubs: StubRegistry | None,
+) -> bool:
+    if recv_st is None:
+        return False
+    flat = flatten_optional_type(recv_st)
+    if isinstance(flat, ListType):
+        elem = flatten_optional_type(flat.elem)
+        if not _is_concrete_static_type(elem):
+            return False
+        if isinstance(slice_expr, ast.Slice):
+            et = _iterable_elem_static_type(
+                rhs, env_types, env_st, mod, scope_id, callgraph=callgraph, stubs=stubs
+            )
+            return et is not None and flatten_optional_type(et) == elem
+        vt = _infer_expr_static_type(
+            rhs, env_types, env_st, mod, scope_id, callgraph=callgraph, stubs=stubs
+        )
+        return vt is not None and flatten_optional_type(vt) == elem
+    if isinstance(flat, DictType) and not isinstance(slice_expr, ast.Slice):
+        kt_exp = flatten_optional_type(flat.key)
+        vt_exp = flatten_optional_type(flat.val)
+        if not _is_concrete_static_type(kt_exp) or not _is_concrete_static_type(vt_exp):
+            return False
+        kt = _infer_expr_static_type(
+            slice_expr, env_types, env_st, mod, scope_id, callgraph=callgraph, stubs=stubs
+        )
+        vt = _infer_expr_static_type(
+            rhs, env_types, env_st, mod, scope_id, callgraph=callgraph, stubs=stubs
+        )
+        return (
+            kt is not None
+            and vt is not None
+            and flatten_optional_type(kt) == kt_exp
+            and flatten_optional_type(vt) == vt_exp
+        )
+    return False
+
+
+def _augassign_result_type(
+    lk: str | None,
+    lst: StaticType | None,
+    op: ast.operator,
+    rk: str | None,
+    rst: StaticType | None,
+    rhs_expr: ast.expr,
+    env_types: Mapping[str, str],
+    env_st: Mapping[str, StaticType],
+    mod: ParsedModule | None,
+    scope_id: int | None,
+    *,
+    callgraph: CallGraph | None,
+    stubs: StubRegistry | None,
+) -> tuple[str | None, StaticType | None]:
+    """Compute the preserved ``(kind, StaticType)`` of ``lhs <op>= rhs``."""
+    if lk is None:
+        return (None, None)
+    if isinstance(op, ast.Add):
+        if lk in ("int", "bool") and rk in ("int", "bool"):
+            return ("int", INT_T)
+        if (lk == "float" and rk in _NUMERIC_KINDS) or (lk in ("int", "bool") and rk == "float"):
+            return ("float", FLOAT_T)
+        if lk == "list":
+            if isinstance(lst, ListType):
+                et = _iterable_elem_static_type(
+                    rhs_expr, env_types, env_st, mod, scope_id, callgraph=callgraph, stubs=stubs
+                )
+                if et is not None and flatten_optional_type(et) == flatten_optional_type(lst.elem):
+                    return ("list", lst)
+                if rk == "list" and rst is not None and rst == lst:
+                    return ("list", lst)
+            return ("list", None)
+        if lk == "bytearray":
+            return ("bytearray", lst if (lst is not None and rst == lst) else None)
+        if lk in ("str", "bytes") and rk == lk:
+            return (lk, lst if (lst is not None and rst == lst) else None)
+        if lk == "tuple" and rk == "tuple":
+            if isinstance(lst, TupleType) and lst.homogeneous and rst == lst:
+                return ("tuple", lst)
+            return ("tuple", None)
+        return (None, None)
+    if isinstance(op, ast.Sub):
+        if lk in ("int", "bool") and rk in ("int", "bool"):
+            return ("int", INT_T)
+        if (lk == "float" and rk in _NUMERIC_KINDS) or (lk in ("int", "bool") and rk == "float"):
+            return ("float", FLOAT_T)
+        if lk == "set" and rk in ("set", "frozenset"):
+            return ("set", lst if (lst is not None and rst == lst) else None)
+        return (None, None)
+    if isinstance(op, ast.Mult):
+        if lk in ("int", "bool") and rk in ("int", "bool"):
+            return ("int", INT_T)
+        if (lk == "float" and rk in _NUMERIC_KINDS) or (lk in ("int", "bool") and rk == "float"):
+            return ("float", FLOAT_T)
+        if lk in _SEQ_KINDS and rk in ("int", "bool"):
+            if lk == "tuple" and not (isinstance(lst, TupleType) and lst.homogeneous):
+                return ("tuple", None)
+            return (lk, lst)
+        return (None, None)
+    if isinstance(op, (ast.FloorDiv, ast.Mod)):
+        if lk in ("int", "bool") and rk in ("int", "bool"):
+            return ("int", INT_T)
+        if (lk == "float" and rk in _NUMERIC_KINDS) or (lk in ("int", "bool") and rk == "float"):
+            return ("float", FLOAT_T)
+        return (None, None)
+    if isinstance(op, ast.Div):
+        if lk in _NUMERIC_KINDS and rk in _NUMERIC_KINDS:
+            return ("float", FLOAT_T)
+        return (None, None)
+    if isinstance(op, ast.Pow):
+        if (lk == "float" and rk in _NUMERIC_KINDS) or (lk in ("int", "bool") and rk == "float"):
+            return ("float", FLOAT_T)
+        if lk in ("int", "bool") and rk in ("int", "bool"):
+            ec = const_int(rhs_expr)
+            if ec is not None and ec >= 0:
+                return ("int", INT_T)
+            return (None, None)
+        return (None, None)
+    if isinstance(op, (ast.BitOr, ast.BitAnd, ast.BitXor)):
+        if lk in ("int", "bool") and rk in ("int", "bool"):
+            return ("int", INT_T)
+        if isinstance(op, ast.BitOr) and lk == "dict" and rk == "dict":
+            return ("dict", lst if (lst is not None and rst == lst) else None)
+        if lk == "set" and rk in ("set", "frozenset"):
+            return ("set", lst if (lst is not None and rst == lst) else None)
+        return (None, None)
+    if isinstance(op, (ast.LShift, ast.RShift)):
+        if lk in ("int", "bool") and rk in ("int", "bool"):
+            return ("int", INT_T)
+        return (None, None)
+    return (None, None)
+
+
+def _preserved_region_types(
+    stmts: Sequence[ast.stmt],
+    base_types: Mapping[str, str],
+    base_static_types: Mapping[str, StaticType],
+    mod: ParsedModule | None,
+    scope_id: int | None,
+    *,
+    alias_map: Mapping[str, AbstractSet[str]] | None = None,
+    callee_mut: Callable[[ast.Call], frozenset[int] | None] | None = None,
+    callgraph: CallGraph | None = None,
+    stubs: StubRegistry | None = None,
+) -> tuple[dict[str, str], dict[str, StaticType]]:
+    """Compute the greatest-fixpoint ``(types, static_types)`` preserved across ``stmts``."""
+    kept_types = dict(base_types)
+    kept_st = dict(base_static_types)
+    base_keys = frozenset(base_types) | frozenset(base_static_types)
+    eff_alias = alias_map if alias_map is not None else {}
+    changed = True
+    infer_locals = False
+    local_types: dict[str, str] = {}
+    local_st: dict[str, StaticType] = {}
+    local_bad_types: set[str] = set()
+    local_bad_st: set[str] = set()
+    local_changed = False
+
+    def _poison_local_both(nm: str, env_t: dict[str, str], env_s: dict[str, StaticType]) -> None:
+        nonlocal local_changed
+        if nm not in local_bad_types:
+            local_bad_types.add(nm)
+            local_changed = True
+        if nm not in local_bad_st:
+            local_bad_st.add(nm)
+            local_changed = True
+        if local_types.pop(nm, None) is not None:
+            local_changed = True
+        if local_st.pop(nm, None) is not None:
+            local_changed = True
+        env_t.pop(nm, None)
+        env_s.pop(nm, None)
+
+    def _poison_local_st(nm: str, env_s: dict[str, StaticType]) -> None:
+        nonlocal local_changed
+        if nm not in local_bad_st:
+            local_bad_st.add(nm)
+            local_changed = True
+        if local_st.pop(nm, None) is not None:
+            local_changed = True
+        env_s.pop(nm, None)
+
+    def _drop_both(nm: str, env_t: dict[str, str], env_s: dict[str, StaticType]) -> None:
+        nonlocal changed
+        if nm in base_keys:
+            if nm in kept_types:
+                kept_types.pop(nm, None)
+                changed = True
+            if nm in kept_st:
+                kept_st.pop(nm, None)
+                changed = True
+            env_t.pop(nm, None)
+            env_s.pop(nm, None)
+        elif infer_locals:
+            _poison_local_both(nm, env_t, env_s)
+
+    def _drop_st(nm: str, env_s: dict[str, StaticType]) -> None:
+        nonlocal changed
+        if nm in base_keys:
+            if nm in kept_st:
+                kept_st.pop(nm, None)
+                changed = True
+            env_s.pop(nm, None)
+        elif infer_locals:
+            _poison_local_st(nm, env_s)
+
+    def _drop_st_with_aliases(rn: str, env_s: dict[str, StaticType]) -> None:
+        for peer in _alias_peers(rn, eff_alias, include_self=True):
+            _drop_st(peer, env_s)
+
+    def _check_single_bind(
+        nm: str,
+        rk: str | None,
+        rst: StaticType | None,
+        env_t: dict[str, str],
+        env_s: dict[str, StaticType],
+    ) -> None:
+        nonlocal local_changed
+        if nm not in base_keys:
+            if not infer_locals:
+                return
+            flat_r = (
+                flatten_optional_type(rst)
+                if (rst is not None and _is_concrete_static_type(rst))
+                else None
+            )
+            if nm not in local_bad_types:
+                if rk is None:
+                    _poison_local_both(nm, env_t, env_s)
+                    return
+                if nm in local_types:
+                    if local_types[nm] != rk:
+                        _poison_local_both(nm, env_t, env_s)
+                        return
+                else:
+                    local_types[nm] = rk
+                    env_t[nm] = rk
+                    local_changed = True
+            if nm not in local_bad_st:
+                if flat_r is None:
+                    _poison_local_st(nm, env_s)
+                elif nm in local_st:
+                    if local_st[nm] != flat_r:
+                        _poison_local_st(nm, env_s)
+                else:
+                    local_st[nm] = flat_r
+                    env_s[nm] = flat_r
+                    local_changed = True
+            return
+        if nm in kept_types:
+            if rk is None or rk != kept_types[nm]:
+                _drop_both(nm, env_t, env_s)
+                return
+        elif nm in kept_st:
+            _drop_st(nm, env_s)
+            return
+        if nm in kept_st:
+            flat_r = flatten_optional_type(rst) if (rst is not None and _is_concrete_static_type(rst)) else None
+            if flat_r is None or flat_r != kept_st[nm]:
+                _drop_st(nm, env_s)
+
+    def _infer_pair(
+        expr: ast.expr, env_t: Mapping[str, str], env_s: Mapping[str, StaticType]
+    ) -> tuple[str | None, StaticType | None]:
+        rk = _infer_expr_kind(
+            expr, env_t, mod, scope_id, var_static_types=env_s, callgraph=callgraph, stubs=stubs
+        )
+        rst = _infer_expr_static_type(
+            expr, env_t, env_s, mod, scope_id, callgraph=callgraph, stubs=stubs
+        )
+        return (rk, rst)
+
+    def _walk_expr(expr: ast.AST | None, env_t: dict[str, str], env_s: dict[str, StaticType]) -> None:
+        if expr is None:
+            return
+        if isinstance(expr, ast.Lambda):
+            for d in expr.args.defaults:
+                _walk_expr(d, env_t, env_s)
+            for d in expr.args.kw_defaults:
+                _walk_expr(d, env_t, env_s)
+            return
+        if isinstance(expr, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            return
+        if isinstance(expr, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            inner_t = dict(env_t)
+            inner_s = dict(env_s)
+            for gi, gen in enumerate(expr.generators):
+                src_t = env_t if gi == 0 else inner_t
+                src_s = env_s if gi == 0 else inner_s
+                _walk_expr(gen.iter, src_t, src_s)
+                elem_st = (
+                    INT_T
+                    if _is_range_call(gen.iter, mod, scope_id)
+                    else _iterable_elem_static_type(
+                        gen.iter, src_t, src_s, mod, scope_id, callgraph=callgraph, stubs=stubs
+                    )
+                )
+                _bind_target_static_types(gen.target, elem_st, inner_t, inner_s)
+                for cond in gen.ifs:
+                    _walk_expr(cond, inner_t, inner_s)
+            if isinstance(expr, ast.DictComp):
+                _walk_expr(expr.key, inner_t, inner_s)
+                _walk_expr(expr.value, inner_t, inner_s)
+            else:
+                _walk_expr(expr.elt, inner_t, inner_s)
+            return
+        if isinstance(expr, ast.NamedExpr):
+            _walk_expr(expr.value, env_t, env_s)
+            rk, rst = _infer_pair(expr.value, env_t, env_s)
+            _check_single_bind(expr.target.id, rk, rst, env_t, env_s)
+            return
+        if isinstance(expr, ast.Call):
+            if isinstance(expr.func, ast.Attribute) and expr.func.attr in MUTATING_CONTAINER_METHODS:
+                unbound = (
+                    mod is not None
+                    and scope_id is not None
+                    and is_unbound_container_call(expr, mod, scope_id)
+                )
+                recv = (expr.args[0] if expr.args else None) if unbound else expr.func.value
+                rn = root_name(recv) if recv is not None else None
+                if rn is not None:
+                    recv_st = env_s.get(rn)
+                    rk = env_t.get(rn)
+                    if rk not in _MUTABLE_CONTAINER_KINDS and not unbound:
+                        _drop_st_with_aliases(rn, env_s)
+                    elif not _is_elem_preserving_container_call(
+                        expr, recv_st, env_t, env_s, mod, scope_id, callgraph=callgraph, stubs=stubs
+                    ):
+                        _drop_st_with_aliases(rn, env_s)
+            if callee_mut is not None and not (
+                mod is not None
+                and scope_id is not None
+                and _is_known_container_mut_call(expr, mod, scope_id, env_t)
+            ):
+                for an in _callee_mutated_arg_roots(expr, callee_mut):
+                    _drop_st_with_aliases(an, env_s)
+        for ch in ast.iter_child_nodes(expr):
+            _walk_expr(ch, env_t, env_s)
+
+    def _handle_non_name_target(
+        tgt: ast.expr, rhs: ast.expr | None, env_t: dict[str, str], env_s: dict[str, StaticType]
+    ) -> None:
+        if isinstance(tgt, ast.Subscript):
+            _walk_expr(tgt.value, env_t, env_s)
+            _walk_expr(tgt.slice, env_t, env_s)
+            rn = root_name(tgt.value)
+            if rn is not None:
+                rk = env_t.get(rn)
+                if rk is not None and rk not in _MUTABLE_CONTAINER_KINDS:
+                    _drop_both(rn, env_t, env_s)
+                elif rhs is None or not _is_elem_preserving_subscript_store(
+                    env_s.get(rn),
+                    tgt.slice,
+                    rhs,
+                    env_t,
+                    env_s,
+                    mod,
+                    scope_id,
+                    callgraph=callgraph,
+                    stubs=stubs,
+                ):
+                    _drop_st_with_aliases(rn, env_s)
+            return
+        _walk_expr(tgt, env_t, env_s)
+        for nm, _ in collect_target_names(tgt):
+            _drop_both(nm, env_t, env_s)
+
+    def _walk_stmts(body: Sequence[ast.stmt], env_t: dict[str, str], env_s: dict[str, StaticType]) -> None:
+        for stmt in body:
+            if isinstance(stmt, ast.Assign):
+                _walk_expr(stmt.value, env_t, env_s)
+                if len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+                    rk, rst = _infer_pair(stmt.value, env_t, env_s)
+                    _check_single_bind(stmt.targets[0].id, rk, rst, env_t, env_s)
+                else:
+                    for tgt in stmt.targets:
+                        _handle_non_name_target(tgt, stmt.value, env_t, env_s)
+            elif isinstance(stmt, ast.AnnAssign):
+                if stmt.value is not None:
+                    _walk_expr(stmt.value, env_t, env_s)
+                    if isinstance(stmt.target, ast.Name):
+                        rk, rst = _infer_pair(stmt.value, env_t, env_s)
+                        _check_single_bind(stmt.target.id, rk, rst, env_t, env_s)
+                    else:
+                        _handle_non_name_target(stmt.target, stmt.value, env_t, env_s)
+                elif isinstance(stmt.target, ast.Name):
+                    if mod is not None and mod.scope is not None:
+                        ann_st = parse_type_annotation(stmt.annotation, scope=mod.scope, scope_id=scope_id)
+                        ak = _kind_from_type(ann_st)
+                        ast_flat = (
+                            flatten_optional_type(ann_st) if _is_concrete_static_type(ann_st) else None
+                        )
+                    else:
+                        ak, ast_flat = None, None
+                    _check_single_bind(stmt.target.id, ak, ast_flat, env_t, env_s)
+                else:
+                    _handle_non_name_target(stmt.target, None, env_t, env_s)
+            elif isinstance(stmt, ast.AugAssign):
+                _walk_expr(stmt.value, env_t, env_s)
+                if isinstance(stmt.target, ast.Name):
+                    nm = stmt.target.id
+                    lk = env_t.get(nm)
+                    lst = env_s.get(nm)
+                    rk, rst = _infer_pair(stmt.value, env_t, env_s)
+                    res_k, res_st = _augassign_result_type(
+                        lk,
+                        lst,
+                        stmt.op,
+                        rk,
+                        rst,
+                        stmt.value,
+                        env_t,
+                        env_s,
+                        mod,
+                        scope_id,
+                        callgraph=callgraph,
+                        stubs=stubs,
+                    )
+                    _check_single_bind(nm, res_k, res_st, env_t, env_s)
+                else:
+                    _handle_non_name_target(stmt.target, None, env_t, env_s)
+            elif isinstance(stmt, (ast.For, ast.AsyncFor)):
+                _walk_expr(stmt.iter, env_t, env_s)
+                is_rng = isinstance(stmt, ast.For) and _is_range_call(stmt.iter, mod, scope_id)
+                elem_st = (
+                    INT_T
+                    if is_rng
+                    else _iterable_elem_static_type(
+                        stmt.iter, env_t, env_s, mod, scope_id, callgraph=callgraph, stubs=stubs
+                    )
+                )
+                elem_k = _kind_from_type(elem_st) if elem_st is not None else None
+                if isinstance(stmt.target, ast.Name):
+                    _check_single_bind(stmt.target.id, elem_k, elem_st, env_t, env_s)
+                else:
+                    for nm, _ in collect_target_names(stmt.target):
+                        _drop_both(nm, env_t, env_s)
+                body_t = dict(env_t)
+                body_s = dict(env_s)
+                inner_mod = collect_modified_vars(
+                    stmt.body,
+                    alias_map=eff_alias,
+                    callee_mutates_arg=callee_mut,
+                    mod=mod,
+                    scope_id=scope_id,
+                )
+                bound_t: dict[str, str] = {}
+                bound_s: dict[str, StaticType] = {}
+                _bind_target_static_types(stmt.target, elem_st, bound_t, bound_s)
+                for nm, _ in collect_target_names(stmt.target):
+                    if nm not in inner_mod:
+                        if nm in bound_t:
+                            body_t[nm] = bound_t[nm]
+                        else:
+                            body_t.pop(nm, None)
+                        if nm in bound_s:
+                            body_s[nm] = bound_s[nm]
+                        else:
+                            body_s.pop(nm, None)
+                _walk_stmts(stmt.body, body_t, body_s)
+                for nm in list(env_t):
+                    if nm not in kept_types:
+                        env_t.pop(nm, None)
+                for nm in list(env_s):
+                    if nm not in kept_st:
+                        env_s.pop(nm, None)
+                _walk_stmts(stmt.orelse, env_t, env_s)
+            elif isinstance(stmt, ast.While):
+                _walk_expr(stmt.test, env_t, env_s)
+                _walk_stmts(stmt.body, env_t, env_s)
+                _walk_stmts(stmt.orelse, env_t, env_s)
+            elif isinstance(stmt, ast.If):
+                _walk_expr(stmt.test, env_t, env_s)
+                _walk_stmts(stmt.body, env_t, env_s)
+                _walk_stmts(stmt.orelse, env_t, env_s)
+            elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+                for item in stmt.items:
+                    _walk_expr(item.context_expr, env_t, env_s)
+                    if item.optional_vars is not None:
+                        for nm, _ in collect_target_names(item.optional_vars):
+                            _drop_both(nm, env_t, env_s)
+                _walk_stmts(stmt.body, env_t, env_s)
+            elif isinstance(stmt, (ast.Try, ast.TryStar)):
+                _walk_stmts(stmt.body, env_t, env_s)
+                for h in stmt.handlers:
+                    _walk_expr(h.type, env_t, env_s)
+                    if h.name is not None:
+                        _drop_both(h.name, env_t, env_s)
+                    _walk_stmts(h.body, env_t, env_s)
+                _walk_stmts(stmt.orelse, env_t, env_s)
+                _walk_stmts(stmt.finalbody, env_t, env_s)
+            elif isinstance(stmt, ast.Match):
+                _walk_expr(stmt.subject, env_t, env_s)
+                for case in stmt.cases:
+                    for pname, _ in collect_pattern_names(case.pattern):
+                        _drop_both(pname, env_t, env_s)
+                    _walk_expr(case.guard, env_t, env_s)
+                    _walk_stmts(case.body, env_t, env_s)
+            elif isinstance(stmt, ast.Delete):
+                for tgt in stmt.targets:
+                    if isinstance(tgt, ast.Name):
+                        _drop_both(tgt.id, env_t, env_s)
+                    elif isinstance(tgt, ast.Subscript):
+                        _walk_expr(tgt.value, env_t, env_s)
+                        _walk_expr(tgt.slice, env_t, env_s)
+                        rn = root_name(tgt.value)
+                        if rn is not None:
+                            _drop_st_with_aliases(rn, env_s)
+                    else:
+                        _walk_expr(tgt, env_t, env_s)
+            elif isinstance(stmt, (ast.Import, ast.ImportFrom)):
+                for alias in stmt.names:
+                    if alias.name == "*":
+                        continue
+                    bound = alias.asname if alias.asname else alias.name.split(".", 1)[0]
+                    _drop_both(bound, env_t, env_s)
+            elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for dec in stmt.decorator_list:
+                    _walk_expr(dec, env_t, env_s)
+                for d in stmt.args.defaults:
+                    _walk_expr(d, env_t, env_s)
+                for d in stmt.args.kw_defaults:
+                    _walk_expr(d, env_t, env_s)
+                _drop_both(stmt.name, env_t, env_s)
+            elif isinstance(stmt, ast.ClassDef):
+                for dec in stmt.decorator_list:
+                    _walk_expr(dec, env_t, env_s)
+                for b in stmt.bases:
+                    _walk_expr(b, env_t, env_s)
+                for kw in stmt.keywords:
+                    _walk_expr(kw.value, env_t, env_s)
+                _drop_both(stmt.name, env_t, env_s)
+            elif _TYPE_ALIAS_NODES and isinstance(stmt, _TYPE_ALIAS_NODES):
+                alias_name = getattr(stmt, "name", None)
+                if isinstance(alias_name, ast.Name):
+                    _drop_both(alias_name.id, env_t, env_s)
+            else:
+                for ch in ast.iter_child_nodes(stmt):
+                    _walk_expr(ch, env_t, env_s)
+
+    while changed:
+        changed = False
+        local_types = {}
+        local_st = {}
+        local_bad_types = set()
+        local_bad_st = set()
+        infer_locals = True
+        local_changed = True
+        while local_changed:
+            local_changed = False
+            _walk_stmts(stmts, {**local_types, **kept_types}, {**local_st, **kept_st})
+        infer_locals = False
+        _walk_stmts(stmts, {**local_types, **kept_types}, {**local_st, **kept_st})
+    return (kept_types, kept_st)
+
+
 def _apply_loop_growth(
     body: Sequence[ast.stmt],
     iter_upper: BigO,
@@ -3804,8 +4464,8 @@ def _apply_loop_growth(
     outer_target_sizes: Mapping[str, BigO | None] | None = None,
     callgraph: CallGraph | None = None,
     stubs: StubRegistry | None = None,
-) -> tuple[dict[str, BigO | None], dict[str, str]]:
-    """Compute sound worst-case sizes inside and after a loop executing up to ``iter_upper`` times.
+) -> tuple[dict[str, BigO | None], dict[str, str], dict[str, StaticType]]:
+    """Compute sound worst-case sizes and preserved types across a loop executing up to ``iter_upper`` times.
 
     Walks ``body`` structurally so mutations inside nested ``for`` loops are multiplied by
     every enclosing inner loop's iteration bound, failing closed (clearing size to ``None``)
@@ -3813,7 +4473,6 @@ def _apply_loop_growth(
     chunk depends on loop-modified state, or growth is multiplicative/nonlinear.
     """
     grown_sizes = dict(base_sizes)
-    grown_types = dict(base_types)
     alias_map: dict[str, set[str]] = (
         build_alias_map({}, fn.node.body, include_syntactic=True) if fn is not None else {}
     )
@@ -3821,6 +4480,17 @@ def _apply_loop_growth(
         make_callee_mutates_fn(fn, mod, callgraph, stubs)
         if (fn is not None and callgraph is not None and stubs is not None)
         else None
+    )
+    grown_types, grown_static_types = _preserved_region_types(
+        body,
+        base_types,
+        base_static_types if base_static_types is not None else {},
+        mod,
+        scope_id,
+        alias_map=alias_map,
+        callee_mut=callee_mut,
+        callgraph=callgraph,
+        stubs=stubs,
     )
     mod_vars = collect_modified_vars(
         body,
@@ -4111,7 +4781,7 @@ def _apply_loop_growth(
                     grown_sizes[nm] = None
         else:
             grown_sizes[nm] = None
-    return (grown_sizes, grown_types)
+    return (grown_sizes, grown_types, grown_static_types)
 
 
 def _merge_var_sizes(
@@ -5188,21 +5858,8 @@ def _infer_stmts_impl(
                 if (is_rng and isinstance(stmt.target, ast.Name))
                 else None
             )
-            loop_sizes, loop_types = _apply_loop_growth(
-                stmt.body,
-                iter_up,
-                sizes,
-                types,
-                size_map,
-                mod,
-                fn_sid,
-                fn=fn,
-                base_static_types=static_types,
-                outer_target_sizes=outer_tgt_sizes,
-                callgraph=callgraph,
-                stubs=stubs,
-            )
-            loop_st = dict(static_types)
+            entry_types = dict(types)
+            entry_st = dict(static_types)
             elem_st = (
                 INT_T
                 if is_rng
@@ -5216,8 +5873,23 @@ def _infer_stmts_impl(
                     stubs=stubs,
                 )
             )
-            _bind_target_static_types(stmt.target, elem_st, loop_types, loop_st)
-            for tname, _ in collect_target_names(stmt.target):
+            _bind_target_static_types(stmt.target, elem_st, entry_types, entry_st)
+            loop_sizes, loop_types, loop_st = _apply_loop_growth(
+                stmt.body,
+                iter_up,
+                sizes,
+                entry_types,
+                size_map,
+                mod,
+                fn_sid,
+                fn=fn,
+                base_static_types=entry_st,
+                outer_target_sizes=outer_tgt_sizes,
+                callgraph=callgraph,
+                stubs=stubs,
+            )
+            target_names = [tname for tname, _ in collect_target_names(stmt.target)]
+            for tname in target_names:
                 loop_sizes[tname] = iter_up if (is_rng and isinstance(stmt.target, ast.Name)) else None
 
             tgt_c = infer_expr_complexity(
@@ -5252,18 +5924,26 @@ def _infer_stmts_impl(
                     lower = lower.add(iter_lo.mul(br.bound.lower))
                 except InvalidSpecError:
                     pass
+            # If the loop may execute 0 iterations, reconcile loop target types with pre-loop types.
+            exit_types = dict(loop_types)
+            exit_st = dict(loop_st)
+            for tname in target_names:
+                if tname not in types or exit_types.get(tname) != types[tname]:
+                    exit_types.pop(tname, None)
+                if tname not in static_types or exit_st.get(tname) != static_types[tname]:
+                    exit_st.pop(tname, None)
             if stmt.orelse:
-                orr = _sub(stmt.orelse, dict(loop_sizes), dict(loop_types), dict(loop_st))
+                orr = _sub(stmt.orelse, dict(loop_sizes), dict(exit_types), dict(exit_st))
                 if orr is None:
                     return None
                 upper = upper.add(orr.bound.upper)
                 if not has_loop_exit(stmt.body):
                     lower = lower.add(orr.bound.lower)
                 sizes = _merge_var_sizes(loop_sizes, orr.sizes)
-                types = {k: v for k, v in loop_types.items() if orr.types.get(k) == v}
-                static_types = {k: v for k, v in loop_st.items() if orr.static_types.get(k) == v}
+                types = {k: v for k, v in exit_types.items() if orr.types.get(k) == v}
+                static_types = {k: v for k, v in exit_st.items() if orr.static_types.get(k) == v}
             else:
-                sizes, types, static_types = loop_sizes, loop_types, loop_st
+                sizes, types, static_types = loop_sizes, exit_types, exit_st
         elif isinstance(stmt, ast.AsyncFor):
             hints.append(
                 Hint(
@@ -5291,7 +5971,7 @@ def _infer_stmts_impl(
             )
             if w_iters is None:
                 return None
-            loop_sizes, loop_types = _apply_loop_growth(
+            loop_sizes, loop_types, loop_st = _apply_loop_growth(
                 stmt.body,
                 w_iters.upper,
                 sizes,
@@ -5304,7 +5984,6 @@ def _infer_stmts_impl(
                 callgraph=callgraph,
                 stubs=stubs,
             )
-            loop_st = dict(static_types)
             test_c = infer_expr_complexity(
                 stmt.test,
                 fn,
@@ -5390,6 +6069,8 @@ def _infer_stmts_impl(
                 cur_pre = wr.exit_pre
                 cur_unbounded = wr.exit_unbounded if wr.exit_unbounded is not None else frozenset()
         elif isinstance(stmt, (ast.Try, ast.TryStar)):
+            pre_try_types = dict(types)
+            pre_try_st = dict(static_types)
             br = _sub(stmt.body, dict(sizes), dict(types), dict(static_types))
             if br is None:
                 return None
@@ -5404,7 +6085,23 @@ def _infer_stmts_impl(
             exc_sizes = dict(sizes)
             for nm in collect_modified_vars(stmt.body):
                 exc_sizes[nm] = None
+            exc_types, exc_st = _preserved_region_types(
+                stmt.body,
+                pre_try_types,
+                pre_try_st,
+                mod,
+                fn_sid,
+                alias_map=alias_map,
+                callee_mut=callee_mut,
+                callgraph=callgraph,
+                stubs=stubs,
+            )
             merged_sizes = br.sizes if not br.terminated else dict(exc_sizes)
+            exit_types_list: list[dict[str, str]] = []
+            exit_st_list: list[dict[str, StaticType]] = []
+            if not br.terminated and not stmt.orelse:
+                exit_types_list.append(br.types)
+                exit_st_list.append(br.static_types)
             for h in stmt.handlers:
                 h_mod = set(try_body_mod)
                 if h.type is not None:
@@ -5414,8 +6111,8 @@ def _infer_stmts_impl(
                     upper = upper.add(htc.upper)
                     h_mod |= _collect_walrus_targets(h.type)
                 h_sz = dict(exc_sizes)
-                h_tp = dict(types)
-                h_st = dict(static_types)
+                h_tp = dict(exc_types)
+                h_st = dict(exc_st)
                 if h.name is not None:
                     h_mod.add(h.name)
                     h_sz[h.name] = None
@@ -5427,6 +6124,8 @@ def _infer_stmts_impl(
                 upper = upper.add(hr.bound.upper)
                 if not hr.terminated:
                     merged_sizes = _merge_var_sizes(merged_sizes, hr.sizes)
+                    exit_types_list.append(hr.types)
+                    exit_st_list.append(hr.static_types)
             if stmt.orelse and not br.terminated:
                 orr = _sub(
                     stmt.orelse,
@@ -5440,7 +6139,30 @@ def _infer_stmts_impl(
                 upper = upper.add(orr.bound.upper)
                 if not orr.terminated:
                     merged_sizes = _merge_var_sizes(merged_sizes, orr.sizes)
+                    exit_types_list.append(orr.types)
+                    exit_st_list.append(orr.static_types)
             sizes = merged_sizes
+            if exit_types_list:
+                types = _intersect_mappings(exit_types_list)
+                static_types = _intersect_mappings(exit_st_list)
+            else:
+                try_no_fin = ast.Try(
+                    body=stmt.body,
+                    handlers=stmt.handlers,
+                    orelse=stmt.orelse,
+                    finalbody=[],
+                )
+                types, static_types = _preserved_region_types(
+                    [try_no_fin],
+                    pre_try_types,
+                    pre_try_st,
+                    mod,
+                    fn_sid,
+                    alias_map=alias_map,
+                    callee_mut=callee_mut,
+                    callgraph=callgraph,
+                    stubs=stubs,
+                )
             if stmt.finalbody:
                 pre_fin_mod = set(
                     collect_modified_vars(
@@ -5455,9 +6177,24 @@ def _infer_stmts_impl(
                 fin_in = dict(sizes)
                 for nm in collect_modified_vars([stmt]):
                     fin_in[nm] = None
-                fr = _sub(
-                    stmt.finalbody, fin_in, dict(types), dict(static_types), extra_modified=pre_fin_mod
+                try_no_fin = ast.Try(
+                    body=stmt.body,
+                    handlers=stmt.handlers,
+                    orelse=stmt.orelse,
+                    finalbody=[],
                 )
+                fin_types, fin_st = _preserved_region_types(
+                    [try_no_fin],
+                    pre_try_types,
+                    pre_try_st,
+                    mod,
+                    fn_sid,
+                    alias_map=alias_map,
+                    callee_mut=callee_mut,
+                    callgraph=callgraph,
+                    stubs=stubs,
+                )
+                fr = _sub(stmt.finalbody, fin_in, fin_types, fin_st, extra_modified=pre_fin_mod)
                 if fr is None:
                     return None
                 sizes, types, static_types = fr.sizes, fr.types, fr.static_types
@@ -5481,6 +6218,9 @@ def _infer_stmts_impl(
             )
             _apply_named_exprs(stmt.subject)
             case_sizes: list[dict[str, BigO | None]] = []
+            case_types: list[dict[str, str]] = []
+            case_st: list[dict[str, StaticType]] = []
+            guard_walrus_mod: set[str] = set()
             for case in stmt.cases:
                 c_mod = set(subj_mod)
                 c_sz = dict(sizes)
@@ -5513,7 +6253,9 @@ def _infer_stmts_impl(
                     if gc is None:
                         return None
                     upper = upper.add(gc.upper)
-                    c_mod |= _collect_walrus_targets(case.guard)
+                    g_walrus = _collect_walrus_targets(case.guard)
+                    guard_walrus_mod |= g_walrus
+                    c_mod |= g_walrus
                     c_mod |= collect_modified_vars(
                         [ast.Expr(case.guard)],
                         alias_map=alias_map,
@@ -5532,6 +6274,12 @@ def _infer_stmts_impl(
                 upper = upper.add(cr.bound.upper)
                 if not cr.terminated:
                     case_sizes.append(cr.sizes)
+                    case_types.append(cr.types)
+                    case_st.append(cr.static_types)
+            exhaustive = _is_match_exhaustive(stmt.cases)
+            if not exhaustive:
+                case_types.append({k: v for k, v in types.items() if k not in guard_walrus_mod})
+                case_st.append({k: v for k, v in static_types.items() if k not in guard_walrus_mod})
             if case_sizes:
                 acc = case_sizes[0]
                 for cs in case_sizes[1:]:
@@ -5540,6 +6288,25 @@ def _infer_stmts_impl(
             else:
                 for nm in collect_modified_vars([stmt]):
                     sizes[nm] = None
+            if case_types:
+                types = _intersect_mappings(case_types)
+                static_types = _intersect_mappings(case_st)
+            elif exhaustive:
+                return _StmtFlowResult(
+                    CostBound(upper, lower), sizes, types, static_types, True, None, frozenset()
+                )
+            else:
+                types, static_types = _preserved_region_types(
+                    [stmt],
+                    types,
+                    static_types,
+                    mod,
+                    fn_sid,
+                    alias_map=alias_map,
+                    callee_mut=callee_mut,
+                    callgraph=callgraph,
+                    stubs=stubs,
+                )
         elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
             for dec in stmt.decorator_list:
                 dc = _ec(dec)
