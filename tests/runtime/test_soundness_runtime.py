@@ -40,6 +40,7 @@ from guarantees import (
     returns,
 )
 from guarantees._runtime import _matches_strict_type
+from guarantees.specs import PredicateSpec
 
 
 # ---------------------------------------------------------------------------
@@ -607,3 +608,85 @@ def test_returns_accepts_valid_generic_and_special_type_annotations(
 ) -> None:
     decorator = returns(type=valid_annotation)
     assert callable(decorator)
+
+
+# ---------------------------------------------------------------------------
+# 11. Reserved 'result' parameter rejection for @ensures
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "make_fn",
+    [
+        lambda: (lambda result: result),
+        lambda: (lambda result, /: result),
+        lambda: (lambda *, result: result),
+    ],
+    ids=["positional_or_keyword", "positional_only", "keyword_only"],
+)
+def test_ensures_rejects_reserved_result_parameter_eagerly(make_fn: Callable[[], Any]) -> None:
+    fn = make_fn()
+    with pytest.raises(InvalidSpecError, match="reserved for the return value"):
+        ensures(lambda result: result > 0)(fn)
+
+
+def test_ensures_rejects_reserved_result_parameter_on_def_and_staticmethod() -> None:
+    with pytest.raises(InvalidSpecError, match="reserved for the return value"):
+
+        @ensures(lambda result: result > 0)
+        def pos_or_kw(result: int) -> int:
+            return result
+
+    with pytest.raises(InvalidSpecError, match="reserved for the return value"):
+
+        @ensures(lambda result: result > 0)
+        def pos_only(result: int, /) -> int:
+            return result
+
+    with pytest.raises(InvalidSpecError, match="reserved for the return value"):
+
+        @ensures(lambda result: result > 0)
+        def kw_only(*, result: int) -> int:
+            return result
+
+    def static_target(result: int) -> int:
+        return result
+
+    with pytest.raises(InvalidSpecError, match="reserved for the return value"):
+        ensures(lambda result: result > 0)(staticmethod(static_target))
+
+
+@pytest.mark.parametrize(
+    "sig_kind",
+    ["positional_or_keyword", "positional_only", "keyword_only"],
+)
+def test_enforce_runtime_rejects_manually_attached_ensures_with_result_param(
+    sig_kind: str,
+) -> None:
+    if sig_kind == "positional_or_keyword":
+
+        def target(result: int) -> int:
+            return result
+    elif sig_kind == "positional_only":
+
+        def target(result: int, /) -> int:
+            return result
+    else:
+
+        def target(*, result: int) -> int:
+            return result
+
+    target.__guarantees__ = (  # type: ignore[attr-defined]
+        PredicateSpec(kind=GuaranteeKind.ENSURES, predicate=lambda result: result > 0),
+    )
+    with pytest.raises(InvalidSpecError, match="reserved for the return value"):
+        enforce_runtime(target)
+
+
+def test_ensures_allows_non_reserved_parameter_name() -> None:
+    @ensures(lambda val, result: result == val + 1)
+    def inc(val: int) -> int:
+        return val + 1
+
+    wrapped = enforce_runtime(inc)
+    assert wrapped(4) == 5

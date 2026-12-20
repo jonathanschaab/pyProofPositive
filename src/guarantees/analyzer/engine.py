@@ -134,12 +134,12 @@ _SMT_CALLEE_DEPS: frozenset[GuaranteeKind] = frozenset(
         GuaranteeKind.NO_NAN_OR_INF,
         GuaranteeKind.PURE,
         GuaranteeKind.READ_ONLY,
+        GuaranteeKind.DETERMINISTIC,
     }
 )
 
 _RELATIONAL_CALLEE_DEPS: frozenset[GuaranteeKind] = _SMT_CALLEE_DEPS | frozenset(
     {
-        GuaranteeKind.DETERMINISTIC,
         GuaranteeKind.NO_IO,
     }
 )
@@ -1167,7 +1167,7 @@ def _analyze_modules(
         cfgs=cfgs,
         check_non_blocking=want_non_blocking,
     )
-    thread_safe_results = check_thread_safe_all(callgraph, cfgs=cfgs)
+    thread_safe_results = check_thread_safe_all(callgraph, cfgs=cfgs, stubs=stubs)
     plan = _plan_analysis_targets(valid_modules, callgraph, cfg)
 
     for mod in valid_modules:

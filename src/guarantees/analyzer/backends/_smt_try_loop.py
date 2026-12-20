@@ -363,9 +363,11 @@ def _check_seq_exit_invariant(
 ) -> bool:
     """Return True iff ``inv_expr`` holds on every normal/continue state exiting the final iteration."""
     z3 = require_z3()
+    checked_any = False
     for bs in b_out:
         if bs.status not in ("normal", "continue"):
             continue
+        checked_any = True
         last_cond = conjoin(bs.path_cond, idx + 1 == seq_len)
         sv_last = encode_expr(
             inv_expr, dict(bs.env), runner.ctx, last_cond, record_checks=False
@@ -380,7 +382,7 @@ def _check_seq_exit_invariant(
         v_exit, _, _ = safe_solver_check(s_exit, z3)
         if v_exit != z3.unsat:
             return False
-    return True
+    return checked_any
 
 
 def _check_path_sat(runner: _SymRunner, path_cond: Any) -> bool:
@@ -1950,6 +1952,9 @@ def _exec_for_range(
             exit_havoc_env.pop(tname, None)
     else:
         exit_havoc_env[tname] = SymVal(INT_T, ivar_exit - step)
+    has_continuing_body = runner.path_limit_exceeded or any(
+        bs.status in ("normal", "continue") for bs in b_out
+    )
     normal_exits: list[_PathState] = [
         _PathState(
             path_cond=conjoin(cur_path, z3.Not(non_empty)),
@@ -1959,15 +1964,18 @@ def _exec_for_range(
             pending_exc=st.pending_exc,
             from_inductive_loop=st.from_inductive_loop,
         ),
-        _PathState(
-            path_cond=conjoin(cur_path, z3.And(non_empty, at_exit_bound, inv_exit)),
-            env=exit_havoc_env,
-            branch_path=(*st.branch_path, f"for@L{loc.line}[exit]"),
-            exc_stack=st.exc_stack,
-            pending_exc=st.pending_exc,
-            from_inductive_loop=True,
-        ),
     ]
+    if has_continuing_body:
+        normal_exits.append(
+            _PathState(
+                path_cond=conjoin(cur_path, z3.And(non_empty, at_exit_bound, inv_exit)),
+                env=exit_havoc_env,
+                branch_path=(*st.branch_path, f"for@L{loc.line}[exit]"),
+                exc_stack=st.exc_stack,
+                pending_exc=st.pending_exc,
+                from_inductive_loop=True,
+            )
+        )
     break_exits: list[_PathState] = []
     for bs in b_out:
         if bs.status == "break":
@@ -2352,6 +2360,9 @@ def _exec_for_seq(
                 exit_inv_parts.append(be)
     inv_exit = z3.And(*exit_inv_parts) if exit_inv_parts else z3.BoolVal(True)
 
+    has_continuing_body = runner.path_limit_exceeded or any(
+        bs.status in ("normal", "continue") for bs in b_out
+    )
     normal_exits: list[_PathState] = [
         _PathState(
             path_cond=conjoin(entry_st.path_cond, seq_len == 0),
@@ -2361,15 +2372,18 @@ def _exec_for_seq(
             pending_exc=entry_st.pending_exc,
             from_inductive_loop=entry_st.from_inductive_loop,
         ),
-        _PathState(
-            path_cond=conjoin(entry_st.path_cond, z3.And(non_empty, inv_exit)),
-            env=exit_env,
-            branch_path=(*entry_st.branch_path, f"for@L{loc.line}[exit]"),
-            exc_stack=entry_st.exc_stack,
-            pending_exc=entry_st.pending_exc,
-            from_inductive_loop=True,
-        ),
     ]
+    if has_continuing_body:
+        normal_exits.append(
+            _PathState(
+                path_cond=conjoin(entry_st.path_cond, z3.And(non_empty, inv_exit)),
+                env=exit_env,
+                branch_path=(*entry_st.branch_path, f"for@L{loc.line}[exit]"),
+                exc_stack=entry_st.exc_stack,
+                pending_exc=entry_st.pending_exc,
+                from_inductive_loop=True,
+            )
+        )
     break_exits: list[_PathState] = []
     for bs in b_out:
         if bs.status == "break":

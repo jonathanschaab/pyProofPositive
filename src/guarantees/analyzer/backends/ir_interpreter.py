@@ -816,6 +816,8 @@ class _SSAInterpreter:
         depth: int = 0,
         obj_sizes: dict[int, BigO | None] | None = None,
         tracked_objs: dict[int, Any] | None = None,
+        in_enclosing_loop: bool = False,
+        in_enclosing_nonconst_loop: bool = False,
     ) -> None:
         self.fn = fn
         self.mod = mod
@@ -860,6 +862,8 @@ class _SSAInterpreter:
         self._exc_sizes: dict[int, BigO | None] = {}
         self._match_subject_cache: dict[int, tuple[Any, bool]] = {}
         self._in_exc_region = False
+        self._in_enclosing_loop = in_enclosing_loop
+        self._in_enclosing_nonconst_loop = in_enclosing_nonconst_loop
 
     def _load_flat_env(self, env: Mapping[str, Any]) -> None:
         for k, v in env.items():
@@ -905,6 +909,8 @@ class _SSAInterpreter:
                 frame.is_closed_const = False
 
     def _in_nonconst_loop(self) -> bool:
+        if self._in_enclosing_nonconst_loop:
+            return True
         for frame in self.loop_stack:
             if isinstance(frame, _WhileLoopFrame) and not frame.is_closed_const:
                 return True
@@ -914,6 +920,8 @@ class _SSAInterpreter:
 
     def _in_unbounded_or_while_loop(self) -> bool:
         """Return True inside any ``while`` loop or non-constant ``for`` loop."""
+        if self._in_enclosing_loop:
+            return True
         for frame in self.loop_stack:
             if isinstance(frame, _WhileLoopFrame):
                 return True
@@ -4301,6 +4309,8 @@ class _SSAInterpreter:
             depth=self.depth + 1,
             obj_sizes=self._obj_sizes,
             tracked_objs=self._tracked_objs,
+            in_enclosing_loop=self._in_unbounded_or_while_loop(),
+            in_enclosing_nonconst_loop=self._in_nonconst_loop(),
         )
         sub_trace = sub.execute_cfg(cenv, var_sizes=c_var_sizes)
         self.ticks += sub.ticks

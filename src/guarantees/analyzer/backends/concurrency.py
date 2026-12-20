@@ -52,6 +52,7 @@ from guarantees.analyzer.results import (
     SourceLocation,
 )
 from guarantees.analyzer.scope import ModuleScope, ScopeInfo, collect_target_names, extract_attr_chain
+from guarantees.analyzer.stubs import StubRegistry
 from guarantees.specs import GuaranteeKind
 
 _MAX_LOCK_DEPTH = 8
@@ -59,6 +60,28 @@ _MAX_WORKLIST_FACTOR = 24
 _MIN_WORKLIST_STEPS = 128
 _DYNAMIC_SENTINEL = "<dynamic>"
 _BUILTIN_CONTAINER_TYPE_NAMES: frozenset[str] = frozenset({"list", "dict", "set", "bytearray"})
+_IMMUTABLE_PRIMITIVE_TYPES: frozenset[str] = frozenset(
+    {
+        "int",
+        "float",
+        "bool",
+        "str",
+        "bytes",
+        "None",
+        "NoneType",
+        "tuple",
+        "frozenset",
+        "builtins.int",
+        "builtins.float",
+        "builtins.bool",
+        "builtins.str",
+        "builtins.bytes",
+        "builtins.tuple",
+        "builtins.frozenset",
+        "typing.Tuple",
+        "typing.FrozenSet",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -272,6 +295,23 @@ def _instance_lock_parts(lock_id: str) -> tuple[str, str, str] | None:
     return (cls_part, recv, attr)
 
 
+def _normalize_instance_lock_pair(src: str, dst: str) -> tuple[str, str]:
+    """Normalize same-class, same-receiver instance locks to ``'mod.Cls@<inst>.attr'``."""
+    sp = _instance_lock_parts(src)
+    dp = _instance_lock_parts(dst)
+    if sp is not None and dp is not None and sp[0] == dp[0] and sp[1] == dp[1]:
+        return (f"{sp[0]}@<inst>.{sp[2]}", f"{dp[0]}@<inst>.{dp[2]}")
+    return (src, dst)
+
+
+def _is_known_immutable_type(raw_type: str | None) -> bool:
+    """Return True when ``raw_type`` names an immutable builtin primitive or container."""
+    if not raw_type:
+        return False
+    base = raw_type.split("[", 1)[0].strip()
+    return base in _IMMUTABLE_PRIMITIVE_TYPES
+
+
 def _format_lock_label(lock_id: str) -> str:
     parts = _instance_lock_parts(lock_id)
     if parts is not None and parts[1].startswith("<caller:") and parts[1].endswith(">"):
@@ -379,6 +419,7 @@ def check_thread_safe_all(
     callgraph: CallGraph,
     *,
     cfgs: Mapping[str, SSACFG] | None = None,
+    stubs: StubRegistry | None = None,
 ) -> dict[str, CheckResult]:
     """Verify ``@thread_safe`` across all annotated workspace functions jointly."""
     target_keys = [
@@ -389,6 +430,7 @@ def check_thread_safe_all(
     if not target_keys:
         return {}
 
+    effective_stubs = stubs if stubs is not None else StubRegistry.load()
     mutex_index = _build_mutex_index(callgraph)
     cfg_cache: dict[str, SSACFG] = dict(cfgs) if cfgs is not None else {}
 
@@ -456,6 +498,7 @@ def check_thread_safe_all(
             cfg=fn_cfg,
             callgraph=callgraph,
             mutex_index=mutex_index,
+            stubs=effective_stubs,
             locks_may_acquire=locks_may_acquire,
             get_cfg=_get_cfg,
             active=frozenset({key}),
@@ -526,9 +569,12 @@ def check_thread_safe_all(
                 )
                 declared_order_cycles[key] = (order_resolved, [e])
             for i in range(len(order_resolved) - 1):
+                norm_src, norm_dst = _normalize_instance_lock_pair(
+                    order_resolved[i], order_resolved[i + 1]
+                )
                 edge = LockEdge(
-                    src=order_resolved[i],
-                    dst=order_resolved[i + 1],
+                    src=norm_src,
+                    dst=norm_dst,
                     location=spec.location,
                     func_qualname=f"{fn.qualname}[declared lock_order]",
                     owner_key=key,
@@ -1248,6 +1294,7 @@ def _analyze_fn_concurrency(
     cfg: SSACFG,
     callgraph: CallGraph,
     mutex_index: _WorkspaceMutexIndex,
+    stubs: StubRegistry,
     locks_may_acquire: Mapping[str, set[str]],
     get_cfg: object,
     active: frozenset[str],
@@ -1368,13 +1415,14 @@ def _analyze_fn_concurrency(
             if mk not in seen_multi_dl:
                 seen_multi_dl.add(mk)
                 data.multi_instance_deadlocks.append((src, dst, loc))
-        ek = (src, dst, loc.line, loc.col, owner_key)
+        norm_src, norm_dst = _normalize_instance_lock_pair(src, dst)
+        ek = (norm_src, norm_dst, loc.line, loc.col, owner_key)
         if ek not in seen_edges:
             seen_edges.add(ek)
             data.edges.append(
                 LockEdge(
-                    src=src,
-                    dst=dst,
+                    src=norm_src,
+                    dst=norm_dst,
                     location=loc,
                     func_qualname=fn.qualname,
                     owner_key=owner_key,
@@ -2184,6 +2232,7 @@ def _analyze_fn_concurrency(
                     cfg=sub_cfg,
                     callgraph=callgraph,
                     mutex_index=mutex_index,
+                    stubs=stubs,
                     locks_may_acquire=locks_may_acquire,
                     get_cfg=get_cfg,
                     active=active | {ckey},
@@ -2237,6 +2286,37 @@ def _analyze_fn_concurrency(
                     for lk, d in sub.exit_max_depth.items():
                         mapped = callee_to_caller.get(lk, lk)
                         max_d[mapped] = max(max_d.get(mapped, 0), d)
+                return dyn_acquired
+
+            stub = stubs.lookup(ref.canonical) if ref.canonical is not None else None
+            if stub is not None:
+                may_mutate = stub.has(GuaranteeKind.IMPURE) and not (
+                    stub.has(GuaranteeKind.PURE) or stub.has(GuaranteeKind.READ_ONLY)
+                )
+            else:
+                may_mutate = True
+
+            if may_mutate:
+                call_args: list[ast.expr] = list(expr.args)
+                call_args.extend(kw.value for kw in expr.keywords)
+                for arg in call_args:
+                    target = arg.value if isinstance(arg, ast.Starred) else arg
+                    if not isinstance(target, (ast.Name, ast.Attribute, ast.Subscript)):
+                        continue
+                    if not _expr_shared_origins(target, shared_al, scope_id):
+                        continue
+                    if isinstance(target, ast.Name):
+                        arg_ref = scope.resolve_name(target.id, scope_id)
+                        raw_t = scope._lookup_receiver_type(target.id, arg_ref, scope_id)
+                        if _is_known_immutable_type(raw_t):
+                            continue
+                    base: ast.expr = target
+                    while isinstance(base, ast.Subscript):
+                        base = base.value
+                    if isinstance(base, (ast.Name, ast.Attribute)):
+                        _scan_write_base(
+                            base, loc, must, min_d, max_d, lock_al, shared_al, under_dyn, scope_id
+                        )
             return dyn_acquired
 
         for child in ast.iter_child_nodes(expr):

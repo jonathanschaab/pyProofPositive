@@ -522,6 +522,7 @@ def _collect_functions(
                     diags.append(p_err)
 
             _check_decorator_conflicts(guarantees, qualname, diags)
+            _check_ensures_reserved_result_param(stmt, guarantees, qualname, diags)
             claimed: set[int] = set()
             loop_anns = _align_loop_annotations(stmt, source_lines, comments_by_line, claimed)
             fn_dec = _align_function_decreases(stmt, source_lines, comments_by_line, claimed)
@@ -992,6 +993,35 @@ def _check_decorator_conflicts(
                     )
                 )
                 return
+
+
+def _check_ensures_reserved_result_param(
+    stmt: ast.FunctionDef | ast.AsyncFunctionDef,
+    guarantees: list[ParsedGuarantee],
+    qualname: str,
+    diags: list[ParseDiagnostic],
+) -> None:
+    """Reject ``@ensures`` on functions defining a parameter named ``result``."""
+    first_ensures = next((g for g in guarantees if g.kind is GuaranteeKind.ENSURES), None)
+    if first_ensures is None:
+        return
+    all_params = (*stmt.args.posonlyargs, *stmt.args.args, *stmt.args.kwonlyargs)
+    if any(param.arg == "result" for param in all_params):
+        diags.append(
+            ParseDiagnostic(
+                code=ReasonCode.INVALID_SPEC,
+                message=(
+                    "@ensures cannot decorate a function with a parameter named 'result' "
+                    "because 'result' is reserved for the return value."
+                ),
+                location=first_ensures.location,
+                suggestion=(
+                    "Rename the 'result' parameter so it does not collide with the "
+                    "@ensures return value binding."
+                ),
+                function=qualname,
+            )
+        )
 
 
 def _leading_standalone_annotations(

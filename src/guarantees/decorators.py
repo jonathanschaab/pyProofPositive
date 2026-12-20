@@ -7,7 +7,11 @@ import math
 from collections.abc import Callable, Iterable, Sequence
 from typing import Any, TypeVar, overload
 
-from guarantees._runtime import attach_guarantee, validate_runtime_type_spec
+from guarantees._runtime import (
+    attach_guarantee,
+    validate_ensures_target,
+    validate_runtime_type_spec,
+)
 from guarantees.complexity import BigO
 from guarantees.distributions import Distribution
 from guarantees.exceptions import InvalidSpecError
@@ -158,7 +162,12 @@ def ensures(predicate: Callable[..., Any]) -> Callable[[F], F]:
     if not callable(predicate):
         raise InvalidSpecError("@ensures expects a callable predicate.")
     spec = PredicateSpec(kind=GuaranteeKind.ENSURES, predicate=predicate)
-    return lambda fn: attach_guarantee(fn, spec)
+
+    def _decorate(fn: F) -> F:
+        validate_ensures_target(fn)
+        return attach_guarantee(fn, spec)
+
+    return _decorate
 
 
 def returns(

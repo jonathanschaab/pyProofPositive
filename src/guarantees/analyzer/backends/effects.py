@@ -3738,23 +3738,18 @@ class _FnEffectAnalyzer:
                     iter_expr, self.scope, self.fn_scope_id
                 ):
                     continue
-                if loop.decreases:
-                    self._check_verified_termination(
-                        loop.location, f"`for` loop at line {loop.location.line}"
-                    )
-                else:
-                    _add_once(
-                        self.summary.unbounded_cpu_loop,
-                        EffectWitness(
-                            code=ReasonCode.UNBOUNDED_CPU_LOOP,
-                            message=(
-                                f"`for` loop over `{ast.unparse(iter_expr) if iter_expr else '...'}` "
-                                "without an unconditional yielding `await` may starve the event loop"
-                            ),
-                            location=loop.location,
-                            suggestion="Yield periodically with `await asyncio.sleep(0)` or bound the loop.",
+                _add_once(
+                    self.summary.unbounded_cpu_loop,
+                    EffectWitness(
+                        code=ReasonCode.UNBOUNDED_CPU_LOOP,
+                        message=(
+                            f"`for` loop over `{ast.unparse(iter_expr) if iter_expr else '...'}` "
+                            "without an unconditional yielding `await` may starve the event loop"
                         ),
-                    )
+                        location=loop.location,
+                        suggestion="Yield periodically with `await asyncio.sleep(0)` or bound the loop.",
+                    ),
+                )
 
         # Direct or mutual recursion without a yielding `await` on the cycle.
         if self.callgraph.is_recursive(self.fn_key):

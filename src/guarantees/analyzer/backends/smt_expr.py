@@ -44,6 +44,7 @@ from guarantees.analyzer.ir import (
 )
 from guarantees.analyzer.parser import ParsedFunction, ParsedModule
 from guarantees.analyzer.results import Hint, MissingBackendError, ReasonCode, SourceLocation
+from guarantees.analyzer.static_types import strict_types_compatible
 from guarantees.analyzer.stubs import StubRegistry
 
 # Exact IEEE-754 binary64 RNE overflow threshold: halfway between float_info.max
@@ -2803,6 +2804,11 @@ def read_subscript_vals(
     btyp = base_sv.typ
     cur_path = path_cond
 
+    if isinstance(btyp, (EmptyListType, ListType, StrType, TupleType)) and isinstance(
+        idx_sv.typ, BoolType
+    ):
+        idx_sv = SymVal(typ=INT_T, val=z3.If(idx_sv.val, z3.IntVal(1), z3.IntVal(0)))
+
     if isinstance(btyp, (IntType, FloatType, BoolType)):
         if record_checks:
             ctx.record_obligation(
@@ -3126,6 +3132,33 @@ def encode_returns_bounds(
                     if esv is None:
                         had_unencodable = True
                         continue
+                    if isinstance(ret_sv.typ, OptionalType) and not isinstance(
+                        esv.typ, OptionalType
+                    ):
+                        if isinstance(esv.typ, NoneType):
+                            arms.append(ret_sv.is_none)
+                            continue
+                        if not _types_strictly_equal(ret_sv.typ.inner, esv.typ):
+                            arms.append(z3.BoolVal(False))
+                            continue
+                        inner_eq = single_compare(
+                            ast.Eq(),
+                            unwrap_opt(ret_sv),
+                            esv,
+                            elt,
+                            ctx,
+                            z3.BoolVal(True),
+                            (),
+                            False,
+                        )
+                        if inner_eq is None:
+                            had_unencodable = True
+                            continue
+                        arms.append(z3.And(z3.Not(ret_sv.is_none), inner_eq))
+                        continue
+                    if not _types_strictly_equal(ret_sv.typ, esv.typ):
+                        arms.append(z3.BoolVal(False))
+                        continue
                     eq = single_compare(
                         ast.Eq(), ret_sv, esv, elt, ctx, z3.BoolVal(True), (), False
                     )
@@ -3138,6 +3171,17 @@ def encode_returns_bounds(
             if not had_unencodable:
                 checks.append(arms[0] if len(arms) == 1 else z3.Or(*arms))
     return checks
+
+
+def _types_strictly_equal(ret_t: StaticType, elt_t: StaticType) -> bool:
+    """Return False when Python's strict equality treats ``ret_t`` and ``elt_t`` as disjoint."""
+    if isinstance(ret_t, BoolType) != isinstance(elt_t, BoolType):
+        return False
+    if (isinstance(ret_t, IntType) and isinstance(elt_t, FloatType)) or (
+        isinstance(ret_t, FloatType) and isinstance(elt_t, IntType)
+    ):
+        return False
+    return strict_types_compatible(ret_t, elt_t) is not False
 
 
 def _bound_key_to_cmpop(key: str) -> ast.cmpop:

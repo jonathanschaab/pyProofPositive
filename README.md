@@ -24,6 +24,9 @@ For local development:
 
 ```bash
 python -m venv .venv
+# POSIX (Linux / macOS)
+.venv/bin/python -m pip install -e ".[analyzer,dev]"
+# Windows
 .venv\Scripts\python -m pip install -e ".[analyzer,dev]"
 ```
 

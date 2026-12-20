@@ -990,12 +990,24 @@ def _apply_list_mutation(
                     ctx, cur_path, loc, f"TypeError: list.pop() takes at most 1 argument ({len(args_sv)} given)", branch_path, env
                 )
             return None
-        if len(args_sv) == 1 and not isinstance(args_sv[0].typ, IntType):
-            if record_checks:
-                _record_type_error(
-                    ctx, cur_path, loc, f"TypeError: list.pop() index must be int in `{ast.unparse(node)}`", branch_path, env
+        idx_arg: SymVal | None = None
+        if len(args_sv) == 1:
+            idx_arg = args_sv[0]
+            if isinstance(idx_arg.typ, BoolType):
+                idx_arg = SymVal(
+                    typ=INT_T, val=z3.If(idx_arg.val, z3.IntVal(1), z3.IntVal(0))
                 )
-            return None
+            if not isinstance(idx_arg.typ, IntType):
+                if record_checks:
+                    _record_type_error(
+                        ctx,
+                        cur_path,
+                        loc,
+                        f"TypeError: list.pop() index must be int in `{ast.unparse(node)}`",
+                        branch_path,
+                        env,
+                    )
+                return None
         if isinstance(cur.typ, EmptyListType):
             if record_checks:
                 ctx.record_obligation(
@@ -1031,7 +1043,8 @@ def _apply_list_mutation(
             )
             _store_mutated_receiver(env, cname, updated, was_optional)
             return ret
-        idx = args_sv[0].val
+        assert idx_arg is not None
+        idx = idx_arg.val
         if record_checks:
             oob = z3.Or(idx < -cur.length, idx >= cur.length)
             ctx.record_obligation(
@@ -1143,6 +1156,8 @@ def _apply_list_mutation(
                 )
             return None
         idx_sv, item = args_sv
+        if isinstance(idx_sv.typ, BoolType):
+            idx_sv = SymVal(typ=INT_T, val=z3.If(idx_sv.val, z3.IntVal(1), z3.IntVal(0)))
         if not isinstance(idx_sv.typ, IntType):
             if record_checks:
                 _record_type_error(
@@ -3905,6 +3920,12 @@ def encode_quantifier(
     if eval_r is None:
         return None
     r_svs, cur_path = eval_r
+    r_svs = [
+        SymVal(typ=INT_T, val=z3.If(sv.val, z3.IntVal(1), z3.IntVal(0)))
+        if isinstance(sv.typ, BoolType)
+        else sv
+        for sv in r_svs
+    ]
     if not all(isinstance(sv.typ, IntType) for sv in r_svs):
         if record_checks:
             _record_type_error(

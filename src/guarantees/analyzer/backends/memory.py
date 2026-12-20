@@ -4160,17 +4160,6 @@ def _find_unbounded_bigint_growth(
                 return hit
         return None
 
-    def _const_expr_bits(expr: ast.expr) -> int | None:
-        c = const_int(expr)
-        if c is not None:
-            return abs(c).bit_length()
-        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.LShift):
-            lc = const_int(expr.left)
-            rc = const_int(expr.right)
-            if lc is not None and rc is not None and rc >= 0:
-                return 0 if lc == 0 else abs(lc).bit_length() + rc
-        return None
-
     def _collected_assigned_names(seq: Sequence[ast.stmt]) -> set[str]:
         out: set[str] = set()
         for sub in iter_body_nodes(seq):
@@ -4605,6 +4594,37 @@ def _find_unbounded_bigint_growth(
     return _walk_stmts(stmts, path_cond, {})
 
 
+def _const_expr_bits(expr: ast.expr) -> int | None:
+    """Return the bit-length of a constant integer or constant non-negative shift expression."""
+    c = const_int(expr)
+    if c is not None:
+        return abs(c).bit_length()
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.LShift):
+        lc = const_int(expr.left)
+        rc = const_int(expr.right)
+        if lc is not None and rc is not None and rc >= 0:
+            return 0 if lc == 0 else abs(lc).bit_length() + rc
+    return None
+
+
+def _is_rec_mul_bounded(
+    depth_const: int | None, base_bits: int | None, step_bits: int | None
+) -> bool:
+    if depth_const is None or base_bits is None or step_bits is None:
+        return False
+    return base_bits + depth_const * step_bits <= 60
+
+
+def _is_rec_square_bounded(depth_const: int | None, base_bits: int | None) -> bool:
+    if depth_const is None or base_bits is None:
+        return False
+    if base_bits == 0:
+        return True
+    if depth_const > 6:
+        return False
+    return base_bits * (2 ** depth_const) <= 60
+
+
 def _find_recursive_bigint_growth(
     *,
     fn: ParsedFunction,
@@ -4616,13 +4636,26 @@ def _find_recursive_bigint_growth(
 ) -> Hint | None:
     """Detect multiplicative/doubling integer growth across recursive returns or arguments."""
     del mod
-    if depth_const is not None and depth_const <= 3:
+    if depth_const == 0:
         return None
     ret_t = flatten_optional_type(parse_type_annotation(fn.node.returns))
     is_float_ret = isinstance(ret_t, FloatType)
 
     def _rec_count(e: ast.AST) -> int:
         return sum(1 for n in ast.walk(e) if isinstance(n, ast.Call) and id(n) in rec_call_ids)
+
+    base_bits: int | None = 0
+    has_base_return = False
+    for node in iter_body_nodes(fn.node.body):
+        if isinstance(node, ast.Return) and node.value is not None and _rec_count(node.value) == 0:
+            has_base_return = True
+            rb = _const_expr_bits(node.value)
+            if rb is None:
+                base_bits = None
+                break
+            base_bits = max(base_bits, rb)
+    if not has_base_return:
+        base_bits = None
 
     # 1. Check recursive return expressions (`return n * f(n - 1)`, `return 2 * f(n - 1)`, `return f(n-1) + f(n-2)`).
     if not is_float_ret:
@@ -4633,12 +4666,39 @@ def _find_recursive_bigint_growth(
                         continue
                     if isinstance(sub, ast.BinOp) and isinstance(sub.op, (ast.Mult, ast.LShift, ast.Pow)):
                         if _rec_count(sub) >= 1:
+                            if isinstance(sub.op, ast.Pow):
+                                ec = const_int(sub.right)
+                                if ec in (0, 1):
+                                    continue
+                                return _bigint_hint(
+                                    fn,
+                                    node,
+                                    f"Exponential integer power in recursive return `{ast.unparse(node.value)}`",
+                                    mem,
+                                )
                             lc = const_int(sub.left)
                             rc = const_int(sub.right)
                             if isinstance(sub.op, ast.Mult) and (lc in (-1, 0, 1) or rc in (-1, 0, 1)):
                                 continue
                             is_sq = _rec_count(sub.left) >= 1 and _rec_count(sub.right) >= 1
-                            if is_sq or depth_const is None or depth_const > 16:
+                            if is_sq:
+                                if not _is_rec_square_bounded(depth_const, base_bits):
+                                    return _bigint_hint(
+                                        fn,
+                                        node,
+                                        f"Multiplicative integer growth in recursive return `{ast.unparse(node.value)}`",
+                                        mem,
+                                    )
+                                continue
+                            if isinstance(sub.op, ast.Mult):
+                                non_rec = sub.left if _rec_count(sub.left) == 0 else sub.right
+                                step_bits = _const_expr_bits(non_rec)
+                            else:
+                                sc = const_int(sub.right)
+                                if sc == 0:
+                                    continue
+                                step_bits = sc if (sc is not None and sc > 0) else None
+                            if not _is_rec_mul_bounded(depth_const, base_bits, step_bits):
                                 return _bigint_hint(
                                     fn,
                                     node,
@@ -4647,7 +4707,11 @@ def _find_recursive_bigint_growth(
                                 )
                     elif isinstance(sub, ast.BinOp) and isinstance(sub.op, ast.Add):
                         if _rec_count(sub.left) >= 1 and _rec_count(sub.right) >= 1:
-                            if depth_const is None or depth_const > 16:
+                            if (
+                                depth_const is None
+                                or base_bits is None
+                                or base_bits + depth_const > 60
+                            ):
                                 return _bigint_hint(
                                     fn,
                                     node,
@@ -4656,6 +4720,7 @@ def _find_recursive_bigint_growth(
                                 )
 
     # 2. Check recursive accumulator arguments (`f(n - 1, acc * 2)`, `f(n - 1, acc + acc)`).
+    # Caller input bit-width for accumulator parameters is unknown, so fail closed on growth.
     int_params = {
         a.arg
         for a in explicit_param_nodes(fn)
@@ -4673,27 +4738,34 @@ def _find_recursive_bigint_growth(
                 continue
             if isinstance(aexpr, ast.BinOp) and isinstance(aexpr.op, (ast.Mult, ast.LShift, ast.Pow)):
                 if pname in load_names(aexpr):
+                    if isinstance(aexpr.op, ast.Pow):
+                        ec = const_int(aexpr.right)
+                        if ec in (0, 1):
+                            continue
+                        return _bigint_hint(
+                            fn,
+                            cnode,
+                            f"Exponential growth of parameter `{pname}` in recursive call `{ast.unparse(cnode)}`",
+                            mem,
+                        )
                     lc = const_int(aexpr.left)
                     rc = const_int(aexpr.right)
                     if isinstance(aexpr.op, ast.Mult) and (lc in (-1, 0, 1) or rc in (-1, 0, 1)):
                         continue
-                    is_sq = isinstance(aexpr.op, ast.Pow) or (
-                        pname in load_names(aexpr.left) and pname in load_names(aexpr.right)
+                    if isinstance(aexpr.op, ast.LShift) and rc == 0:
+                        continue
+                    return _bigint_hint(
+                        fn,
+                        cnode,
+                        f"Multiplicative growth of parameter `{pname}` in recursive call `{ast.unparse(cnode)}`",
+                        mem,
                     )
-                    if is_sq or depth_const is None or depth_const > 16:
-                        return _bigint_hint(
-                            fn,
-                            cnode,
-                            f"Multiplicative growth of parameter `{pname}` in recursive call `{ast.unparse(cnode)}`",
-                            mem,
-                        )
             elif isinstance(aexpr, ast.BinOp) and isinstance(aexpr.op, ast.Add):
                 if pname in load_names(aexpr.left) and pname in load_names(aexpr.right):
-                    if depth_const is None or depth_const > 16:
-                        return _bigint_hint(
-                            fn,
-                            cnode,
-                            f"Doubling of parameter `{pname}` in recursive call `{ast.unparse(cnode)}`",
-                            mem,
-                        )
+                    return _bigint_hint(
+                        fn,
+                        cnode,
+                        f"Doubling of parameter `{pname}` in recursive call `{ast.unparse(cnode)}`",
+                        mem,
+                    )
     return None

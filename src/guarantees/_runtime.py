@@ -247,6 +247,35 @@ def _validate_stacked_returns_bounds(specs: tuple[GuaranteeSpec, ...]) -> None:
                 )
 
 
+_RESERVED_ENSURES_PARAM = "result"
+_RESERVED_ENSURES_PARAM_KINDS = (
+    inspect.Parameter.POSITIONAL_ONLY,
+    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+    inspect.Parameter.KEYWORD_ONLY,
+)
+
+
+def _validate_ensures_signature(sig: inspect.Signature) -> None:
+    param = sig.parameters.get(_RESERVED_ENSURES_PARAM)
+    if param is not None and param.kind in _RESERVED_ENSURES_PARAM_KINDS:
+        raise InvalidSpecError(
+            "@ensures cannot decorate a function with a parameter named 'result' "
+            "because 'result' is reserved for the return value."
+        )
+
+
+def validate_ensures_target(fn: Any) -> None:
+    """Reject ``@ensures`` on callables declaring a parameter named ``result``."""
+    target = fn.__func__ if isinstance(fn, (staticmethod, classmethod)) else fn
+    if isinstance(target, type) or not callable(target):
+        return
+    try:
+        sig = inspect.signature(target)
+    except (TypeError, ValueError):
+        return
+    _validate_ensures_signature(sig)
+
+
 def validate_runtime_type_spec(expected: Any) -> None:
     """Eagerly validate a ``@returns(type=...)`` runtime annotation."""
     if expected is UNSET or expected is None or expected is Any or expected is type(None):
@@ -535,6 +564,10 @@ def _build_wrapper(
     active_specs: tuple[GuaranteeSpec, ...],
 ) -> Callable[..., Any]:
     sig = inspect.signature(orig)
+    if any(
+        isinstance(s, PredicateSpec) and s.kind is GuaranteeKind.ENSURES for s in all_specs
+    ):
+        _validate_ensures_signature(sig)
     qualname = getattr(orig, "__qualname__", safe_repr(orig))
     redacted = frozenset(
         name
