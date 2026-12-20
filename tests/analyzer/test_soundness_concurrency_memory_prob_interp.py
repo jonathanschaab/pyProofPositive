@@ -97,7 +97,8 @@ def check_abs(p: float) -> float:
 @percentile_complexity(0.90, O("1"))
 def check_range(p: float, n: int) -> int:
     if p < 0.5:
-        return len(range(n))
+        _ = range(n)
+        return 0
     return 0
 """
     report = analyze_source(src)

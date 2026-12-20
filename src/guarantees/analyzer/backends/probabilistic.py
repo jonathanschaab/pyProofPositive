@@ -74,8 +74,11 @@ from guarantees.analyzer.static_types import (
     SetType,
     StaticType,
     StrType,
+    TopType,
     TupleType,
     UnknownType,
+    annotation_scope_id,
+    parse_type_annotation,
 )
 from guarantees.analyzer.stubs import StubRegistry
 from guarantees.complexity import BigO, Term
@@ -468,20 +471,22 @@ def _is_dist_zero_constant(dist: Distribution) -> bool:
 
 _NUMERIC_TYPES = (IntType, FloatType, BoolType)
 _INT_LIKE_TYPES = (IntType, BoolType)
-_SIZED_TYPES = (
+_CONCRETE_SIZED_TYPES = (
     ListType,
     EmptyListType,
     TupleType,
-    DictType,
-    EmptyDictType,
-    SetType,
-    FrozenSetType,
     StrType,
     BytesType,
+    SetType,
+    FrozenSetType,
+    DictType,
+    EmptyDictType,
+)
+_ITERABLE_TYPES = (
+    *_CONCRETE_SIZED_TYPES,
     SequenceType,
     MappingType,
 )
-_ITERABLE_TYPES = _SIZED_TYPES
 _DICT_LIKE_TYPES = (DictType, EmptyDictType, MappingType)
 def _is_total_range_call(
     call: ast.Call,
@@ -628,21 +633,43 @@ def _is_small_nonneg_int(expr: ast.expr, *, limit: int = 60) -> bool:
     return type(val) is int and 0 <= val <= limit
 
 
+def _contains_top_or_unknown(typ: StaticType) -> bool:
+    if isinstance(typ, (TopType, UnknownType)):
+        return True
+    if isinstance(typ, OptionalType):
+        return _contains_top_or_unknown(typ.inner)
+    if isinstance(typ, (ListType, SequenceType, SetType, FrozenSetType)):
+        return _contains_top_or_unknown(typ.elem)
+    if isinstance(typ, (DictType, MappingType)):
+        return _contains_top_or_unknown(typ.key) or _contains_top_or_unknown(typ.val)
+    if isinstance(typ, TupleType):
+        return any(_contains_top_or_unknown(e) for e in typ.elems)
+    return False
+
+
+# Design boundary: Tier 1a (`_try_exact_uniform_interval`) is an exact fast-path
+# optimization whose fail-closed fallback (Tier 2 / SPRT) is always sound.
+# Keep `_is_total_call` and `_stmts_may_raise_at_runtime` as a closed minimal
+# core over provably total primitives rather than approximating CPython's full
+# dynamic semantics.
 def _is_total_call(
     call: ast.Call,
     mod: ParsedModule,
     fn_sid: int,
     callgraph: CallGraph,
-    stubs: StubRegistry,
     cfg: SSACFG,
     local_types: Mapping[str, StaticType],
 ) -> bool:
     if mod.scope is None or fn_sid not in mod.scope.scopes:
         return False
+    has_starred = any(isinstance(a, ast.Starred) for a in call.args)
     ref = mod.scope.resolve_call(call.func, fn_sid)
-    if not ref.is_shadowed_builtin and ref.canonical is not None:
+    if (
+        not ref.is_shadowed_builtin
+        and ref.canonical is not None
+        and ref.canonical.startswith("builtins.")
+    ):
         short = ref.canonical.removeprefix("builtins.")
-        has_starred = any(isinstance(a, ast.Starred) for a in call.args)
         if short == "bool":
             return len(call.args) <= 1 and not call.keywords and not has_starred
         if short == "abs":
@@ -657,9 +684,10 @@ def _is_total_call(
         if short == "len":
             if len(call.args) != 1 or call.keywords or has_starred:
                 return False
+            # Reject SequenceType and range(...) calls: len(range(10**30)) raises OverflowError.
             return isinstance(
                 _infer_expr_type_flow(call.args[0], mod, fn_sid, cfg, local_types),
-                _SIZED_TYPES,
+                _CONCRETE_SIZED_TYPES,
             )
         if short in ("min", "max"):
             if call.keywords or has_starred or len(call.args) < 2:
@@ -679,7 +707,7 @@ def _is_total_call(
                     call.args[0], call.args[1], start_t, mod, fn_sid, cfg, local_types
                 )
             return False
-        if short in ("list", "tuple", "set"):
+        if short in ("list", "tuple"):
             if has_starred or call.keywords:
                 return False
             if len(call.args) == 0:
@@ -692,6 +720,29 @@ def _is_total_call(
                     _infer_expr_type_flow(arg0, mod, fn_sid, cfg, local_types),
                     _ITERABLE_TYPES,
                 )
+            return False
+        if short == "set":
+            if has_starred or call.keywords:
+                return False
+            if len(call.args) == 0:
+                return True
+            if len(call.args) == 1:
+                arg0 = call.args[0]
+                if isinstance(arg0, ast.Call):
+                    return _is_total_range_call(arg0, mod, fn_sid, cfg, local_types)
+                arg_t = _infer_expr_type_flow(arg0, mod, fn_sid, cfg, local_types)
+                if isinstance(
+                    arg_t,
+                    (EmptyListType, StrType, BytesType, EmptyDictType, SetType, FrozenSetType),
+                ):
+                    return True
+                if isinstance(arg_t, (ListType, SequenceType)):
+                    return _is_provably_hashable_type(arg_t.elem)
+                if isinstance(arg_t, TupleType):
+                    return all(_is_provably_hashable_type(e) for e in arg_t.elems)
+                if isinstance(arg_t, DictType):
+                    return _is_provably_hashable_type(arg_t.key)
+                return False
             return False
         if short == "dict":
             if has_starred or call.keywords:
@@ -723,6 +774,8 @@ def _is_total_call(
         return False
 
     # Workspace callee or stub with unconditional @no_raise.
+    if call.keywords or has_starred:
+        return False
     ckey: str | None = None
     if ref.local_func_node_id is not None:
         local_fn = mod.functions_by_id.get(ref.local_func_node_id)
@@ -734,14 +787,47 @@ def _is_total_call(
         elif ref.canonical in callgraph.functions:
             ckey = ref.canonical
     if ckey is not None and ckey in callgraph.functions:
-        callee_fn, _ = callgraph.functions[ckey]
+        callee_fn, callee_mod = callgraph.functions[ckey]
         nr = callee_fn.get_guarantees(GuaranteeKind.NO_RAISE)
-        return bool(nr and all(g.allowed_exceptions == () for g in nr))
-    if ref.canonical is not None:
-        stub = stubs.lookup(ref.canonical)
-        if stub is not None:
-            nr = stub.get(GuaranteeKind.NO_RAISE)
-            return bool(nr and all(g.allowed_exceptions == () for g in nr))
+        if not (nr and all(g.allowed_exceptions == () for g in nr)):
+            return False
+        if callee_fn.has_implicit_receiver():
+            return False
+        if callee_fn.get_guarantees(GuaranteeKind.REQUIRES):
+            return False
+        c_args = callee_fn.node.args
+        if c_args.vararg is not None or c_args.kwarg is not None:
+            return False
+        if not all(d is not None for d in c_args.kw_defaults):
+            return False
+        pos_params = [*c_args.posonlyargs, *c_args.args]
+        min_pos = len(pos_params) - len(c_args.defaults)
+        if not (min_pos <= len(call.args) <= len(pos_params)):
+            return False
+        if callee_mod.scope is None or id(callee_fn.node) not in callee_mod.scope.scopes:
+            return False
+        callee_sid = annotation_scope_id(callee_fn.node, callee_mod.scope)
+        if callee_sid is None:
+            return False
+        for param, arg_expr in zip(pos_params, call.args):
+            if param.annotation is None:
+                return False
+            param_t = parse_type_annotation(
+                param.annotation, scope=callee_mod.scope, scope_id=callee_sid
+            )
+            if param_t is None or _contains_top_or_unknown(param_t):
+                return False
+            arg_t = _infer_expr_type_flow(arg_expr, mod, fn_sid, cfg, local_types)
+            if arg_t is None:
+                return False
+            if not (
+                arg_t == param_t
+                or (isinstance(arg_t, BoolType) and isinstance(param_t, IntType))
+            ):
+                return False
+        return True
+    # External stub calls fall back to Tier 2 because StubEntry does not carry a
+    # ModuleScope for strict parameter-type verification against imports/shadowing.
     return False
 
 
@@ -990,12 +1076,15 @@ def _collect_assign_stmts(nodes: Sequence[ast.stmt]) -> list[ast.Assign | ast.An
     return out
 
 
+# Design boundary: Tier 1a (`_try_exact_uniform_interval`) is an exact fast-path
+# optimization whose fail-closed fallback (Tier 2 / SPRT) is always sound.
+# Keep `_stmts_may_raise_at_runtime` as a closed minimal core over provably total
+# primitives rather than approximating CPython's full dynamic semantics.
 def _stmts_may_raise_at_runtime(
     stmts: Sequence[ast.stmt],
     mod: ParsedModule,
     fn_sid: int,
     callgraph: CallGraph,
-    stubs: StubRegistry,
     cfg: SSACFG,
 ) -> bool:
     def _name_is_bound(name: str, ltypes: dict[str, StaticType], bound: set[str]) -> bool:
@@ -1124,7 +1213,7 @@ def _stmts_may_raise_at_runtime(
                     return True
             return False
         if isinstance(node, ast.Call):
-            if not _is_total_call(node, mod, fn_sid, callgraph, stubs, cfg, ltypes):
+            if not _is_total_call(node, mod, fn_sid, callgraph, cfg, ltypes):
                 return True
             if not isinstance(node.func, ast.Name):
                 return True
@@ -1136,34 +1225,40 @@ def _stmts_may_raise_at_runtime(
                     return True
             return False
         if isinstance(node, ast.NamedExpr):
-            if not isinstance(node.target, ast.Name):
-                return True
-            if _expr_may_raise(node.value, ltypes, bound):
-                return True
-            bound.add(node.target.id)
-            ltypes.pop(node.target.id, None)
-            return False
+            # Reject walrus expressions so short-circuiting cannot corrupt `bound`.
+            return True
         if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp)):
             comp_ltypes = dict(ltypes)
             comp_bound = set(bound)
             for gen in node.generators:
                 if gen.is_async:
                     return True
+                if not isinstance(gen.target, ast.Name):
+                    return True
                 if _expr_may_raise(gen.iter, comp_ltypes, comp_bound):
                     return True
                 is_range_gen = (
                     isinstance(gen.iter, ast.Call)
                     and _is_total_range_call(gen.iter, mod, fn_sid, cfg, comp_ltypes)
-                    and isinstance(gen.target, ast.Name)
                 )
-                if is_range_gen and isinstance(gen.target, ast.Name):
+                if is_range_gen:
                     comp_bound.add(gen.target.id)
                     comp_ltypes[gen.target.id] = INT_T
                 else:
-                    for sub in ast.walk(gen.target):
-                        if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
-                            comp_bound.add(sub.id)
-                            comp_ltypes.pop(sub.id, None)
+                    iter_t = _infer_expr_type_flow(gen.iter, mod, fn_sid, cfg, comp_ltypes)
+                    if not isinstance(iter_t, _ITERABLE_TYPES):
+                        return True
+                    comp_bound.add(gen.target.id)
+                    if isinstance(iter_t, (ListType, SetType, FrozenSetType, SequenceType)):
+                        comp_ltypes[gen.target.id] = iter_t.elem
+                    elif isinstance(iter_t, StrType):
+                        comp_ltypes[gen.target.id] = STR_T
+                    elif isinstance(iter_t, BytesType):
+                        comp_ltypes[gen.target.id] = INT_T
+                    elif isinstance(iter_t, DictType):
+                        comp_ltypes[gen.target.id] = iter_t.key
+                    else:
+                        comp_ltypes.pop(gen.target.id, None)
                 for if_e in gen.ifs:
                     if _expr_may_raise(if_e, comp_ltypes, comp_bound):
                         return True
@@ -1420,9 +1515,9 @@ def _try_exact_uniform_interval(
 
     fn_sid = id(fn.node)
     if (
-        _stmts_may_raise_at_runtime([ast.Expr(value=if_stmt.test)], mod, fn_sid, callgraph, stubs, active_cfg)
-        or _stmts_may_raise_at_runtime(t_stmts, mod, fn_sid, callgraph, stubs, active_cfg)
-        or _stmts_may_raise_at_runtime(f_stmts, mod, fn_sid, callgraph, stubs, active_cfg)
+        _stmts_may_raise_at_runtime([ast.Expr(value=if_stmt.test)], mod, fn_sid, callgraph, active_cfg)
+        or _stmts_may_raise_at_runtime(t_stmts, mod, fn_sid, callgraph, active_cfg)
+        or _stmts_may_raise_at_runtime(f_stmts, mod, fn_sid, callgraph, active_cfg)
     ):
         return None
 

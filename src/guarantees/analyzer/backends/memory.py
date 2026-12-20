@@ -9,7 +9,6 @@ from typing import Any, NamedTuple
 
 from guarantees.analyzer.backends._smt_try_loop import safe_solver_check
 from guarantees.analyzer.backends.complexity import (
-    _IMMUTABLE_SEQ_KINDS,
     _NUMERIC_KINDS,
     _SEQ_KINDS,
     _alias_peers,
@@ -69,6 +68,9 @@ from guarantees.analyzer.cost_model import (
     DEFAULT_MEMORY_MODEL,
     Arg0ResolutionStatus,
     MemoryModel,
+    ResourceOpKind,
+    classify_resource_augassign,
+    classify_resource_binop,
     lookup_primitive_cost_spec,
     resolve_primitive_arg0,
 )
@@ -1780,146 +1782,115 @@ def _stmts_alloc_impl(
                     _kind_from_static_type(cur.env[nm].typ) if nm in cur.env else None
                 )
                 rk = _infer_kind(stmt.value, cur, mod, fn_sid, callgraph=callgraph, stubs=stubs)
-                if isinstance(stmt.op, ast.Add):
-                    if lk in _NUMERIC_KINDS and rk in _NUMERIC_KINDS:
-                        synth = ast.BinOp(
-                            left=ast.Name(id=nm, ctx=ast.Load()), op=stmt.op, right=stmt.value
-                        )
-                        _update_binding(stmt.target, synth)
-                        if lk == "float" or rk == "float":
-                            cur.types[nm] = "float"
-                            cur.static_types[nm] = FLOAT_T
-                        else:
-                            cur.types[nm] = "int"
-                            cur.static_types[nm] = INT_T
-                    elif lk in _IMMUTABLE_SEQ_KINDS and rk in _SEQ_KINDS:
-                        ll = _var_len_z3(nm, cur)
-                        rl = _expr_result_len_z3(stmt.value, cur, _eff_pc(), ctx, mod, fn_sid)
-                        if ll is None or rl is None:
-                            hints.append(
-                                Hint(
-                                    code=ReasonCode.MEMORY_UNPROVEN,
-                                    message=f"Cannot bound `{nm} += ...` allocation on line {stmt.lineno}.",
-                                    location=SourceLocation.from_node(fn.filename, stmt),
-                                    suggestion="Ensure both concatenated sequences have statically known lengths.",
-                                )
-                            )
-                            return None
-                        unit = _seq_alloc_unit(lk, mem)
-                        new_len = ll + rl
-                        alloc_u = z3.IntVal(unit.up_hdr) + new_len * unit.up_item
-                        alloc_l = (
-                            rl * unit.lo_item
-                            if lk == "sequence"
-                            else z3.IntVal(unit.lo_hdr) + new_len * unit.lo_item
-                        )
-                        _add_alloc(alloc_u, alloc_l)
-                        cur.lengths[nm] = new_len
-                        cur.env.pop(nm, None)
-                        if lk == "list":
-                            cur.fresh_containers.discard(nm)
-                    elif lk in ("list", "bytearray"):
-                        rl = _iter_len_z3(stmt.value, cur, _eff_pc(), ctx, mod, fn_sid)
-                        if rl is None:
-                            hints.append(
-                                Hint(
-                                    code=ReasonCode.MEMORY_UNPROVEN,
-                                    message=f"Cannot bound `{nm} += ...` extension on line {stmt.lineno}.",
-                                    location=SourceLocation.from_node(fn.filename, stmt),
-                                    suggestion="Extend lists only with statically sized iterables.",
-                                )
-                            )
-                            return None
-                        item_b = 1 if lk == "bytearray" else mem.list_append_slot_bytes
-                        is_fresh = nm in cur.fresh_containers
-                        lo_item = 1 if lk == "bytearray" else (mem.list_slot_bytes if is_fresh else 0)
-                        _add_alloc(rl * item_b + mem.list_append_overhead_bytes, rl * lo_item)
-                        ll = _var_len_z3(nm, cur)
-                        if ll is not None:
-                            cur.lengths[nm] = ll + rl
-                        else:
-                            cur.lengths.pop(nm, None)
-                        cur.env.pop(nm, None)
-                        _invalidate_mem_aliases(cur, nm, _alias_map(cur), include_self=False)
-                    else:
-                        hints.append(
-                            Hint(
-                                code=ReasonCode.MEMORY_UNPROVEN,
-                                message=(
-                                    f"Cannot bound `{nm} += ...` allocation on line {stmt.lineno} "
-                                    f"with operand types `{lk or 'unknown'}` and `{rk or 'unknown'}`."
-                                ),
-                                location=SourceLocation.from_node(fn.filename, stmt),
-                                suggestion="Annotate operands as numeric scalars (`int`/`float`/`bool`) or sized sequences.",
-                            )
-                        )
-                        return None
-                elif isinstance(stmt.op, ast.Mult):
-                    if lk in _NUMERIC_KINDS and rk in _NUMERIC_KINDS:
-                        synth = ast.BinOp(
-                            left=ast.Name(id=nm, ctx=ast.Load()), op=stmt.op, right=stmt.value
-                        )
-                        _update_binding(stmt.target, synth)
-                        if lk == "float" or rk == "float":
-                            cur.types[nm] = "float"
-                            cur.static_types[nm] = FLOAT_T
-                        else:
-                            cur.types[nm] = "int"
-                            cur.static_types[nm] = INT_T
-                    elif lk in _SEQ_KINDS and rk in ("int", "bool"):
-                        ll = _var_len_z3(nm, cur)
-                        rsv, r_err = encode_expr_checked(stmt.value, cur.env, ctx, _eff_pc())
-                        if ll is None or rsv is None or r_err or not isinstance(rsv.typ, IntType):
-                            hints.append(
-                                Hint(
-                                    code=ReasonCode.MEMORY_UNPROVEN,
-                                    message=f"Cannot bound `{nm} *= ...` sequence repetition on line {stmt.lineno}.",
-                                    location=SourceLocation.from_node(fn.filename, stmt),
-                                    suggestion="Ensure both the sequence and repeat count have statically known sizes.",
-                                )
-                            )
-                            return None
-                        unit = _seq_alloc_unit(lk, mem)
-                        new_len = _nonneg(rsv.val) * ll
-                        alloc_u = z3.IntVal(unit.up_hdr) + new_len * unit.up_item
-                        alloc_l = z3.IntVal(unit.lo_hdr) + new_len * unit.lo_item
-                        _add_alloc(alloc_u, alloc_l)
-                        cur.lengths[nm] = new_len
-                        cur.env.pop(nm, None)
-                        if lk == "list":
-                            cur.fresh_containers.discard(nm)
-                    else:
-                        hints.append(
-                            Hint(
-                                code=ReasonCode.MEMORY_UNPROVEN,
-                                message=(
-                                    f"Cannot bound `{nm} *= ...` allocation on line {stmt.lineno} "
-                                    f"with operand types `{lk or 'unknown'}` and `{rk or 'unknown'}`."
-                                ),
-                                location=SourceLocation.from_node(fn.filename, stmt),
-                                suggestion="Annotate operands as numeric scalars (`int`/`float`/`bool`) or a sized sequence and integer.",
-                            )
-                        )
-                        return None
-                elif isinstance(stmt.op, ast.BitOr):
-                    if lk in ("int", "bool") and rk in ("int", "bool"):
-                        synth = ast.BinOp(
-                            left=ast.Name(id=nm, ctx=ast.Load()), op=stmt.op, right=stmt.value
-                        )
-                        _update_binding(stmt.target, synth)
+                op_cls = classify_resource_augassign(stmt.op, lk, rk, is_name_target=True)
+                if op_cls.kind is ResourceOpKind.SCALAR_NUMERIC:
+                    synth = ast.BinOp(
+                        left=ast.Name(id=nm, ctx=ast.Load()), op=stmt.op, right=stmt.value
+                    )
+                    _update_binding(stmt.target, synth)
+                    if isinstance(stmt.op, ast.Div) or lk == "float" or rk == "float":
+                        cur.types[nm] = "float"
+                        cur.static_types[nm] = FLOAT_T
+                    elif not isinstance(stmt.op, ast.Pow):
                         cur.types[nm] = "int"
                         cur.static_types[nm] = INT_T
-                    elif (lk == "dict" and rk == "dict") or (
-                        lk == "set" and rk in ("set", "frozenset")
+                elif op_cls.kind is ResourceOpKind.SCALAR_INT_BITWISE:
+                    synth = ast.BinOp(
+                        left=ast.Name(id=nm, ctx=ast.Load()), op=stmt.op, right=stmt.value
+                    )
+                    _update_binding(stmt.target, synth)
+                    cur.types[nm] = "int"
+                    cur.static_types[nm] = INT_T
+                elif op_cls.kind is ResourceOpKind.SEQ_CONCAT:
+                    assert lk is not None
+                    ll = _var_len_z3(nm, cur)
+                    rl = _expr_result_len_z3(stmt.value, cur, _eff_pc(), ctx, mod, fn_sid)
+                    if ll is None or rl is None:
+                        hints.append(
+                            Hint(
+                                code=ReasonCode.MEMORY_UNPROVEN,
+                                message=f"Cannot bound `{nm} += ...` allocation on line {stmt.lineno}.",
+                                location=SourceLocation.from_node(fn.filename, stmt),
+                                suggestion="Ensure both concatenated sequences have statically known lengths.",
+                            )
+                        )
+                        return None
+                    unit = _seq_alloc_unit(lk, mem)
+                    new_len = ll + rl
+                    alloc_u = z3.IntVal(unit.up_hdr) + new_len * unit.up_item
+                    alloc_l = (
+                        rl * unit.lo_item
+                        if lk == "sequence"
+                        else z3.IntVal(unit.lo_hdr) + new_len * unit.lo_item
+                    )
+                    _add_alloc(alloc_u, alloc_l)
+                    cur.lengths[nm] = new_len
+                    cur.env.pop(nm, None)
+                    if lk == "list":
+                        cur.fresh_containers.discard(nm)
+                elif op_cls.kind is ResourceOpKind.SEQ_INPLACE_EXTEND:
+                    rl = _iter_len_z3(stmt.value, cur, _eff_pc(), ctx, mod, fn_sid)
+                    if rl is None:
+                        hints.append(
+                            Hint(
+                                code=ReasonCode.MEMORY_UNPROVEN,
+                                message=f"Cannot bound `{nm} += ...` extension on line {stmt.lineno}.",
+                                location=SourceLocation.from_node(fn.filename, stmt),
+                                suggestion="Extend lists only with statically sized iterables.",
+                            )
+                        )
+                        return None
+                    item_b = 1 if lk == "bytearray" else mem.list_append_slot_bytes
+                    is_fresh = nm in cur.fresh_containers
+                    lo_item = 1 if lk == "bytearray" else (mem.list_slot_bytes if is_fresh else 0)
+                    _add_alloc(rl * item_b + mem.list_append_overhead_bytes, rl * lo_item)
+                    ll = _var_len_z3(nm, cur)
+                    if ll is not None:
+                        cur.lengths[nm] = ll + rl
+                    else:
+                        cur.lengths.pop(nm, None)
+                    cur.env.pop(nm, None)
+                    _invalidate_mem_aliases(cur, nm, _alias_map(cur), include_self=False)
+                elif op_cls.kind is ResourceOpKind.SEQ_REPEAT:
+                    assert lk is not None
+                    ll = _var_len_z3(nm, cur)
+                    rsv, r_err = encode_expr_checked(stmt.value, cur.env, ctx, _eff_pc())
+                    if ll is None or rsv is None or r_err or not isinstance(rsv.typ, IntType):
+                        hints.append(
+                            Hint(
+                                code=ReasonCode.MEMORY_UNPROVEN,
+                                message=f"Cannot bound `{nm} *= ...` sequence repetition on line {stmt.lineno}.",
+                                location=SourceLocation.from_node(fn.filename, stmt),
+                                suggestion="Ensure both the sequence and repeat count have statically known sizes.",
+                            )
+                        )
+                        return None
+                    unit = _seq_alloc_unit(lk, mem)
+                    new_len = _nonneg(rsv.val) * ll
+                    alloc_u = z3.IntVal(unit.up_hdr) + new_len * unit.up_item
+                    alloc_l = z3.IntVal(unit.lo_hdr) + new_len * unit.lo_item
+                    _add_alloc(alloc_u, alloc_l)
+                    cur.lengths[nm] = new_len
+                    cur.env.pop(nm, None)
+                    if lk == "list":
+                        cur.fresh_containers.discard(nm)
+                elif op_cls.kind in (ResourceOpKind.DICT_MERGE, ResourceOpKind.SET_OP):
+                    if op_cls.kind is ResourceOpKind.DICT_MERGE or isinstance(
+                        stmt.op, (ast.BitOr, ast.BitXor)
                     ):
                         rl = _iter_len_z3(stmt.value, cur, _eff_pc(), ctx, mod, fn_sid)
                         if rl is None:
                             hints.append(
                                 Hint(
                                     code=ReasonCode.MEMORY_UNPROVEN,
-                                    message=f"Cannot bound `{nm} |= ...` allocation on line {stmt.lineno}.",
+                                    message=f"Cannot bound `{nm} {op_cls.op_symbol} ...` allocation on line {stmt.lineno}.",
                                     location=SourceLocation.from_node(fn.filename, stmt),
-                                    suggestion="Ensure both `dict`/`set` operands have statically known lengths.",
+                                    suggestion=(
+                                        "Ensure both `dict`/`set` operands have statically known lengths."
+                                        if op_cls.kind is ResourceOpKind.DICT_MERGE
+                                        or isinstance(stmt.op, ast.BitOr)
+                                        else "Ensure both set operands have statically known lengths."
+                                    ),
                                 )
                             )
                             return None
@@ -1930,211 +1901,54 @@ def _stmts_alloc_impl(
                             cur.lengths[nm] = ll + rl
                         else:
                             cur.lengths.pop(nm, None)
-                        cur.env.pop(nm, None)
-                        _invalidate_mem_aliases(cur, nm, _alias_map(cur), include_self=False)
-                    else:
-                        hints.append(
-                            Hint(
-                                code=ReasonCode.MEMORY_UNPROVEN,
-                                message=(
-                                    f"Cannot bound `{nm} |= ...` allocation on line {stmt.lineno} "
-                                    f"with operand types `{lk or 'unknown'}` and `{rk or 'unknown'}`."
-                                ),
-                                location=SourceLocation.from_node(fn.filename, stmt),
-                                suggestion="Annotate operands as `int`/`bool` or sized `dict`/`set` containers.",
-                            )
-                        )
-                        return None
-                elif isinstance(stmt.op, (ast.Sub, ast.BitAnd, ast.BitXor)):
-                    op_sym = (
-                        "-="
-                        if isinstance(stmt.op, ast.Sub)
-                        else ("&=" if isinstance(stmt.op, ast.BitAnd) else "^=")
-                    )
-                    is_scalar = (
-                        lk in _NUMERIC_KINDS and rk in _NUMERIC_KINDS
-                        if isinstance(stmt.op, ast.Sub)
-                        else lk in ("int", "bool") and rk in ("int", "bool")
-                    )
-                    if is_scalar:
-                        synth = ast.BinOp(
-                            left=ast.Name(id=nm, ctx=ast.Load()), op=stmt.op, right=stmt.value
-                        )
-                        _update_binding(stmt.target, synth)
-                        if isinstance(stmt.op, ast.Sub) and (lk == "float" or rk == "float"):
-                            cur.types[nm] = "float"
-                            cur.static_types[nm] = FLOAT_T
-                        else:
-                            cur.types[nm] = "int"
-                            cur.static_types[nm] = INT_T
-                    elif lk == "set" and rk in ("set", "frozenset"):
-                        if isinstance(stmt.op, ast.BitXor):
-                            rl = _iter_len_z3(stmt.value, cur, _eff_pc(), ctx, mod, fn_sid)
-                            if rl is None:
-                                hints.append(
-                                    Hint(
-                                        code=ReasonCode.MEMORY_UNPROVEN,
-                                        message=f"Cannot bound `{nm} ^= ...` allocation on line {stmt.lineno}.",
-                                        location=SourceLocation.from_node(fn.filename, stmt),
-                                        suggestion="Ensure both set operands have statically known lengths.",
-                                    )
-                                )
-                                return None
-                            _add_alloc(rl * mem.set_entry_bytes, zero)
-                            ll = _var_len_z3(nm, cur)
-                            if ll is not None:
-                                cur.lengths[nm] = ll + rl
-                            else:
-                                cur.lengths.pop(nm, None)
-                        cur.env.pop(nm, None)
+                    cur.env.pop(nm, None)
+                    if not isinstance(stmt.op, ast.BitOr):
                         cur.fresh_containers.discard(nm)
-                        _invalidate_mem_aliases(cur, nm, _alias_map(cur), include_self=False)
-                    else:
-                        hints.append(
-                            Hint(
-                                code=ReasonCode.MEMORY_UNPROVEN,
-                                message=(
-                                    f"Cannot bound `{nm} {op_sym} ...` allocation on line {stmt.lineno} "
-                                    f"with operand types `{lk or 'unknown'}` and `{rk or 'unknown'}`."
-                                ),
-                                location=SourceLocation.from_node(fn.filename, stmt),
-                                suggestion=(
-                                    "Annotate operands as numeric scalars or sized sets."
-                                    if isinstance(stmt.op, ast.Sub)
-                                    else "Annotate operands as `int`/`bool` or sized sets."
-                                ),
-                            )
-                        )
-                        return None
-                elif isinstance(stmt.op, (ast.Div, ast.FloorDiv, ast.Mod, ast.Pow)):
-                    if not (lk in _NUMERIC_KINDS and rk in _NUMERIC_KINDS):
-                        op_sym = {
-                            ast.Div: "/=",
-                            ast.FloorDiv: "//=",
-                            ast.Mod: "%=",
-                            ast.Pow: "**=",
-                        }[type(stmt.op)]
-                        hints.append(
-                            Hint(
-                                code=ReasonCode.MEMORY_UNPROVEN,
-                                message=(
-                                    f"Cannot bound `{nm} {op_sym} ...` allocation on line {stmt.lineno} "
-                                    f"with operand types `{lk or 'unknown'}` and `{rk or 'unknown'}`."
-                                ),
-                                location=SourceLocation.from_node(fn.filename, stmt),
-                                suggestion="Annotate operands as numeric scalars (`int`/`float`/`bool`).",
-                            )
-                        )
-                        return None
-                    synth = ast.BinOp(
-                        left=ast.Name(id=nm, ctx=ast.Load()), op=stmt.op, right=stmt.value
-                    )
-                    _update_binding(stmt.target, synth)
-                    if isinstance(stmt.op, ast.Div) or lk == "float" or rk == "float":
-                        cur.types[nm] = "float"
-                        cur.static_types[nm] = FLOAT_T
-                    elif isinstance(stmt.op, (ast.FloorDiv, ast.Mod)):
-                        cur.types[nm] = "int"
-                        cur.static_types[nm] = INT_T
-                elif isinstance(stmt.op, (ast.LShift, ast.RShift)):
-                    if not (lk in ("int", "bool") and rk in ("int", "bool")):
-                        op_sym = "<<=" if isinstance(stmt.op, ast.LShift) else ">>="
-                        hints.append(
-                            Hint(
-                                code=ReasonCode.MEMORY_UNPROVEN,
-                                message=(
-                                    f"Cannot bound `{nm} {op_sym} ...` allocation on line {stmt.lineno} "
-                                    f"with operand types `{lk or 'unknown'}` and `{rk or 'unknown'}`."
-                                ),
-                                location=SourceLocation.from_node(fn.filename, stmt),
-                                suggestion="Annotate operands as `int` or `bool`.",
-                            )
-                        )
-                        return None
-                    synth = ast.BinOp(
-                        left=ast.Name(id=nm, ctx=ast.Load()), op=stmt.op, right=stmt.value
-                    )
-                    _update_binding(stmt.target, synth)
-                    cur.types[nm] = "int"
-                    cur.static_types[nm] = INT_T
+                    _invalidate_mem_aliases(cur, nm, _alias_map(cur), include_self=False)
                 else:
+                    if op_cls.op_symbol == type(stmt.op).__name__:
+                        msg = (
+                            f"Cannot bound augmented operator `{op_cls.op_symbol}` "
+                            f"allocation in `{ast.unparse(stmt)}` on line {stmt.lineno}."
+                        )
+                    else:
+                        msg = (
+                            f"Cannot bound `{nm} {op_cls.op_symbol} ...` allocation on line {stmt.lineno} "
+                            f"with operand types `{lk or 'unknown'}` and `{rk or 'unknown'}`."
+                        )
                     hints.append(
                         Hint(
                             code=ReasonCode.MEMORY_UNPROVEN,
-                            message=(
-                                f"Cannot bound augmented operator `{type(stmt.op).__name__}` "
-                                f"allocation in `{ast.unparse(stmt)}` on line {stmt.lineno}."
-                            ),
+                            message=msg,
                             location=SourceLocation.from_node(fn.filename, stmt),
-                            suggestion="Use only supported numeric, bitwise, or sized container operators.",
+                            suggestion=op_cls.suggestion,
                         )
                     )
                     return None
             else:
-                if isinstance(
-                    stmt.op,
-                    (
-                        ast.Add,
-                        ast.Mult,
-                        ast.BitOr,
-                        ast.Sub,
-                        ast.BitAnd,
-                        ast.BitXor,
-                        ast.Div,
-                        ast.FloorDiv,
-                        ast.Mod,
-                        ast.Pow,
-                        ast.LShift,
-                        ast.RShift,
-                    ),
+                lk = _infer_kind(stmt.target, cur, mod, fn_sid, callgraph=callgraph, stubs=stubs)
+                rk = _infer_kind(stmt.value, cur, mod, fn_sid, callgraph=callgraph, stubs=stubs)
+                op_cls = classify_resource_augassign(stmt.op, lk, rk, is_name_target=False)
+                if op_cls.kind not in (
+                    ResourceOpKind.SCALAR_NUMERIC,
+                    ResourceOpKind.SCALAR_INT_BITWISE,
                 ):
-                    lk = _infer_kind(stmt.target, cur, mod, fn_sid, callgraph=callgraph, stubs=stubs)
-                    rk = _infer_kind(stmt.value, cur, mod, fn_sid, callgraph=callgraph, stubs=stubs)
-                    scalar_ok = (
-                        lk in _NUMERIC_KINDS and rk in _NUMERIC_KINDS
-                        if isinstance(
-                            stmt.op,
-                            (ast.Add, ast.Mult, ast.Sub, ast.Div, ast.FloorDiv, ast.Mod, ast.Pow),
+                    if op_cls.op_symbol == type(stmt.op).__name__:
+                        msg = (
+                            f"Cannot bound augmented operator `{op_cls.op_symbol}` "
+                            f"allocation in `{ast.unparse(stmt)}` on line {stmt.lineno}."
                         )
-                        else lk in ("int", "bool") and rk in ("int", "bool")
-                    )
-                    if not scalar_ok:
-                        op_sym = {
-                            ast.Add: "+=",
-                            ast.Mult: "*=",
-                            ast.BitOr: "|=",
-                            ast.Sub: "-=",
-                            ast.BitAnd: "&=",
-                            ast.BitXor: "^=",
-                            ast.Div: "/=",
-                            ast.FloorDiv: "//=",
-                            ast.Mod: "%=",
-                            ast.Pow: "**=",
-                            ast.LShift: "<<=",
-                            ast.RShift: ">>=",
-                        }[type(stmt.op)]
-                        hints.append(
-                            Hint(
-                                code=ReasonCode.MEMORY_UNPROVEN,
-                                message=(
-                                    f"Cannot bound `{ast.unparse(stmt.target)} {op_sym} ...` allocation on line {stmt.lineno} "
-                                    f"with operand types `{lk or 'unknown'}` and `{rk or 'unknown'}`."
-                                ),
-                                location=SourceLocation.from_node(fn.filename, stmt),
-                                suggestion="Restrict non-name augmented assignments to provably numeric scalar elements.",
-                            )
+                    else:
+                        msg = (
+                            f"Cannot bound `{ast.unparse(stmt.target)} {op_cls.op_symbol} ...` allocation on line {stmt.lineno} "
+                            f"with operand types `{lk or 'unknown'}` and `{rk or 'unknown'}`."
                         )
-                        return None
-                else:
                     hints.append(
                         Hint(
                             code=ReasonCode.MEMORY_UNPROVEN,
-                            message=(
-                                f"Cannot bound augmented operator `{type(stmt.op).__name__}` "
-                                f"allocation in `{ast.unparse(stmt)}` on line {stmt.lineno}."
-                            ),
+                            message=msg,
                             location=SourceLocation.from_node(fn.filename, stmt),
-                            suggestion="Restrict non-name augmented assignments to supported numeric scalar operators.",
+                            suggestion=op_cls.suggestion,
                         )
                     )
                     return None
@@ -3943,181 +3757,101 @@ def _expr_alloc_bytes(
         if isinstance(node, ast.BinOp):
             lk = _infer_kind(node.left, st, mod, sid, callgraph=callgraph, stubs=stubs)
             rk = _infer_kind(node.right, st, mod, sid, callgraph=callgraph, stubs=stubs)
-            if isinstance(node.op, ast.Mult):
-                if lk in _NUMERIC_KINDS and rk in _NUMERIC_KINDS:
-                    lb = _rec(node.left, st, pc, sid)
-                    rb = _rec(node.right, st, pc, sid)
-                    if lb is None or rb is None:
-                        return None
-                    return _AllocBound(lb.upper + rb.upper, lb.lower + rb.lower)
-                if (lk in _SEQ_KINDS and rk in ("int", "bool")) or (
-                    rk in _SEQ_KINDS and lk in ("int", "bool")
-                ):
-                    seq_node, rep_node, sk = (
-                        (node.left, node.right, lk)
-                        if lk in _SEQ_KINDS
-                        else (node.right, node.left, rk)
-                    )
-                    assert sk is not None
-                    rb = _rec(rep_node, st, pc, sid)
-                    if rb is None:
-                        return None
-                    # Avoid double-counting the small outer literal header of `[0] * n` while still billing its elements.
-                    if isinstance(seq_node, (ast.List, ast.Tuple)) and not any(
-                        isinstance(e, ast.Starred) for e in seq_node.elts
-                    ):
-                        su, sl = zero, zero
-                        for elt in seq_node.elts:
-                            eb = _rec(elt, st, pc, sid)
-                            if eb is None:
-                                return None
-                            su, sl = su + eb.upper, sl + eb.lower
-                        seq_len: Any = z3.IntVal(len(seq_node.elts))
-                    else:
-                        sb = _rec(seq_node, st, pc, sid)
-                        if sb is None:
-                            return None
-                        su, sl = sb.upper, sb.lower
-                        seq_len = _expr_result_len_z3(seq_node, st, pc, ctx, mod, sid)
-                    rep_v = _encode_int_z3(rep_node, st.env, ctx, pc)
-                    if seq_len is None or rep_v is None:
-                        _note(
-                            ReasonCode.MEMORY_UNPROVEN,
-                            f"Cannot bound sequence repetition `{ast.unparse(node)}` on line {node.lineno}.",
-                            node,
-                            "Use statically bounded lengths and integer repeat counts.",
-                        )
-                        return None
-                    unit = _seq_alloc_unit(sk, mem)
-                    rep_cnt = _nonneg(rep_v) * seq_len
-                    rep_u = z3.IntVal(unit.up_hdr) + rep_cnt * unit.up_item
-                    rep_l = z3.IntVal(unit.lo_hdr) + rep_cnt * unit.lo_item
-                    return _AllocBound(su + rb.upper + rep_u, sl + rb.lower + rep_l)
-                _note(
-                    ReasonCode.MEMORY_UNPROVEN,
-                    f"Cannot bound `*` allocation `{ast.unparse(node)}` on line {node.lineno} "
-                    f"with operand types `{lk or 'unknown'}` and `{rk or 'unknown'}`.",
-                    node,
-                    "Annotate operands as numeric scalars (`int`/`float`/`bool`) or a sized sequence and integer.",
+            op_cls = classify_resource_binop(node.op, lk, rk)
+            if op_cls.kind is ResourceOpKind.SEQ_REPEAT:
+                seq_node, rep_node, sk = (
+                    (node.left, node.right, lk) if lk in _SEQ_KINDS else (node.right, node.left, rk)
                 )
-                return None
+                assert sk is not None
+                rb = _rec(rep_node, st, pc, sid)
+                if rb is None:
+                    return None
+                # Avoid double-counting the small outer literal header of `[0] * n` while still billing its elements.
+                if isinstance(seq_node, (ast.List, ast.Tuple)) and not any(
+                    isinstance(e, ast.Starred) for e in seq_node.elts
+                ):
+                    su, sl = zero, zero
+                    for elt in seq_node.elts:
+                        eb = _rec(elt, st, pc, sid)
+                        if eb is None:
+                            return None
+                        su, sl = su + eb.upper, sl + eb.lower
+                    seq_len: Any = z3.IntVal(len(seq_node.elts))
+                else:
+                    sb = _rec(seq_node, st, pc, sid)
+                    if sb is None:
+                        return None
+                    su, sl = sb.upper, sb.lower
+                    seq_len = _expr_result_len_z3(seq_node, st, pc, ctx, mod, sid)
+                rep_v = _encode_int_z3(rep_node, st.env, ctx, pc)
+                if seq_len is None or rep_v is None:
+                    _note(
+                        ReasonCode.MEMORY_UNPROVEN,
+                        f"Cannot bound sequence repetition `{ast.unparse(node)}` on line {node.lineno}.",
+                        node,
+                        "Use statically bounded lengths and integer repeat counts.",
+                    )
+                    return None
+                unit = _seq_alloc_unit(sk, mem)
+                rep_cnt = _nonneg(rep_v) * seq_len
+                rep_u = z3.IntVal(unit.up_hdr) + rep_cnt * unit.up_item
+                rep_l = z3.IntVal(unit.lo_hdr) + rep_cnt * unit.lo_item
+                return _AllocBound(su + rb.upper + rep_u, sl + rb.lower + rep_l)
 
             lb = _rec(node.left, st, pc, sid)
             rb = _rec(node.right, st, pc, sid)
             if lb is None or rb is None:
                 return None
             tu, tl = lb.upper + rb.upper, lb.lower + rb.lower
-            if isinstance(node.op, ast.Add):
-                if lk in _NUMERIC_KINDS and rk in _NUMERIC_KINDS:
-                    return _AllocBound(tu, tl)
-                if lk in _SEQ_KINDS and rk in _SEQ_KINDS:
-                    sk = "sequence" if "sequence" in (lk, rk) else lk
-                    ll = _expr_result_len_z3(node.left, st, pc, ctx, mod, sid)
-                    rl = _expr_result_len_z3(node.right, st, pc, ctx, mod, sid)
-                    if ll is None or rl is None:
-                        _note(
-                            ReasonCode.MEMORY_UNPROVEN,
-                            f"Cannot bound sequence concatenation `{ast.unparse(node)}` on line {node.lineno}.",
-                            node,
-                            "Concatenate only sequences with statically known lengths.",
-                        )
-                        return None
-                    unit = _seq_alloc_unit(sk, mem)
-                    cat_u = z3.IntVal(unit.up_hdr) + (ll + rl) * unit.up_item
-                    cat_l = z3.IntVal(unit.lo_hdr) + (ll + rl) * unit.lo_item
-                    return _AllocBound(tu + cat_u, tl + cat_l)
-                _note(
-                    ReasonCode.MEMORY_UNPROVEN,
-                    f"Cannot bound `+` allocation `{ast.unparse(node)}` on line {node.lineno} "
-                    f"with operand types `{lk or 'unknown'}` and `{rk or 'unknown'}`.",
-                    node,
-                    "Annotate operands as numeric scalars (`int`/`float`/`bool`) or sized sequences.",
-                )
-                return None
-            if isinstance(node.op, (ast.BitOr, ast.BitAnd, ast.Sub, ast.BitXor)):
-                if isinstance(node.op, ast.Sub):
-                    is_scalar_op = lk in _NUMERIC_KINDS and rk in _NUMERIC_KINDS
-                    is_container_op = lk in ("set", "frozenset") and rk in ("set", "frozenset")
-                elif isinstance(node.op, ast.BitOr):
-                    is_scalar_op = lk in ("int", "bool") and rk in ("int", "bool")
-                    is_container_op = (lk == "dict" and rk == "dict") or (
-                        lk in ("set", "frozenset") and rk in ("set", "frozenset")
+            if op_cls.kind in (ResourceOpKind.SCALAR_NUMERIC, ResourceOpKind.SCALAR_INT_BITWISE):
+                return _AllocBound(tu, tl)
+            if op_cls.kind is ResourceOpKind.SEQ_CONCAT:
+                assert lk is not None
+                sk = "sequence" if "sequence" in (lk, rk) else lk
+                ll = _expr_result_len_z3(node.left, st, pc, ctx, mod, sid)
+                rl = _expr_result_len_z3(node.right, st, pc, ctx, mod, sid)
+                if ll is None or rl is None:
+                    _note(
+                        ReasonCode.MEMORY_UNPROVEN,
+                        f"Cannot bound sequence concatenation `{ast.unparse(node)}` on line {node.lineno}.",
+                        node,
+                        "Concatenate only sequences with statically known lengths.",
                     )
-                else:
-                    is_scalar_op = lk in ("int", "bool") and rk in ("int", "bool")
-                    is_container_op = lk in ("set", "frozenset") and rk in ("set", "frozenset")
-                if is_scalar_op:
-                    return _AllocBound(tu, tl)
-                if is_container_op:
-                    ll = _expr_result_len_z3(node.left, st, pc, ctx, mod, sid)
-                    rl = _expr_result_len_z3(node.right, st, pc, ctx, mod, sid)
-                    if ll is None or rl is None:
-                        _note(
-                            ReasonCode.MEMORY_UNPROVEN,
-                            f"Cannot bound container operation `{ast.unparse(node)}` on line {node.lineno}.",
-                            node,
-                            "Apply container binary operations only to containers with statically known lengths.",
-                        )
-                        return None
-                    if lk == "dict":
-                        base_up, _ = _dict_table_z3_bounds(ll + rl, mem, z3)
-                        if _is_compact_dict_expr(node.left, st, mod, sid):
-                            tu = tu + base_up
-                        else:
-                            retained = z3.Int(ctx.fresh_name(_DICT_RETAINED_CAP_NAME))
-                            ctx.axioms.append(retained >= 0)
-                            tu = tu + z3.If(ll <= 0, base_up, base_up + retained)
+                    return None
+                unit = _seq_alloc_unit(sk, mem)
+                cat_u = z3.IntVal(unit.up_hdr) + (ll + rl) * unit.up_item
+                cat_l = z3.IntVal(unit.lo_hdr) + (ll + rl) * unit.lo_item
+                return _AllocBound(tu + cat_u, tl + cat_l)
+            if op_cls.kind in (ResourceOpKind.DICT_MERGE, ResourceOpKind.SET_OP):
+                ll = _expr_result_len_z3(node.left, st, pc, ctx, mod, sid)
+                rl = _expr_result_len_z3(node.right, st, pc, ctx, mod, sid)
+                if ll is None or rl is None:
+                    _note(
+                        ReasonCode.MEMORY_UNPROVEN,
+                        f"Cannot bound container operation `{ast.unparse(node)}` on line {node.lineno}.",
+                        node,
+                        "Apply container binary operations only to containers with statically known lengths.",
+                    )
+                    return None
+                if op_cls.kind is ResourceOpKind.DICT_MERGE:
+                    base_up, _ = _dict_table_z3_bounds(ll + rl, mem, z3)
+                    if _is_compact_dict_expr(node.left, st, mod, sid):
+                        tu = tu + base_up
                     else:
-                        tu = tu + mem.set_header_bytes + (ll + rl) * mem.set_entry_bytes
-                    return _AllocBound(tu, tl)
-                op_sym = (
-                    "-"
-                    if isinstance(node.op, ast.Sub)
-                    else ("|" if isinstance(node.op, ast.BitOr) else ("&" if isinstance(node.op, ast.BitAnd) else "^"))
+                        retained = z3.Int(ctx.fresh_name(_DICT_RETAINED_CAP_NAME))
+                        ctx.axioms.append(retained >= 0)
+                        tu = tu + z3.If(ll <= 0, base_up, base_up + retained)
+                else:
+                    tu = tu + mem.set_header_bytes + (ll + rl) * mem.set_entry_bytes
+                return _AllocBound(tu, tl)
+            if op_cls.op_symbol == type(node.op).__name__:
+                msg = f"Cannot bound binary operator `{op_cls.op_symbol}` allocation in `{ast.unparse(node)}` on line {node.lineno}."
+            else:
+                msg = (
+                    f"Cannot bound `{op_cls.op_symbol}` allocation `{ast.unparse(node)}` on line {node.lineno} "
+                    f"with operand types `{lk or 'unknown'}` and `{rk or 'unknown'}`."
                 )
-                _note(
-                    ReasonCode.MEMORY_UNPROVEN,
-                    f"Cannot bound `{op_sym}` allocation `{ast.unparse(node)}` on line {node.lineno} "
-                    f"with operand types `{lk or 'unknown'}` and `{rk or 'unknown'}`.",
-                    node,
-                    "Annotate operands as numeric scalars or sized `set`/`frozenset`/`dict` containers.",
-                )
-                return None
-            if isinstance(node.op, (ast.Div, ast.FloorDiv, ast.Mod, ast.Pow)):
-                if lk in _NUMERIC_KINDS and rk in _NUMERIC_KINDS:
-                    return _AllocBound(tu, tl)
-                op_sym = {
-                    ast.Div: "/",
-                    ast.FloorDiv: "//",
-                    ast.Mod: "%",
-                    ast.Pow: "**",
-                }[type(node.op)]
-                _note(
-                    ReasonCode.MEMORY_UNPROVEN,
-                    f"Cannot bound `{op_sym}` allocation `{ast.unparse(node)}` on line {node.lineno} "
-                    f"with operand types `{lk or 'unknown'}` and `{rk or 'unknown'}`.",
-                    node,
-                    "Annotate operands as numeric scalars (`int`/`float`/`bool`).",
-                )
-                return None
-            if isinstance(node.op, (ast.LShift, ast.RShift)):
-                if lk in ("int", "bool") and rk in ("int", "bool"):
-                    return _AllocBound(tu, tl)
-                op_sym = "<<" if isinstance(node.op, ast.LShift) else ">>"
-                _note(
-                    ReasonCode.MEMORY_UNPROVEN,
-                    f"Cannot bound `{op_sym}` allocation `{ast.unparse(node)}` on line {node.lineno} "
-                    f"with operand types `{lk or 'unknown'}` and `{rk or 'unknown'}`.",
-                    node,
-                    "Annotate operands as `int` or `bool`.",
-                )
-                return None
-            _note(
-                ReasonCode.MEMORY_UNPROVEN,
-                f"Cannot bound binary operator `{type(node.op).__name__}` allocation in `{ast.unparse(node)}` on line {node.lineno}.",
-                node,
-                "Use only supported numeric, bitwise, or sized container operators.",
-            )
+            _note(ReasonCode.MEMORY_UNPROVEN, msg, node, op_cls.suggestion)
             return None
 
         if isinstance(node, ast.List):

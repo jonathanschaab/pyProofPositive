@@ -90,6 +90,228 @@ class MemoryModel:
 DEFAULT_MEMORY_MODEL = MemoryModel()
 
 
+# Single-source-of-truth operator classification table shared by the complexity
+# and memory backends. Both resource backends must classify every `ast.operator`
+# through `classify_resource_binop` / `classify_resource_augassign` so new or
+# edge operators never drift across `BinOp`/`AugAssign` handlers.
+RESOURCE_NUMERIC_KINDS: frozenset[str] = frozenset({"int", "float", "bool"})
+RESOURCE_INT_KINDS: frozenset[str] = frozenset({"int", "bool"})
+RESOURCE_IMMUTABLE_SEQ_KINDS: frozenset[str] = frozenset({"str", "bytes", "tuple", "sequence"})
+RESOURCE_SEQ_KINDS: frozenset[str] = RESOURCE_IMMUTABLE_SEQ_KINDS | frozenset({"list", "bytearray"})
+_RESOURCE_SET_KINDS: frozenset[str] = frozenset({"set", "frozenset"})
+
+
+class ResourceOpKind(Enum):
+    """Semantic resource-cost class of a Python binary or augmented operator."""
+
+    SCALAR_NUMERIC = "scalar_numeric"
+    SCALAR_INT_BITWISE = "scalar_int_bitwise"
+    SEQ_CONCAT = "seq_concat"
+    SEQ_INPLACE_EXTEND = "seq_inplace_extend"
+    SEQ_REPEAT = "seq_repeat"
+    DICT_MERGE = "dict_merge"
+    SET_OP = "set_op"
+    UNSUPPORTED = "unsupported"
+
+
+@dataclass(frozen=True, slots=True)
+class ResourceOpClassification:
+    """Typed classification result for a Python ``ast.operator``."""
+
+    kind: ResourceOpKind
+    op_symbol: str
+    suggestion: str
+
+
+@dataclass(frozen=True, slots=True)
+class _ResourceOpSpec:
+    binop_symbol: str
+    aug_symbol: str
+    binop_suggestion: str
+    aug_suggestion: str
+    scalar_kind: ResourceOpKind
+
+
+_RESOURCE_OP_SPECS: Mapping[type[ast.operator], _ResourceOpSpec] = MappingProxyType(
+    {
+        ast.Add: _ResourceOpSpec(
+            "+",
+            "+=",
+            "Annotate operands as numeric scalars (`int`/`float`/`bool`) or sized sequences.",
+            "Annotate operands as numeric scalars (`int`/`float`/`bool`) or sized sequences.",
+            ResourceOpKind.SCALAR_NUMERIC,
+        ),
+        ast.Sub: _ResourceOpSpec(
+            "-",
+            "-=",
+            "Annotate operands as numeric scalars (`int`/`float`/`bool`) or sized sets.",
+            "Annotate operands as numeric scalars or sized sets.",
+            ResourceOpKind.SCALAR_NUMERIC,
+        ),
+        ast.Mult: _ResourceOpSpec(
+            "*",
+            "*=",
+            "Annotate operands as numeric scalars (`int`/`float`/`bool`) or a sized sequence and integer.",
+            "Annotate operands as numeric scalars (`int`/`float`/`bool`) or a sized sequence and integer.",
+            ResourceOpKind.SCALAR_NUMERIC,
+        ),
+        ast.Div: _ResourceOpSpec(
+            "/",
+            "/=",
+            "Annotate operands as numeric scalars (`int`/`float`/`bool`).",
+            "Annotate operands as numeric scalars (`int`/`float`/`bool`).",
+            ResourceOpKind.SCALAR_NUMERIC,
+        ),
+        ast.FloorDiv: _ResourceOpSpec(
+            "//",
+            "//=",
+            "Annotate operands as numeric scalars (`int`/`float`/`bool`).",
+            "Annotate operands as numeric scalars (`int`/`float`/`bool`).",
+            ResourceOpKind.SCALAR_NUMERIC,
+        ),
+        ast.Mod: _ResourceOpSpec(
+            "%",
+            "%=",
+            "Annotate operands as numeric scalars (`int`/`float`/`bool`).",
+            "Annotate operands as numeric scalars (`int`/`float`/`bool`).",
+            ResourceOpKind.SCALAR_NUMERIC,
+        ),
+        ast.Pow: _ResourceOpSpec(
+            "**",
+            "**=",
+            "Annotate operands as numeric scalars (`int`/`float`/`bool`).",
+            "Annotate operands as numeric scalars (`int`/`float`/`bool`).",
+            ResourceOpKind.SCALAR_NUMERIC,
+        ),
+        ast.BitOr: _ResourceOpSpec(
+            "|",
+            "|=",
+            "Annotate operands as `int`/`bool` or sized `dict`/`set` containers.",
+            "Annotate operands as `int`/`bool` or sized `dict`/`set` containers.",
+            ResourceOpKind.SCALAR_INT_BITWISE,
+        ),
+        ast.BitAnd: _ResourceOpSpec(
+            "&",
+            "&=",
+            "Annotate operands as `int`/`bool` or sized sets.",
+            "Annotate operands as `int`/`bool` or sized sets.",
+            ResourceOpKind.SCALAR_INT_BITWISE,
+        ),
+        ast.BitXor: _ResourceOpSpec(
+            "^",
+            "^=",
+            "Annotate operands as `int`/`bool` or sized sets.",
+            "Annotate operands as `int`/`bool` or sized sets.",
+            ResourceOpKind.SCALAR_INT_BITWISE,
+        ),
+        ast.LShift: _ResourceOpSpec(
+            "<<",
+            "<<=",
+            "Annotate operands as `int` or `bool`.",
+            "Annotate operands as `int` or `bool`.",
+            ResourceOpKind.SCALAR_INT_BITWISE,
+        ),
+        ast.RShift: _ResourceOpSpec(
+            ">>",
+            ">>=",
+            "Annotate operands as `int` or `bool`.",
+            "Annotate operands as `int` or `bool`.",
+            ResourceOpKind.SCALAR_INT_BITWISE,
+        ),
+    }
+)
+
+_UNSUPPORTED_BINOP_SUGGESTION = "Use only supported numeric, bitwise, or sized container operators."
+_UNSUPPORTED_NON_NAME_AUG_SUGGESTION = (
+    "Restrict non-name augmented assignments to provably numeric scalar elements."
+)
+_UNSUPPORTED_NON_NAME_OP_SUGGESTION = (
+    "Restrict non-name augmented assignments to supported numeric scalar operators."
+)
+
+
+def _scalar_op_matches(scalar_kind: ResourceOpKind, lk: str | None, rk: str | None) -> bool:
+    if scalar_kind is ResourceOpKind.SCALAR_NUMERIC:
+        return lk in RESOURCE_NUMERIC_KINDS and rk in RESOURCE_NUMERIC_KINDS
+    return lk in RESOURCE_INT_KINDS and rk in RESOURCE_INT_KINDS
+
+
+def classify_resource_binop(
+    op: ast.operator, lk: str | None, rk: str | None
+) -> ResourceOpClassification:
+    """Classify a binary ``ast.operator`` for the complexity and memory backends."""
+    op_type = type(op)
+    spec = _RESOURCE_OP_SPECS.get(op_type)
+    if spec is None:
+        return ResourceOpClassification(
+            ResourceOpKind.UNSUPPORTED,
+            op_type.__name__,
+            _UNSUPPORTED_BINOP_SUGGESTION,
+        )
+    sym = spec.binop_symbol
+    sugg = spec.binop_suggestion
+    if _scalar_op_matches(spec.scalar_kind, lk, rk):
+        return ResourceOpClassification(spec.scalar_kind, sym, sugg)
+    if op_type is ast.Add:
+        if lk in RESOURCE_SEQ_KINDS and rk in RESOURCE_SEQ_KINDS:
+            return ResourceOpClassification(ResourceOpKind.SEQ_CONCAT, sym, sugg)
+    elif op_type is ast.Mult:
+        if (lk in RESOURCE_SEQ_KINDS and rk in RESOURCE_INT_KINDS) or (
+            rk in RESOURCE_SEQ_KINDS and lk in RESOURCE_INT_KINDS
+        ):
+            return ResourceOpClassification(ResourceOpKind.SEQ_REPEAT, sym, sugg)
+    elif op_type is ast.BitOr:
+        if lk == "dict" and rk == "dict":
+            return ResourceOpClassification(ResourceOpKind.DICT_MERGE, sym, sugg)
+        if lk in _RESOURCE_SET_KINDS and rk in _RESOURCE_SET_KINDS:
+            return ResourceOpClassification(ResourceOpKind.SET_OP, sym, sugg)
+    elif op_type in (ast.Sub, ast.BitAnd, ast.BitXor):
+        if lk in _RESOURCE_SET_KINDS and rk in _RESOURCE_SET_KINDS:
+            return ResourceOpClassification(ResourceOpKind.SET_OP, sym, sugg)
+    return ResourceOpClassification(ResourceOpKind.UNSUPPORTED, sym, sugg)
+
+
+def classify_resource_augassign(
+    op: ast.operator,
+    lk: str | None,
+    rk: str | None,
+    *,
+    is_name_target: bool = True,
+) -> ResourceOpClassification:
+    """Classify an augmented ``ast.operator`` for the complexity and memory backends."""
+    op_type = type(op)
+    spec = _RESOURCE_OP_SPECS.get(op_type)
+    if spec is None:
+        return ResourceOpClassification(
+            ResourceOpKind.UNSUPPORTED,
+            op_type.__name__,
+            _UNSUPPORTED_BINOP_SUGGESTION if is_name_target else _UNSUPPORTED_NON_NAME_OP_SUGGESTION,
+        )
+    sym = spec.aug_symbol
+    sugg = spec.aug_suggestion if is_name_target else _UNSUPPORTED_NON_NAME_AUG_SUGGESTION
+    if _scalar_op_matches(spec.scalar_kind, lk, rk):
+        return ResourceOpClassification(spec.scalar_kind, sym, sugg)
+    if not is_name_target:
+        return ResourceOpClassification(ResourceOpKind.UNSUPPORTED, sym, sugg)
+    if op_type is ast.Add:
+        if lk in RESOURCE_IMMUTABLE_SEQ_KINDS and rk in RESOURCE_SEQ_KINDS:
+            return ResourceOpClassification(ResourceOpKind.SEQ_CONCAT, sym, sugg)
+        if lk in ("list", "bytearray"):
+            return ResourceOpClassification(ResourceOpKind.SEQ_INPLACE_EXTEND, sym, sugg)
+    elif op_type is ast.Mult:
+        if lk in RESOURCE_SEQ_KINDS and rk in RESOURCE_INT_KINDS:
+            return ResourceOpClassification(ResourceOpKind.SEQ_REPEAT, sym, sugg)
+    elif op_type is ast.BitOr:
+        if lk == "dict" and rk == "dict":
+            return ResourceOpClassification(ResourceOpKind.DICT_MERGE, sym, sugg)
+        if lk == "set" and rk in _RESOURCE_SET_KINDS:
+            return ResourceOpClassification(ResourceOpKind.SET_OP, sym, sugg)
+    elif op_type in (ast.Sub, ast.BitAnd, ast.BitXor):
+        if lk == "set" and rk in _RESOURCE_SET_KINDS:
+            return ResourceOpClassification(ResourceOpKind.SET_OP, sym, sugg)
+    return ResourceOpClassification(ResourceOpKind.UNSUPPORTED, sym, sugg)
+
+
 @dataclass(frozen=True, slots=True)
 class PrimitiveCostSpec:
     """Arity- and receiver-aware asymptotic time cost descriptor.

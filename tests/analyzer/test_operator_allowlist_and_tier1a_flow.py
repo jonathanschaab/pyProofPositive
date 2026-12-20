@@ -12,7 +12,6 @@ from guarantees.analyzer.backends.probabilistic import _stmts_may_raise_at_runti
 from guarantees.analyzer.callgraph import CallGraph
 from guarantees.analyzer.lowering import lower_to_ssa
 from guarantees.analyzer.parser import parse_source
-from guarantees.analyzer.stubs import StubRegistry
 from guarantees.complexity import O
 from tests.conftest import find_check
 
@@ -298,7 +297,7 @@ def target(xs: list[int]) -> object:
     cfg = lower_to_ssa(fn, mod)
     fn_sid = mod.scope.get_scope(fn.node).node_id
     assert (
-        _stmts_may_raise_at_runtime(fn.node.body, mod, fn_sid, cg, StubRegistry(), cfg)
+        _stmts_may_raise_at_runtime(fn.node.body, mod, fn_sid, cg, cfg)
         is expected_may_raise
     )
 
@@ -345,6 +344,6 @@ def target(n: int) -> object:
     cfg = lower_to_ssa(fn, mod)
     fn_sid = mod.scope.get_scope(fn.node).node_id
     assert (
-        _stmts_may_raise_at_runtime(fn.node.body, mod, fn_sid, cg, StubRegistry(), cfg)
+        _stmts_may_raise_at_runtime(fn.node.body, mod, fn_sid, cg, cfg)
         is expected_may_raise
     )

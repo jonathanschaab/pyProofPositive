@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import ast
 import math
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 
 from guarantees.analyzer.callgraph import CallGraph
@@ -695,6 +695,25 @@ def _is_immutable_rebind_expr(
     return False
 
 
+_TYPE_ALIAS_NODE: type[ast.AST] | None = getattr(ast, "TypeAlias", None)
+
+# Immutability proving uses ModuleScope binding kinds as the fail-closed
+# structural gate for non-value bindings (def, class, import, with, except,
+# match, del, type params) and inspects only each function's own scope rather
+# than enumerating arbitrary AST statements across nested scopes.
+_ALLOWED_IMMUTABLE_BINDING_KINDS: frozenset[BindingKind] = frozenset(
+    {
+        BindingKind.ASSIGN,
+        BindingKind.ANN_ASSIGN,
+        BindingKind.AUG_ASSIGN,
+        BindingKind.WALRUS,
+    }
+)
+_ALLOWED_LOCAL_IMMUTABLE_BINDING_KINDS: frozenset[BindingKind] = (
+    _ALLOWED_IMMUTABLE_BINDING_KINDS | {BindingKind.PARAM, BindingKind.FOR_TARGET}
+)
+
+
 def _collect_local_immutable_names(
     fn_node: ast.FunctionDef | ast.AsyncFunctionDef,
     *,
@@ -717,6 +736,15 @@ def _collect_local_immutable_names(
     shadowed_builtins: set[str] = param_all & _SHADOW_TRACKED_BUILTINS
     bindings: dict[str, list[ast.expr | tuple[str, ...]]] = {}
     declared_nonlocal_or_global: set[str] = set()
+    disallowed_by_scope: set[str] = set()
+
+    if scope is not None and scope_id is not None and scope_id in scope.scopes:
+        fn_scope = scope.scopes[scope_id]
+        declared_nonlocal_or_global.update(fn_scope.globals_declared)
+        declared_nonlocal_or_global.update(fn_scope.nonlocals_declared)
+        for bname, recs in fn_scope.bindings.items():
+            if any(b.kind not in _ALLOWED_LOCAL_IMMUTABLE_BINDING_KINDS for b in recs):
+                disallowed_by_scope.add(bname)
 
     def _add_binding(name: str, val: ast.expr | tuple[str, ...]) -> None:
         bindings.setdefault(name, []).append(val)
@@ -803,20 +831,35 @@ def _collect_local_immutable_names(
                 _scan_expr_walrus(stmt.exc)
                 _scan_expr_walrus(stmt.cause)
                 continue
+            if isinstance(stmt, ast.Import):
+                for alias in stmt.names:
+                    _add_binding(alias.asname or alias.name.split(".", 1)[0], ("unknown",))
+                continue
+            if isinstance(stmt, ast.ImportFrom):
+                for alias in stmt.names:
+                    if alias.name != "*":
+                        _add_binding(alias.asname or alias.name, ("unknown",))
+                continue
+            if _TYPE_ALIAS_NODE is not None and isinstance(stmt, _TYPE_ALIAS_NODE):
+                if isinstance(stmt.name, ast.Name):
+                    _add_binding(stmt.name.id, ("unknown",))
+                continue
             if isinstance(stmt, ast.Delete):
                 for t in stmt.targets:
                     _scan_expr_walrus(t)
+                    for tname, _ in collect_target_names(t):
+                        _add_binding(tname, ("unknown",))
                 continue
             if isinstance(stmt, (ast.For, ast.AsyncFor)):
                 _scan_expr_walrus(stmt.iter)
                 _scan_expr_walrus(stmt.target)
-                is_range = (
+                is_range_call = (
                     isinstance(stmt.iter, ast.Call)
                     and isinstance(stmt.iter.func, ast.Name)
                     and stmt.iter.func.id == "range"
                 )
-                if is_range and isinstance(stmt.target, ast.Name):
-                    _add_binding(stmt.target.id, ast.Constant(value=0))
+                if is_range_call and isinstance(stmt.target, ast.Name):
+                    _add_binding(stmt.target.id, ("range_target",))
                 else:
                     for tname, _ in collect_target_names(stmt.target):
                         _add_binding(tname, ("unknown",))
@@ -873,12 +916,13 @@ def _collect_local_immutable_names(
     _walk_body(fn_node.body)
 
     frozen_shadowed = frozenset(shadowed_builtins)
+    range_is_builtin = _is_builtin_unshadowed("range", scope, scope_id, frozen_shadowed)
 
     def _entry_is_imm(
         entry: ast.expr | tuple[str, ...], self_name: str, cur_imm: frozenset[str]
     ) -> bool:
         if isinstance(entry, tuple):
-            return False
+            return entry == ("range_target",) and range_is_builtin
         return _is_immutable_rebind_expr(
             entry,
             self_name,
@@ -889,8 +933,11 @@ def _collect_local_immutable_names(
         )
 
     known: set[str] = set(param_imm - set(bindings.keys()))
+    known -= disallowed_by_scope
+    known -= declared_nonlocal_or_global
     # Include annotated params only if all in-body rebinds also preserve immutability.
     candidates: set[str] = (param_imm | set(bindings.keys())) - declared_nonlocal_or_global
+    candidates -= disallowed_by_scope
     # Any unannotated parameter cannot be proven immutable even if locally overwritten later.
     candidates -= param_all - param_imm
     changed = True
@@ -910,14 +957,104 @@ def _collect_local_immutable_names(
     return frozenset(known)
 
 
-_ALLOWED_IMMUTABLE_BINDING_KINDS: frozenset[BindingKind] = frozenset(
-    {
-        BindingKind.ASSIGN,
-        BindingKind.ANN_ASSIGN,
-        BindingKind.AUG_ASSIGN,
-        BindingKind.WALRUS,
-    }
-)
+def _iter_direct_scope_stmts(stmts: Sequence[ast.stmt]) -> Iterator[ast.stmt]:
+    """Yield statements executing directly in the enclosing lexical scope.
+
+    Descends into compound statement blocks while stopping before nested
+    ``FunctionDef``, ``AsyncFunctionDef``, and ``ClassDef`` bodies (yielding
+    the header node itself so its bound name and header expressions remain
+    checked in the enclosing scope).
+    """
+    for stmt in stmts:
+        yield stmt
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        if isinstance(stmt, (ast.If, ast.For, ast.AsyncFor, ast.While)):
+            yield from _iter_direct_scope_stmts(stmt.body)
+            yield from _iter_direct_scope_stmts(stmt.orelse)
+        elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+            yield from _iter_direct_scope_stmts(stmt.body)
+        elif isinstance(stmt, ast.Try) or (
+            hasattr(ast, "TryStar") and isinstance(stmt, ast.TryStar)
+        ):
+            yield from _iter_direct_scope_stmts(stmt.body)
+            for handler in stmt.handlers:
+                yield from _iter_direct_scope_stmts(handler.body)
+            yield from _iter_direct_scope_stmts(stmt.orelse)
+            yield from _iter_direct_scope_stmts(stmt.finalbody)
+        elif isinstance(stmt, ast.Match):
+            for case in stmt.cases:
+                yield from _iter_direct_scope_stmts(case.body)
+
+
+def _iter_direct_stmt_walrus(stmt: ast.stmt) -> Iterator[ast.NamedExpr]:
+    """Yield walrus targets bound in the enclosing scope by ``stmt``'s own expressions."""
+    if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        for dec in stmt.decorator_list:
+            yield from collect_walrus_targets(dec)
+        for d in stmt.args.defaults:
+            yield from collect_walrus_targets(d)
+        for d in stmt.args.kw_defaults:
+            if d is not None:
+                yield from collect_walrus_targets(d)
+        return
+    if isinstance(stmt, ast.ClassDef):
+        for dec in stmt.decorator_list:
+            yield from collect_walrus_targets(dec)
+        for base in stmt.bases:
+            yield from collect_walrus_targets(base)
+        for kw in stmt.keywords:
+            yield from collect_walrus_targets(kw.value)
+        return
+    if isinstance(stmt, ast.Assign):
+        yield from collect_walrus_targets(stmt.value)
+        for t in stmt.targets:
+            yield from collect_walrus_targets(t)
+    elif isinstance(stmt, ast.AnnAssign):
+        yield from collect_walrus_targets(stmt.target)
+        if stmt.value is not None:
+            yield from collect_walrus_targets(stmt.value)
+    elif isinstance(stmt, ast.AugAssign):
+        yield from collect_walrus_targets(stmt.target)
+        yield from collect_walrus_targets(stmt.value)
+    elif isinstance(stmt, ast.Expr):
+        yield from collect_walrus_targets(stmt.value)
+    elif isinstance(stmt, ast.Return):
+        if stmt.value is not None:
+            yield from collect_walrus_targets(stmt.value)
+    elif isinstance(stmt, ast.Assert):
+        yield from collect_walrus_targets(stmt.test)
+        if stmt.msg is not None:
+            yield from collect_walrus_targets(stmt.msg)
+    elif isinstance(stmt, ast.Raise):
+        if stmt.exc is not None:
+            yield from collect_walrus_targets(stmt.exc)
+        if stmt.cause is not None:
+            yield from collect_walrus_targets(stmt.cause)
+    elif isinstance(stmt, ast.Delete):
+        for t in stmt.targets:
+            yield from collect_walrus_targets(t)
+    elif isinstance(stmt, (ast.If, ast.While)):
+        yield from collect_walrus_targets(stmt.test)
+    elif isinstance(stmt, (ast.For, ast.AsyncFor)):
+        yield from collect_walrus_targets(stmt.iter)
+        yield from collect_walrus_targets(stmt.target)
+    elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+        for item in stmt.items:
+            yield from collect_walrus_targets(item.context_expr)
+            if item.optional_vars is not None:
+                yield from collect_walrus_targets(item.optional_vars)
+    elif isinstance(stmt, ast.Try) or (
+        hasattr(ast, "TryStar") and isinstance(stmt, ast.TryStar)
+    ):
+        for h in stmt.handlers:
+            if h.type is not None:
+                yield from collect_walrus_targets(h.type)
+    elif isinstance(stmt, ast.Match):
+        yield from collect_walrus_targets(stmt.subject)
+        for case in stmt.cases:
+            if case.guard is not None:
+                yield from collect_walrus_targets(case.guard)
 
 
 def _target_writes_module_attr(
@@ -1220,16 +1357,44 @@ def _is_global_init_immutable(
     if rebound_mutable or not saw_assign:
         return False
     for node in ast.walk(mod.tree):
+        if isinstance(node, ast.ClassDef):
+            cls_declares_global = (
+                name in mod_scope.scopes[id(node)].globals_declared
+                if mod_scope is not None and id(node) in mod_scope.scopes
+                else any(
+                    isinstance(sub, ast.Global) and name in sub.names
+                    for sub in _iter_direct_scope_stmts(node.body)
+                )
+            )
+            if cls_declares_global:
+                return False
+            continue
         if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
-        declares_global = any(
-            isinstance(sub, ast.Global) and name in sub.names for sub in ast.walk(node)
-        )
+        direct_stmts = list(_iter_direct_scope_stmts(node.body))
+        if mod_scope is not None and id(node) in mod_scope.scopes:
+            fn_scope = mod_scope.scopes[id(node)]
+            declares_global = name in fn_scope.globals_declared
+        else:
+            fn_scope = None
+            declares_global = any(
+                isinstance(sub, ast.Global) and name in sub.names
+                for sub in direct_stmts
+            )
         if not declares_global:
             continue
-        fn_sid = id(node) if mod_scope is not None and id(node) in mod_scope.scopes else mod_sid
+        if fn_scope is not None:
+            for rec in fn_scope.bindings.get(name, ()):
+                if rec.kind not in _ALLOWED_IMMUTABLE_BINDING_KINDS:
+                    return False
+        fn_sid = id(node) if fn_scope is not None else mod_sid
         local_imm = _collect_local_immutable_names(node, scope=mod_scope, scope_id=fn_sid)
-        for sub in ast.walk(node):
+        for sub in direct_stmts:
+            for ne in _iter_direct_stmt_walrus(sub):
+                if ne.target.id == name and not _is_immutable_rebind_expr(
+                    ne.value, name, local_imm, scope=mod_scope, scope_id=fn_sid
+                ):
+                    return False
             if isinstance(sub, ast.Assign):
                 if any(tname == name for t in sub.targets for tname, _ in collect_target_names(t)):
                     if not (
@@ -1250,11 +1415,6 @@ def _is_global_init_immutable(
                     sub.value, name, local_imm, scope=mod_scope, scope_id=fn_sid
                 ):
                     return False
-            elif isinstance(sub, ast.NamedExpr) and sub.target.id == name:
-                if not _is_immutable_rebind_expr(
-                    sub.value, name, local_imm, scope=mod_scope, scope_id=fn_sid
-                ):
-                    return False
             elif isinstance(sub, ast.Match):
                 for case in sub.cases:
                     if any(pname == name for pname, _ in collect_pattern_names(case.pattern)):
@@ -1268,8 +1428,11 @@ def _is_global_init_immutable(
                         tname == name for tname, _ in collect_target_names(item.optional_vars)
                     ):
                         return False
-            elif isinstance(sub, ast.ExceptHandler) and sub.name == name:
-                return False
+            elif isinstance(sub, ast.Try) or (
+                hasattr(ast, "TryStar") and isinstance(sub, ast.TryStar)
+            ):
+                if any(h.name == name for h in sub.handlers):
+                    return False
             elif isinstance(sub, (ast.Import, ast.ImportFrom)):
                 for alias in sub.names:
                     bound = alias.asname or alias.name.split(".", 1)[0]
@@ -1277,6 +1440,9 @@ def _is_global_init_immutable(
                         return False
             elif isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and sub.name == name:
                 return False
+            elif _TYPE_ALIAS_NODE is not None and isinstance(sub, _TYPE_ALIAS_NODE):
+                if isinstance(sub.name, ast.Name) and sub.name.id == name:
+                    return False
     return True
 
 

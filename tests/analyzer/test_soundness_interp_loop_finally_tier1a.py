@@ -328,7 +328,7 @@ def {name}({sig}) -> object:
     cg = CallGraph.build([mod])
     if_stmt = fn.node.body[0]
     assert _stmts_may_raise_at_runtime(
-        if_stmt.body, mod, id(fn.node), cg, StubRegistry(), cfg
+        if_stmt.body, mod, id(fn.node), cg, cfg
     ) is True
     res = find_check(analyze_source(src), "percentile_complexity", function=name)
     assert res.proof_basis is not ProofBasis.EXACT_SYMBOLIC_PROBABILITY

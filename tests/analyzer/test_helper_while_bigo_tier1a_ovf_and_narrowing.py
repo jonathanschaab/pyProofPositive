@@ -231,7 +231,7 @@ def target({sig}) -> object:
     cfg = lower_to_ssa(fn, mod)
     fn_sid = mod.scope.get_scope(fn.node).node_id
     assert (
-        _stmts_may_raise_at_runtime(fn.node.body, mod, fn_sid, cg, StubRegistry(), cfg)
+        _stmts_may_raise_at_runtime(fn.node.body, mod, fn_sid, cg, cfg)
         is expected_may_raise
     )
 

@@ -47,10 +47,15 @@ from guarantees.analyzer.backends.termination import (
 )
 from guarantees.analyzer.callgraph import CallGraph
 from guarantees.analyzer.cost_model import (
+    RESOURCE_NUMERIC_KINDS as _NUMERIC_KINDS,
+    RESOURCE_SEQ_KINDS as _SEQ_KINDS,
     Arg0ResolutionStatus,
     ElemEqCostKind,
     PrimitiveCostSpec,
+    ResourceOpKind,
     classify_elem_eq_cost,
+    classify_resource_augassign,
+    classify_resource_binop,
     is_scalar_eq_type,
     list_search_max_pos_args,
     lookup_primitive_cost_spec,
@@ -109,9 +114,6 @@ _TYPE_ALIAS_NODE: type[ast.AST] | None = getattr(ast, "TypeAlias", None)
 _TYPE_ALIAS_NODES: tuple[type[ast.AST], ...] = (
     (_TYPE_ALIAS_NODE,) if _TYPE_ALIAS_NODE is not None else ()
 )
-_NUMERIC_KINDS: frozenset[str] = frozenset({"int", "float", "bool"})
-_IMMUTABLE_SEQ_KINDS: frozenset[str] = frozenset({"str", "bytes", "tuple", "sequence"})
-_SEQ_KINDS: frozenset[str] = _IMMUTABLE_SEQ_KINDS | frozenset({"list", "bytearray"})
 _HASH_KINDS: frozenset[str] = frozenset({"set", "frozenset", "dict", "mapping"})
 _CONTAINER_KINDS: frozenset[str] = frozenset(
     {"list", "tuple", "str", "bytes", "bytearray", "dict", "set", "frozenset", "sequence", "mapping"}
@@ -2561,71 +2563,14 @@ def infer_expr_complexity(
             up, lo = lc.upper.add(rc.upper), lc.lower.add(rc.lower)
             lk = _kind_of(node.left, pre_r_types, pre_r_st, cur_sid)
             rk = _kind_of(node.right, cur_types, cur_st, cur_sid)
-            if isinstance(node.op, ast.Add):
-                if lk in _NUMERIC_KINDS and rk in _NUMERIC_KINDS:
-                    pass
-                elif lk in _SEQ_KINDS and rk in _SEQ_KINDS:
-                    lsz = expr_size_bigo(node.left, size_map, var_sizes=pre_r_sizes, mod=mod, scope_id=cur_sid)
-                    rsz = expr_size_bigo(node.right, size_map, var_sizes=cur_sizes, mod=mod, scope_id=cur_sid)
-                    if lsz is None or rsz is None:
-                        _note(
-                            ReasonCode.COMPLEXITY_UNPROVEN,
-                            f"Cannot bound sequence concatenation `{ast.unparse(node)}` on line {node.lineno}.",
-                            node,
-                            "Concatenate sequences with statically bounded sizes.",
-                        )
-                        return None
-                    up = up.add(lsz).add(rsz)
-                else:
-                    _note(
-                        ReasonCode.COMPLEXITY_UNPROVEN,
-                        f"Cannot bound `+` expression `{ast.unparse(node)}` on line {node.lineno} "
-                        f"with operand types `{lk or 'unknown'}` and `{rk or 'unknown'}`.",
-                        node,
-                        "Annotate operands as numeric scalars (`int`/`float`/`bool`) or sized sequences.",
-                    )
-                    return None
-            elif isinstance(node.op, ast.Mult):
-                if lk in _NUMERIC_KINDS and rk in _NUMERIC_KINDS:
-                    pass
-                elif (lk in _SEQ_KINDS and rk in ("int", "bool")) or (
-                    rk in _SEQ_KINDS and lk in ("int", "bool")
+            op_cls = classify_resource_binop(node.op, lk, rk)
+            if op_cls.kind is ResourceOpKind.SCALAR_NUMERIC:
+                if (
+                    isinstance(node.op, ast.Pow)
+                    and const_int(node.right) is None
+                    and lk != "float"
+                    and rk != "float"
                 ):
-                    lsz = expr_size_bigo(node.left, size_map, var_sizes=pre_r_sizes, mod=mod, scope_id=cur_sid)
-                    rsz = expr_size_bigo(node.right, size_map, var_sizes=cur_sizes, mod=mod, scope_id=cur_sid)
-                    if lsz is None or rsz is None:
-                        _note(
-                            ReasonCode.COMPLEXITY_UNPROVEN,
-                            f"Cannot bound sequence repetition `{ast.unparse(node)}` on line {node.lineno}.",
-                            node,
-                            "Repeat sequences by statically bounded integer sizes.",
-                        )
-                        return None
-                    try:
-                        up = up.add(lsz.mul(rsz))
-                    except InvalidSpecError:
-                        return None
-                else:
-                    _note(
-                        ReasonCode.COMPLEXITY_UNPROVEN,
-                        f"Cannot bound `*` expression `{ast.unparse(node)}` on line {node.lineno} "
-                        f"with operand types `{lk or 'unknown'}` and `{rk or 'unknown'}`.",
-                        node,
-                        "Annotate operands as numeric scalars (`int`/`float`/`bool`) or a sized sequence and integer.",
-                    )
-                    return None
-            elif isinstance(node.op, ast.Pow):
-                if not (lk in _NUMERIC_KINDS and rk in _NUMERIC_KINDS):
-                    _note(
-                        ReasonCode.COMPLEXITY_UNPROVEN,
-                        f"Cannot bound `**` expression `{ast.unparse(node)}` on line {node.lineno} "
-                        f"with operand types `{lk or 'unknown'}` and `{rk or 'unknown'}`.",
-                        node,
-                        "Annotate operands as numeric scalars (`int`/`float`/`bool`).",
-                    )
-                    return None
-                exp_c = const_int(node.right)
-                if exp_c is None and lk != "float" and rk != "float":
                     _note(
                         ReasonCode.COMPLEXITY_UNPROVEN,
                         f"Variable-exponent integer power `{ast.unparse(node)}` on line {node.lineno} has unbounded bit-width cost.",
@@ -2633,18 +2578,8 @@ def infer_expr_complexity(
                         "Use a constant exponent or floating-point arithmetic.",
                     )
                     return None
-            elif isinstance(node.op, ast.LShift):
-                if not (lk in ("int", "bool") and rk in ("int", "bool")):
-                    _note(
-                        ReasonCode.COMPLEXITY_UNPROVEN,
-                        f"Cannot bound `<<` expression `{ast.unparse(node)}` on line {node.lineno} "
-                        f"with operand types `{lk or 'unknown'}` and `{rk or 'unknown'}`.",
-                        node,
-                        "Annotate operands as `int` or `bool`.",
-                    )
-                    return None
-                sh_c = const_int(node.right)
-                if sh_c is None:
+            elif op_cls.kind is ResourceOpKind.SCALAR_INT_BITWISE:
+                if isinstance(node.op, ast.LShift) and const_int(node.right) is None:
                     _note(
                         ReasonCode.COMPLEXITY_UNPROVEN,
                         f"Variable left-shift `{ast.unparse(node)}` on line {node.lineno} has unbounded bit-width cost.",
@@ -2652,113 +2587,58 @@ def infer_expr_complexity(
                         "Use a constant shift amount.",
                     )
                     return None
-            elif isinstance(node.op, ast.Sub):
-                if lk in _NUMERIC_KINDS and rk in _NUMERIC_KINDS:
-                    pass
-                elif lk in ("set", "frozenset") and rk in ("set", "frozenset"):
-                    lsz = expr_size_bigo(node.left, size_map, var_sizes=pre_r_sizes, mod=mod, scope_id=cur_sid)
-                    rsz = expr_size_bigo(node.right, size_map, var_sizes=cur_sizes, mod=mod, scope_id=cur_sid)
-                    if lsz is None or rsz is None:
-                        _note(
-                            ReasonCode.COMPLEXITY_UNPROVEN,
-                            f"Cannot bound set difference `{ast.unparse(node)}` on line {node.lineno}.",
-                            node,
-                            "Apply `-` only to sets with statically bounded sizes.",
-                        )
-                        return None
-                    up = up.add(lsz.add(rsz))
-                else:
+            elif op_cls.kind is ResourceOpKind.SEQ_CONCAT:
+                lsz = expr_size_bigo(node.left, size_map, var_sizes=pre_r_sizes, mod=mod, scope_id=cur_sid)
+                rsz = expr_size_bigo(node.right, size_map, var_sizes=cur_sizes, mod=mod, scope_id=cur_sid)
+                if lsz is None or rsz is None:
                     _note(
                         ReasonCode.COMPLEXITY_UNPROVEN,
-                        f"Cannot bound `-` expression `{ast.unparse(node)}` on line {node.lineno} "
-                        f"with operand types `{lk or 'unknown'}` and `{rk or 'unknown'}`.",
+                        f"Cannot bound sequence concatenation `{ast.unparse(node)}` on line {node.lineno}.",
                         node,
-                        "Annotate operands as numeric scalars (`int`/`float`/`bool`) or sized sets.",
+                        "Concatenate sequences with statically bounded sizes.",
                     )
                     return None
-            elif isinstance(node.op, ast.BitOr):
-                if lk in ("int", "bool") and rk in ("int", "bool"):
-                    pass
-                elif (lk == "dict" and rk == "dict") or (
-                    lk in ("set", "frozenset") and rk in ("set", "frozenset")
-                ):
-                    lsz = expr_size_bigo(node.left, size_map, var_sizes=pre_r_sizes, mod=mod, scope_id=cur_sid)
-                    rsz = expr_size_bigo(node.right, size_map, var_sizes=cur_sizes, mod=mod, scope_id=cur_sid)
-                    if lsz is None or rsz is None:
-                        _note(
-                            ReasonCode.COMPLEXITY_UNPROVEN,
-                            f"Cannot bound `|` expression `{ast.unparse(node)}` on line {node.lineno}.",
-                            node,
-                            "Apply `|` only to dicts/sets with statically bounded sizes.",
-                        )
-                        return None
-                    up = up.add(lsz.add(rsz))
-                else:
+                up = up.add(lsz).add(rsz)
+            elif op_cls.kind is ResourceOpKind.SEQ_REPEAT:
+                lsz = expr_size_bigo(node.left, size_map, var_sizes=pre_r_sizes, mod=mod, scope_id=cur_sid)
+                rsz = expr_size_bigo(node.right, size_map, var_sizes=cur_sizes, mod=mod, scope_id=cur_sid)
+                if lsz is None or rsz is None:
                     _note(
                         ReasonCode.COMPLEXITY_UNPROVEN,
-                        f"Cannot bound `|` expression `{ast.unparse(node)}` on line {node.lineno} "
-                        f"with operand types `{lk or 'unknown'}` and `{rk or 'unknown'}`.",
+                        f"Cannot bound sequence repetition `{ast.unparse(node)}` on line {node.lineno}.",
                         node,
-                        "Annotate operands as `int`/`bool` or sized `dict`/`set` containers.",
+                        "Repeat sequences by statically bounded integer sizes.",
                     )
                     return None
-            elif isinstance(node.op, (ast.BitAnd, ast.BitXor)):
-                op_sym = "&" if isinstance(node.op, ast.BitAnd) else "^"
-                if lk in ("int", "bool") and rk in ("int", "bool"):
-                    pass
-                elif lk in ("set", "frozenset") and rk in ("set", "frozenset"):
-                    lsz = expr_size_bigo(node.left, size_map, var_sizes=pre_r_sizes, mod=mod, scope_id=cur_sid)
-                    rsz = expr_size_bigo(node.right, size_map, var_sizes=cur_sizes, mod=mod, scope_id=cur_sid)
-                    if lsz is None or rsz is None:
-                        _note(
-                            ReasonCode.COMPLEXITY_UNPROVEN,
-                            f"Cannot bound `{op_sym}` expression `{ast.unparse(node)}` on line {node.lineno}.",
-                            node,
-                            f"Apply `{op_sym}` only to sets with statically bounded sizes.",
-                        )
-                        return None
-                    up = up.add(lsz.add(rsz))
-                else:
+                try:
+                    up = up.add(lsz.mul(rsz))
+                except InvalidSpecError:
+                    return None
+            elif op_cls.kind in (ResourceOpKind.DICT_MERGE, ResourceOpKind.SET_OP):
+                lsz = expr_size_bigo(node.left, size_map, var_sizes=pre_r_sizes, mod=mod, scope_id=cur_sid)
+                rsz = expr_size_bigo(node.right, size_map, var_sizes=cur_sizes, mod=mod, scope_id=cur_sid)
+                if lsz is None or rsz is None:
                     _note(
                         ReasonCode.COMPLEXITY_UNPROVEN,
-                        f"Cannot bound `{op_sym}` expression `{ast.unparse(node)}` on line {node.lineno} "
-                        f"with operand types `{lk or 'unknown'}` and `{rk or 'unknown'}`.",
+                        f"Cannot bound `{op_cls.op_symbol}` expression `{ast.unparse(node)}` on line {node.lineno}.",
                         node,
-                        "Annotate operands as `int`/`bool` or sized sets.",
+                        (
+                            "Apply `|` only to dicts/sets with statically bounded sizes."
+                            if op_cls.kind is ResourceOpKind.DICT_MERGE or isinstance(node.op, ast.BitOr)
+                            else f"Apply `{op_cls.op_symbol}` only to sets with statically bounded sizes."
+                        ),
                     )
                     return None
-            elif isinstance(node.op, (ast.Div, ast.FloorDiv, ast.Mod)):
-                if not (lk in _NUMERIC_KINDS and rk in _NUMERIC_KINDS):
-                    op_sym = (
-                        "/"
-                        if isinstance(node.op, ast.Div)
-                        else ("//" if isinstance(node.op, ast.FloorDiv) else "%")
-                    )
-                    _note(
-                        ReasonCode.COMPLEXITY_UNPROVEN,
-                        f"Cannot bound `{op_sym}` expression `{ast.unparse(node)}` on line {node.lineno} "
-                        f"with operand types `{lk or 'unknown'}` and `{rk or 'unknown'}`.",
-                        node,
-                        "Annotate operands as numeric scalars (`int`/`float`/`bool`).",
-                    )
-                    return None
-            elif isinstance(node.op, ast.RShift):
-                if not (lk in ("int", "bool") and rk in ("int", "bool")):
-                    _note(
-                        ReasonCode.COMPLEXITY_UNPROVEN,
-                        f"Cannot bound `>>` expression `{ast.unparse(node)}` on line {node.lineno} "
-                        f"with operand types `{lk or 'unknown'}` and `{rk or 'unknown'}`.",
-                        node,
-                        "Annotate operands as `int` or `bool`.",
-                    )
-                    return None
+                up = up.add(lsz.add(rsz))
             else:
-                _note(
-                    ReasonCode.COMPLEXITY_UNPROVEN,
-                    f"Cannot bound binary operator `{type(node.op).__name__}` in `{ast.unparse(node)}` on line {node.lineno}.",
-                    node,
-                    "Use only supported numeric, bitwise, or sized container operators.",
-                )
+                if op_cls.op_symbol == type(node.op).__name__:
+                    msg = f"Cannot bound binary operator `{op_cls.op_symbol}` in `{ast.unparse(node)}` on line {node.lineno}."
+                else:
+                    msg = (
+                        f"Cannot bound `{op_cls.op_symbol}` expression `{ast.unparse(node)}` on line {node.lineno} "
+                        f"with operand types `{lk or 'unknown'}` and `{rk or 'unknown'}`."
+                    )
+                _note(ReasonCode.COMPLEXITY_UNPROVEN, msg, node, op_cls.suggestion)
                 return None
             return CostBound(up, lo)
 
@@ -4257,6 +4137,8 @@ class _StmtFlowResult:
     types: dict[str, str]
     static_types: dict[str, StaticType]
     terminated: bool
+    exit_pre: Any = None
+    exit_unbounded: AbstractSet[str] | None = None
 
 
 def infer_stmts_complexity(
@@ -4773,7 +4655,9 @@ def _infer_stmts_impl(
         if isinstance(stmt, (ast.Pass, ast.Global, ast.Nonlocal)):
             continue
         if isinstance(stmt, (ast.Break, ast.Continue)):
-            return _StmtFlowResult(CostBound(upper, lower), sizes, types, static_types, True)
+            return _StmtFlowResult(
+                CostBound(upper, lower), sizes, types, static_types, True, None, frozenset()
+            )
         if isinstance(stmt, (ast.Import, ast.ImportFrom)):
             for al in stmt.names:
                 if al.name != "*":
@@ -4871,218 +4755,14 @@ def _infer_stmts_impl(
                 )
                 old_sz = sizes.get(nm)
                 rhs_sz = expr_size_bigo(stmt.value, size_map, var_sizes=sizes, mod=mod, scope_id=fn_sid)
-                if isinstance(stmt.op, ast.Add):
-                    if lk in _NUMERIC_KINDS and rk in _NUMERIC_KINDS:
-                        synth = ast.BinOp(
-                            left=ast.Name(id=nm, ctx=ast.Load()), op=stmt.op, right=stmt.value
-                        )
-                        sizes[nm] = expr_size_bigo(
-                            synth, size_map, var_sizes=sizes, mod=mod, scope_id=fn_sid
-                        )
-                        if lk == "float" or rk == "float":
-                            types[nm] = "float"
-                            static_types[nm] = FLOAT_T
-                        else:
-                            types[nm] = "int"
-                            static_types[nm] = INT_T
-                    elif lk in _IMMUTABLE_SEQ_KINDS and rk in _SEQ_KINDS:
-                        if old_sz is None or rhs_sz is None:
-                            hints.append(
-                                Hint(
-                                    code=ReasonCode.COMPLEXITY_UNPROVEN,
-                                    message=f"Cannot bound `{nm} += ...` concatenation on line {stmt.lineno}.",
-                                    location=SourceLocation.from_node(fn.filename, stmt),
-                                    suggestion="Ensure both concatenated sequences have statically bounded sizes.",
-                                )
-                            )
-                            return None
-                        new_sz = old_sz.add(rhs_sz)
-                        upper = upper.add(new_sz)
-                        sizes[nm] = new_sz
-                    elif lk in ("list", "bytearray"):
-                        rhs_iter_sz = iter_size_bigo(
-                            stmt.value, size_map, var_sizes=sizes, mod=mod, scope_id=fn_sid
-                        )
-                        if rhs_iter_sz is None:
-                            hints.append(
-                                Hint(
-                                    code=ReasonCode.COMPLEXITY_UNPROVEN,
-                                    message=f"Cannot bound `{nm} += ...` extension on line {stmt.lineno}.",
-                                    location=SourceLocation.from_node(fn.filename, stmt),
-                                    suggestion="Extend lists only with statically sized iterables.",
-                                )
-                            )
-                            return None
-                        upper = upper.add(rhs_iter_sz)
-                        sizes[nm] = old_sz.add(rhs_iter_sz) if old_sz is not None else None
-                        _invalidate_aliases(nm)
-                    else:
-                        hints.append(
-                            Hint(
-                                code=ReasonCode.COMPLEXITY_UNPROVEN,
-                                message=(
-                                    f"Cannot bound `{nm} += ...` on line {stmt.lineno} "
-                                    f"with operand types `{lk or 'unknown'}` and `{rk or 'unknown'}`."
-                                ),
-                                location=SourceLocation.from_node(fn.filename, stmt),
-                                suggestion="Annotate operands as numeric scalars (`int`/`float`/`bool`) or sized sequences.",
-                            )
-                        )
-                        return None
-                elif isinstance(stmt.op, ast.Mult):
-                    if lk in _NUMERIC_KINDS and rk in _NUMERIC_KINDS:
-                        synth = ast.BinOp(
-                            left=ast.Name(id=nm, ctx=ast.Load()), op=stmt.op, right=stmt.value
-                        )
-                        sizes[nm] = expr_size_bigo(
-                            synth, size_map, var_sizes=sizes, mod=mod, scope_id=fn_sid
-                        )
-                        if lk == "float" or rk == "float":
-                            types[nm] = "float"
-                            static_types[nm] = FLOAT_T
-                        else:
-                            types[nm] = "int"
-                            static_types[nm] = INT_T
-                    elif lk in _SEQ_KINDS and rk in ("int", "bool"):
-                        if old_sz is None or rhs_sz is None:
-                            hints.append(
-                                Hint(
-                                    code=ReasonCode.COMPLEXITY_UNPROVEN,
-                                    message=f"Cannot bound `{nm} *= ...` sequence repetition on line {stmt.lineno}.",
-                                    location=SourceLocation.from_node(fn.filename, stmt),
-                                    suggestion="Ensure both the sequence and repeat count have statically bounded sizes.",
-                                )
-                            )
-                            return None
-                        try:
-                            new_sz = old_sz.mul(rhs_sz)
-                        except InvalidSpecError:
-                            return None
-                        upper = upper.add(new_sz)
-                        sizes[nm] = new_sz
-                    else:
-                        hints.append(
-                            Hint(
-                                code=ReasonCode.COMPLEXITY_UNPROVEN,
-                                message=(
-                                    f"Cannot bound `{nm} *= ...` on line {stmt.lineno} "
-                                    f"with operand types `{lk or 'unknown'}` and `{rk or 'unknown'}`."
-                                ),
-                                location=SourceLocation.from_node(fn.filename, stmt),
-                                suggestion="Annotate operands as numeric scalars (`int`/`float`/`bool`) or a sized sequence and integer.",
-                            )
-                        )
-                        return None
-                elif isinstance(stmt.op, ast.BitOr):
-                    if lk in ("int", "bool") and rk in ("int", "bool"):
-                        synth = ast.BinOp(
-                            left=ast.Name(id=nm, ctx=ast.Load()), op=stmt.op, right=stmt.value
-                        )
-                        sizes[nm] = expr_size_bigo(
-                            synth, size_map, var_sizes=sizes, mod=mod, scope_id=fn_sid
-                        )
-                        types[nm] = "int"
-                        static_types[nm] = INT_T
-                    elif (lk == "dict" and rk == "dict") or (
-                        lk == "set" and rk in ("set", "frozenset")
+                op_cls = classify_resource_augassign(stmt.op, lk, rk, is_name_target=True)
+                if op_cls.kind is ResourceOpKind.SCALAR_NUMERIC:
+                    if (
+                        isinstance(stmt.op, ast.Pow)
+                        and const_int(stmt.value) is None
+                        and lk != "float"
+                        and rk != "float"
                     ):
-                        if old_sz is None or rhs_sz is None:
-                            hints.append(
-                                Hint(
-                                    code=ReasonCode.COMPLEXITY_UNPROVEN,
-                                    message=f"Cannot bound `{nm} |= ...` on line {stmt.lineno}.",
-                                    location=SourceLocation.from_node(fn.filename, stmt),
-                                    suggestion="Ensure both `dict`/`set` operands have statically bounded sizes.",
-                                )
-                            )
-                            return None
-                        new_sz = old_sz.add(rhs_sz)
-                        upper = upper.add(new_sz)
-                        sizes[nm] = new_sz
-                        _invalidate_aliases(nm)
-                    else:
-                        hints.append(
-                            Hint(
-                                code=ReasonCode.COMPLEXITY_UNPROVEN,
-                                message=(
-                                    f"Cannot bound `{nm} |= ...` on line {stmt.lineno} "
-                                    f"with operand types `{lk or 'unknown'}` and `{rk or 'unknown'}`."
-                                ),
-                                location=SourceLocation.from_node(fn.filename, stmt),
-                                suggestion="Annotate operands as `int`/`bool` or sized `dict`/`set` containers.",
-                            )
-                        )
-                        return None
-                elif isinstance(stmt.op, (ast.Sub, ast.BitAnd, ast.BitXor)):
-                    op_sym = (
-                        "-="
-                        if isinstance(stmt.op, ast.Sub)
-                        else ("&=" if isinstance(stmt.op, ast.BitAnd) else "^=")
-                    )
-                    is_scalar = (
-                        lk in _NUMERIC_KINDS and rk in _NUMERIC_KINDS
-                        if isinstance(stmt.op, ast.Sub)
-                        else lk in ("int", "bool") and rk in ("int", "bool")
-                    )
-                    if is_scalar:
-                        synth = ast.BinOp(
-                            left=ast.Name(id=nm, ctx=ast.Load()), op=stmt.op, right=stmt.value
-                        )
-                        sizes[nm] = expr_size_bigo(
-                            synth, size_map, var_sizes=sizes, mod=mod, scope_id=fn_sid
-                        )
-                        if isinstance(stmt.op, ast.Sub) and (lk == "float" or rk == "float"):
-                            types[nm] = "float"
-                            static_types[nm] = FLOAT_T
-                        else:
-                            types[nm] = "int"
-                            static_types[nm] = INT_T
-                    elif lk == "set" and rk in ("set", "frozenset"):
-                        if old_sz is None or rhs_sz is None:
-                            hints.append(
-                                Hint(
-                                    code=ReasonCode.COMPLEXITY_UNPROVEN,
-                                    message=f"Cannot bound `{nm} {op_sym} ...` on line {stmt.lineno}.",
-                                    location=SourceLocation.from_node(fn.filename, stmt),
-                                    suggestion="Ensure both set operands have statically bounded sizes.",
-                                )
-                            )
-                            return None
-                        upper = upper.add(old_sz.add(rhs_sz))
-                        sizes[nm] = old_sz.add(rhs_sz) if isinstance(stmt.op, ast.BitXor) else old_sz
-                        _invalidate_aliases(nm)
-                    else:
-                        hints.append(
-                            Hint(
-                                code=ReasonCode.COMPLEXITY_UNPROVEN,
-                                message=(
-                                    f"Cannot bound `{nm} {op_sym} ...` on line {stmt.lineno} "
-                                    f"with operand types `{lk or 'unknown'}` and `{rk or 'unknown'}`."
-                                ),
-                                location=SourceLocation.from_node(fn.filename, stmt),
-                                suggestion=(
-                                    "Annotate operands as numeric scalars or sized sets."
-                                    if isinstance(stmt.op, ast.Sub)
-                                    else "Annotate operands as `int`/`bool` or sized sets."
-                                ),
-                            )
-                        )
-                        return None
-                elif isinstance(stmt.op, ast.Pow):
-                    if not (lk in _NUMERIC_KINDS and rk in _NUMERIC_KINDS):
-                        hints.append(
-                            Hint(
-                                code=ReasonCode.COMPLEXITY_UNPROVEN,
-                                message=(
-                                    f"Cannot bound `{nm} **= ...` on line {stmt.lineno} "
-                                    f"with operand types `{lk or 'unknown'}` and `{rk or 'unknown'}`."
-                                ),
-                                location=SourceLocation.from_node(fn.filename, stmt),
-                                suggestion="Annotate operands as numeric scalars (`int`/`float`/`bool`).",
-                            )
-                        )
-                        return None
-                    if const_int(stmt.value) is None and lk != "float" and rk != "float":
                         hints.append(
                             Hint(
                                 code=ReasonCode.COMPLEXITY_UNPROVEN,
@@ -5099,24 +4779,14 @@ def _infer_stmts_impl(
                         left=ast.Name(id=nm, ctx=ast.Load()), op=stmt.op, right=stmt.value
                     )
                     sizes[nm] = expr_size_bigo(synth, size_map, var_sizes=sizes, mod=mod, scope_id=fn_sid)
-                    if lk == "float" or rk == "float":
+                    if isinstance(stmt.op, ast.Div) or lk == "float" or rk == "float":
                         types[nm] = "float"
                         static_types[nm] = FLOAT_T
-                elif isinstance(stmt.op, ast.LShift):
-                    if not (lk in ("int", "bool") and rk in ("int", "bool")):
-                        hints.append(
-                            Hint(
-                                code=ReasonCode.COMPLEXITY_UNPROVEN,
-                                message=(
-                                    f"Cannot bound `{nm} <<= ...` on line {stmt.lineno} "
-                                    f"with operand types `{lk or 'unknown'}` and `{rk or 'unknown'}`."
-                                ),
-                                location=SourceLocation.from_node(fn.filename, stmt),
-                                suggestion="Annotate operands as `int` or `bool`.",
-                            )
-                        )
-                        return None
-                    if const_int(stmt.value) is None:
+                    elif not isinstance(stmt.op, ast.Pow):
+                        types[nm] = "int"
+                        static_types[nm] = INT_T
+                elif op_cls.kind is ResourceOpKind.SCALAR_INT_BITWISE:
+                    if isinstance(stmt.op, ast.LShift) and const_int(stmt.value) is None:
                         hints.append(
                             Hint(
                                 code=ReasonCode.COMPLEXITY_UNPROVEN,
@@ -5135,201 +4805,170 @@ def _infer_stmts_impl(
                     sizes[nm] = expr_size_bigo(synth, size_map, var_sizes=sizes, mod=mod, scope_id=fn_sid)
                     types[nm] = "int"
                     static_types[nm] = INT_T
-                elif isinstance(stmt.op, (ast.Div, ast.FloorDiv, ast.Mod)):
-                    if not (lk in _NUMERIC_KINDS and rk in _NUMERIC_KINDS):
-                        op_sym = (
-                            "/="
-                            if isinstance(stmt.op, ast.Div)
-                            else ("//=" if isinstance(stmt.op, ast.FloorDiv) else "%=")
-                        )
+                elif op_cls.kind is ResourceOpKind.SEQ_CONCAT:
+                    if old_sz is None or rhs_sz is None:
                         hints.append(
                             Hint(
                                 code=ReasonCode.COMPLEXITY_UNPROVEN,
-                                message=(
-                                    f"Cannot bound `{nm} {op_sym} ...` on line {stmt.lineno} "
-                                    f"with operand types `{lk or 'unknown'}` and `{rk or 'unknown'}`."
-                                ),
+                                message=f"Cannot bound `{nm} += ...` concatenation on line {stmt.lineno}.",
                                 location=SourceLocation.from_node(fn.filename, stmt),
-                                suggestion="Annotate operands as numeric scalars (`int`/`float`/`bool`).",
+                                suggestion="Ensure both concatenated sequences have statically bounded sizes.",
                             )
                         )
                         return None
-                    synth = ast.BinOp(
-                        left=ast.Name(id=nm, ctx=ast.Load()), op=stmt.op, right=stmt.value
+                    new_sz = old_sz.add(rhs_sz)
+                    upper = upper.add(new_sz)
+                    sizes[nm] = new_sz
+                elif op_cls.kind is ResourceOpKind.SEQ_INPLACE_EXTEND:
+                    rhs_iter_sz = iter_size_bigo(
+                        stmt.value, size_map, var_sizes=sizes, mod=mod, scope_id=fn_sid
                     )
-                    sizes[nm] = expr_size_bigo(synth, size_map, var_sizes=sizes, mod=mod, scope_id=fn_sid)
-                    if isinstance(stmt.op, ast.Div) or lk == "float" or rk == "float":
-                        types[nm] = "float"
-                        static_types[nm] = FLOAT_T
+                    if rhs_iter_sz is None:
+                        hints.append(
+                            Hint(
+                                code=ReasonCode.COMPLEXITY_UNPROVEN,
+                                message=f"Cannot bound `{nm} += ...` extension on line {stmt.lineno}.",
+                                location=SourceLocation.from_node(fn.filename, stmt),
+                                suggestion="Extend lists only with statically sized iterables.",
+                            )
+                        )
+                        return None
+                    upper = upper.add(rhs_iter_sz)
+                    sizes[nm] = old_sz.add(rhs_iter_sz) if old_sz is not None else None
+                    _invalidate_aliases(nm)
+                elif op_cls.kind is ResourceOpKind.SEQ_REPEAT:
+                    if old_sz is None or rhs_sz is None:
+                        hints.append(
+                            Hint(
+                                code=ReasonCode.COMPLEXITY_UNPROVEN,
+                                message=f"Cannot bound `{nm} *= ...` sequence repetition on line {stmt.lineno}.",
+                                location=SourceLocation.from_node(fn.filename, stmt),
+                                suggestion="Ensure both the sequence and repeat count have statically bounded sizes.",
+                            )
+                        )
+                        return None
+                    try:
+                        new_sz = old_sz.mul(rhs_sz)
+                    except InvalidSpecError:
+                        return None
+                    upper = upper.add(new_sz)
+                    sizes[nm] = new_sz
+                elif op_cls.kind in (ResourceOpKind.DICT_MERGE, ResourceOpKind.SET_OP):
+                    if old_sz is None or rhs_sz is None:
+                        hints.append(
+                            Hint(
+                                code=ReasonCode.COMPLEXITY_UNPROVEN,
+                                message=f"Cannot bound `{nm} {op_cls.op_symbol} ...` on line {stmt.lineno}.",
+                                location=SourceLocation.from_node(fn.filename, stmt),
+                                suggestion=(
+                                    "Ensure both `dict`/`set` operands have statically bounded sizes."
+                                    if op_cls.kind is ResourceOpKind.DICT_MERGE
+                                    or isinstance(stmt.op, ast.BitOr)
+                                    else "Ensure both set operands have statically bounded sizes."
+                                ),
+                            )
+                        )
+                        return None
+                    if op_cls.kind is ResourceOpKind.DICT_MERGE or isinstance(
+                        stmt.op, (ast.BitOr, ast.BitXor)
+                    ):
+                        new_sz = old_sz.add(rhs_sz)
+                        upper = upper.add(new_sz)
+                        sizes[nm] = new_sz
                     else:
-                        types[nm] = "int"
-                        static_types[nm] = INT_T
-                elif isinstance(stmt.op, ast.RShift):
-                    if not (lk in ("int", "bool") and rk in ("int", "bool")):
-                        hints.append(
-                            Hint(
-                                code=ReasonCode.COMPLEXITY_UNPROVEN,
-                                message=(
-                                    f"Cannot bound `{nm} >>= ...` on line {stmt.lineno} "
-                                    f"with operand types `{lk or 'unknown'}` and `{rk or 'unknown'}`."
-                                ),
-                                location=SourceLocation.from_node(fn.filename, stmt),
-                                suggestion="Annotate operands as `int` or `bool`.",
-                            )
-                        )
-                        return None
-                    synth = ast.BinOp(
-                        left=ast.Name(id=nm, ctx=ast.Load()), op=stmt.op, right=stmt.value
-                    )
-                    sizes[nm] = expr_size_bigo(synth, size_map, var_sizes=sizes, mod=mod, scope_id=fn_sid)
-                    types[nm] = "int"
-                    static_types[nm] = INT_T
+                        upper = upper.add(old_sz.add(rhs_sz))
+                        sizes[nm] = old_sz
+                    _invalidate_aliases(nm)
                 else:
+                    if op_cls.op_symbol == type(stmt.op).__name__:
+                        msg = (
+                            f"Cannot bound augmented operator `{op_cls.op_symbol}` "
+                            f"in `{ast.unparse(stmt)}` on line {stmt.lineno}."
+                        )
+                    else:
+                        msg = (
+                            f"Cannot bound `{nm} {op_cls.op_symbol} ...` on line {stmt.lineno} "
+                            f"with operand types `{lk or 'unknown'}` and `{rk or 'unknown'}`."
+                        )
                     hints.append(
                         Hint(
                             code=ReasonCode.COMPLEXITY_UNPROVEN,
-                            message=(
-                                f"Cannot bound augmented operator `{type(stmt.op).__name__}` "
-                                f"in `{ast.unparse(stmt)}` on line {stmt.lineno}."
-                            ),
+                            message=msg,
                             location=SourceLocation.from_node(fn.filename, stmt),
-                            suggestion="Use only supported numeric, bitwise, or sized container operators.",
+                            suggestion=op_cls.suggestion,
                         )
                     )
                     return None
             else:
-                if isinstance(
-                    stmt.op,
-                    (
-                        ast.Add,
-                        ast.Mult,
-                        ast.BitOr,
-                        ast.Sub,
-                        ast.BitAnd,
-                        ast.BitXor,
-                        ast.Div,
-                        ast.FloorDiv,
-                        ast.Mod,
-                        ast.Pow,
-                        ast.LShift,
-                        ast.RShift,
-                    ),
-                ):
-                    lk = _infer_expr_kind(
-                        stmt.target,
-                        types,
-                        mod,
-                        fn_sid,
-                        var_static_types=static_types,
-                        callgraph=callgraph,
-                        stubs=stubs,
-                    )
-                    rk = _infer_expr_kind(
-                        stmt.value,
-                        types,
-                        mod,
-                        fn_sid,
-                        var_static_types=static_types,
-                        callgraph=callgraph,
-                        stubs=stubs,
-                    )
-                    if isinstance(stmt.op, ast.Pow):
-                        if not (lk in _NUMERIC_KINDS and rk in _NUMERIC_KINDS):
-                            hints.append(
-                                Hint(
-                                    code=ReasonCode.COMPLEXITY_UNPROVEN,
-                                    message=(
-                                        f"Cannot bound `{ast.unparse(stmt.target)} **= ...` on line {stmt.lineno} "
-                                        f"with operand types `{lk or 'unknown'}` and `{rk or 'unknown'}`."
-                                    ),
-                                    location=SourceLocation.from_node(fn.filename, stmt),
-                                    suggestion="Restrict non-name augmented assignments to provably numeric scalar elements.",
-                                )
+                lk = _infer_expr_kind(
+                    stmt.target,
+                    types,
+                    mod,
+                    fn_sid,
+                    var_static_types=static_types,
+                    callgraph=callgraph,
+                    stubs=stubs,
+                )
+                rk = _infer_expr_kind(
+                    stmt.value,
+                    types,
+                    mod,
+                    fn_sid,
+                    var_static_types=static_types,
+                    callgraph=callgraph,
+                    stubs=stubs,
+                )
+                op_cls = classify_resource_augassign(stmt.op, lk, rk, is_name_target=False)
+                if op_cls.kind is ResourceOpKind.SCALAR_NUMERIC:
+                    if (
+                        isinstance(stmt.op, ast.Pow)
+                        and const_int(stmt.value) is None
+                        and lk != "float"
+                        and rk != "float"
+                    ):
+                        hints.append(
+                            Hint(
+                                code=ReasonCode.COMPLEXITY_UNPROVEN,
+                                message=(
+                                    f"Variable-exponent integer power `{ast.unparse(stmt.target)} **= {ast.unparse(stmt.value)}` "
+                                    f"on line {stmt.lineno} has unbounded bit-width cost."
+                                ),
+                                location=SourceLocation.from_node(fn.filename, stmt),
+                                suggestion="Use a constant exponent or floating-point arithmetic.",
                             )
-                            return None
-                        if const_int(stmt.value) is None and lk != "float" and rk != "float":
-                            hints.append(
-                                Hint(
-                                    code=ReasonCode.COMPLEXITY_UNPROVEN,
-                                    message=(
-                                        f"Variable-exponent integer power `{ast.unparse(stmt.target)} **= {ast.unparse(stmt.value)}` "
-                                        f"on line {stmt.lineno} has unbounded bit-width cost."
-                                    ),
-                                    location=SourceLocation.from_node(fn.filename, stmt),
-                                    suggestion="Use a constant exponent or floating-point arithmetic.",
-                                )
-                            )
-                            return None
-                    elif isinstance(stmt.op, ast.LShift):
-                        if not (lk in ("int", "bool") and rk in ("int", "bool")):
-                            hints.append(
-                                Hint(
-                                    code=ReasonCode.COMPLEXITY_UNPROVEN,
-                                    message=(
-                                        f"Cannot bound `{ast.unparse(stmt.target)} <<= ...` on line {stmt.lineno} "
-                                        f"with operand types `{lk or 'unknown'}` and `{rk or 'unknown'}`."
-                                    ),
-                                    location=SourceLocation.from_node(fn.filename, stmt),
-                                    suggestion="Restrict non-name augmented shifts to `int`/`bool` scalar elements.",
-                                )
-                            )
-                            return None
-                        if const_int(stmt.value) is None:
-                            hints.append(
-                                Hint(
-                                    code=ReasonCode.COMPLEXITY_UNPROVEN,
-                                    message=(
-                                        f"Variable left-shift `{ast.unparse(stmt.target)} <<= {ast.unparse(stmt.value)}` "
-                                        f"on line {stmt.lineno} has unbounded bit-width cost."
-                                    ),
-                                    location=SourceLocation.from_node(fn.filename, stmt),
-                                    suggestion="Use a constant shift amount.",
-                                )
-                            )
-                            return None
-                    else:
-                        scalar_ok = (
-                            lk in _NUMERIC_KINDS and rk in _NUMERIC_KINDS
-                            if isinstance(
-                                stmt.op, (ast.Add, ast.Mult, ast.Sub, ast.Div, ast.FloorDiv, ast.Mod)
-                            )
-                            else lk in ("int", "bool") and rk in ("int", "bool")
                         )
-                        if not scalar_ok:
-                            op_sym = {
-                                ast.Add: "+=",
-                                ast.Mult: "*=",
-                                ast.BitOr: "|=",
-                                ast.Sub: "-=",
-                                ast.BitAnd: "&=",
-                                ast.BitXor: "^=",
-                                ast.Div: "/=",
-                                ast.FloorDiv: "//=",
-                                ast.Mod: "%=",
-                                ast.RShift: ">>=",
-                            }[type(stmt.op)]
-                            hints.append(
-                                Hint(
-                                    code=ReasonCode.COMPLEXITY_UNPROVEN,
-                                    message=(
-                                        f"Cannot bound `{ast.unparse(stmt.target)} {op_sym} ...` on line {stmt.lineno} "
-                                        f"with operand types `{lk or 'unknown'}` and `{rk or 'unknown'}`."
-                                    ),
-                                    location=SourceLocation.from_node(fn.filename, stmt),
-                                    suggestion="Restrict non-name augmented assignments to provably numeric scalar elements.",
-                                )
+                        return None
+                elif op_cls.kind is ResourceOpKind.SCALAR_INT_BITWISE:
+                    if isinstance(stmt.op, ast.LShift) and const_int(stmt.value) is None:
+                        hints.append(
+                            Hint(
+                                code=ReasonCode.COMPLEXITY_UNPROVEN,
+                                message=(
+                                    f"Variable left-shift `{ast.unparse(stmt.target)} <<= {ast.unparse(stmt.value)}` "
+                                    f"on line {stmt.lineno} has unbounded bit-width cost."
+                                ),
+                                location=SourceLocation.from_node(fn.filename, stmt),
+                                suggestion="Use a constant shift amount.",
                             )
-                            return None
+                        )
+                        return None
                 else:
+                    if op_cls.op_symbol == type(stmt.op).__name__:
+                        msg = (
+                            f"Cannot bound augmented operator `{op_cls.op_symbol}` "
+                            f"in `{ast.unparse(stmt)}` on line {stmt.lineno}."
+                        )
+                    else:
+                        msg = (
+                            f"Cannot bound `{ast.unparse(stmt.target)} {op_cls.op_symbol} ...` on line {stmt.lineno} "
+                            f"with operand types `{lk or 'unknown'}` and `{rk or 'unknown'}`."
+                        )
                     hints.append(
                         Hint(
                             code=ReasonCode.COMPLEXITY_UNPROVEN,
-                            message=(
-                                f"Cannot bound augmented operator `{type(stmt.op).__name__}` "
-                                f"in `{ast.unparse(stmt)}` on line {stmt.lineno}."
-                            ),
+                            message=msg,
                             location=SourceLocation.from_node(fn.filename, stmt),
-                            suggestion="Restrict non-name augmented assignments to supported numeric scalar operators.",
+                            suggestion=op_cls.suggestion,
                         )
                     )
                     return None
@@ -5345,7 +4984,9 @@ def _infer_stmts_impl(
                 upper, lower = upper.add(cb.upper), lower.add(cb.lower)
                 _apply_named_exprs(stmt.value)
                 _apply_mutations(stmt.value)
-            return _StmtFlowResult(CostBound(upper, lower), sizes, types, static_types, True)
+            return _StmtFlowResult(
+                CostBound(upper, lower), sizes, types, static_types, True, None, frozenset()
+            )
         elif isinstance(stmt, ast.Raise):
             if stmt.exc is not None:
                 ec = _ec(stmt.exc)
@@ -5357,7 +4998,9 @@ def _infer_stmts_impl(
                 if cc is None:
                     return None
                 upper, lower = upper.add(cc.upper), lower.add(cc.lower)
-            return _StmtFlowResult(CostBound(upper, lower), sizes, types, static_types, True)
+            return _StmtFlowResult(
+                CostBound(upper, lower), sizes, types, static_types, True, None, frozenset()
+            )
         elif isinstance(stmt, ast.Assert):
             tc = _ec(stmt.test)
             if tc is None:
@@ -5428,7 +5071,9 @@ def _infer_stmts_impl(
             if stmt.orelse:
                 lower = lower.add(_min_comparable(br.bound.lower, er.bound.lower))
             if br.terminated and er.terminated:
-                return _StmtFlowResult(CostBound(upper, lower), sizes, types, static_types, True)
+                return _StmtFlowResult(
+                    CostBound(upper, lower), sizes, types, static_types, True, None, frozenset()
+                )
             if br.terminated:
                 sizes, types, static_types = er.sizes, er.types, er.static_types
             elif er.terminated:
@@ -5439,8 +5084,15 @@ def _infer_stmts_impl(
                 static_types = {
                     k: v for k, v in br.static_types.items() if er.static_types.get(k) == v
                 }
-            if br.terminated != er.terminated:
-                cond_b = None
+            need_cond = (
+                (br.terminated != er.terminated)
+                or (br.exit_pre is not cur_pre)
+                or (er.exit_pre is not cur_pre)
+                or (br.exit_unbounded != cur_unbounded)
+                or (er.exit_unbounded != cur_unbounded)
+            )
+            cond_b = None
+            if need_cond:
                 test_has_walrus = any(isinstance(n, ast.NamedExpr) for n in ast.walk(stmt.test))
                 if not test_has_walrus and pre_ctx is not None and param_syms is not None:
                     test_mod = collect_modified_vars(
@@ -5460,13 +5112,47 @@ def _infer_stmts_impl(
                         cond_b = truthy_bool(tsv)
                     if cond_b is None:
                         del pre_ctx.axioms[axioms_b:]
-                if cond_b is not None:
+            if br.terminated and not er.terminated:
+                if (
+                    cond_b is not None
+                    and er.exit_pre is not None
+                    and pre_ctx is not None
+                    and param_syms is not None
+                ):
                     z3 = require_z3()
-                    surv_pre = conjoin(cur_pre, z3.Not(cond_b) if br.terminated else cond_b)
-                    cur_pre = surv_pre
-                    assert pre_ctx is not None and param_syms is not None
+                    cur_pre = conjoin(er.exit_pre, z3.Not(cond_b))
                     cur_unbounded = _compute_unbounded_params(param_syms, cur_pre, pre_ctx.axioms, timeout_ms)
                 else:
+                    cur_pre = None
+                    cur_unbounded = frozenset()
+            elif er.terminated and not br.terminated:
+                if (
+                    cond_b is not None
+                    and br.exit_pre is not None
+                    and pre_ctx is not None
+                    and param_syms is not None
+                ):
+                    z3 = require_z3()
+                    cur_pre = conjoin(br.exit_pre, cond_b)
+                    cur_unbounded = _compute_unbounded_params(param_syms, cur_pre, pre_ctx.axioms, timeout_ms)
+                else:
+                    cur_pre = None
+                    cur_unbounded = frozenset()
+            elif need_cond:
+                if (
+                    br.exit_pre is not None
+                    and er.exit_pre is not None
+                    and pre_ctx is not None
+                    and param_syms is not None
+                ):
+                    z3 = require_z3()
+                    if cond_b is not None:
+                        cur_pre = z3.Or(conjoin(cond_b, br.exit_pre), conjoin(z3.Not(cond_b), er.exit_pre))
+                    else:
+                        cur_pre = z3.Or(br.exit_pre, er.exit_pre)
+                    cur_unbounded = _compute_unbounded_params(param_syms, cur_pre, pre_ctx.axioms, timeout_ms)
+                else:
+                    cur_pre = None
                     cur_unbounded = frozenset()
         elif isinstance(stmt, ast.For):
             ic = _ec(stmt.iter)
@@ -5697,7 +5383,12 @@ def _infer_stmts_impl(
             sizes, types, static_types = wr.sizes, wr.types, wr.static_types
             upper, lower = upper.add(wr.bound.upper), lower.add(wr.bound.lower)
             if wr.terminated:
-                return _StmtFlowResult(CostBound(upper, lower), sizes, types, static_types, True)
+                return _StmtFlowResult(
+                    CostBound(upper, lower), sizes, types, static_types, True, None, frozenset()
+                )
+            if wr.exit_pre is not cur_pre or wr.exit_unbounded != cur_unbounded:
+                cur_pre = wr.exit_pre
+                cur_unbounded = wr.exit_unbounded if wr.exit_unbounded is not None else frozenset()
         elif isinstance(stmt, (ast.Try, ast.TryStar)):
             br = _sub(stmt.body, dict(sizes), dict(types), dict(static_types))
             if br is None:
@@ -5773,7 +5464,9 @@ def _infer_stmts_impl(
                 upper = upper.add(fr.bound.upper)
                 lower = lower.add(fr.bound.lower)
                 if fr.terminated:
-                    return _StmtFlowResult(CostBound(upper, lower), sizes, types, static_types, True)
+                    return _StmtFlowResult(
+                        CostBound(upper, lower), sizes, types, static_types, True, None, frozenset()
+                    )
         elif isinstance(stmt, ast.Match):
             sc = _ec(stmt.subject)
             if sc is None:
@@ -5901,7 +5594,9 @@ def _infer_stmts_impl(
             collect_modified_vars([stmt], alias_map=alias_map, callee_mutates_arg=callee_mut)
         )
 
-    return _StmtFlowResult(CostBound(upper, lower), sizes, types, static_types, False)
+    return _StmtFlowResult(
+        CostBound(upper, lower), sizes, types, static_types, False, cur_pre, cur_unbounded
+    )
 
 
 def _update_expr_mutation_sizes(

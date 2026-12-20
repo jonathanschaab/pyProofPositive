@@ -9,7 +9,6 @@ from guarantees.analyzer.backends.probabilistic import _stmts_may_raise_at_runti
 from guarantees.analyzer.callgraph import CallGraph
 from guarantees.analyzer.lowering import lower_to_ssa
 from guarantees.analyzer.parser import parse_source
-from guarantees.analyzer.stubs import StubRegistry
 from tests.conftest import find_check
 
 
@@ -91,7 +90,7 @@ def _may_raise(src: str) -> bool:
     cg = CallGraph.build([mod])
     cfg = lower_to_ssa(fn, mod)
     fn_sid = mod.scope.get_scope(fn.node).node_id
-    return _stmts_may_raise_at_runtime(fn.node.body, mod, fn_sid, cg, StubRegistry(), cfg)
+    return _stmts_may_raise_at_runtime(fn.node.body, mod, fn_sid, cg, cfg)
 
 
 @pytest.mark.parametrize(
