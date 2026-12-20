@@ -11,7 +11,9 @@ from guarantees.specs import GuaranteeKind
 
 _LOG = logging.getLogger(__name__)
 _BUILTINS_STUBS_DIR = Path(__file__).parent / "builtins_stubs"
-_CONTAINER_TYPES: frozenset[str] = frozenset({"list", "dict", "set", "str", "tuple", "bytes"})
+_CONTAINER_TYPES: frozenset[str] = frozenset(
+    {"list", "dict", "set", "frozenset", "str", "tuple", "bytes", "bytearray"}
+)
 
 
 def _registry_key(name: str) -> str:

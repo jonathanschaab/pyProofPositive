@@ -445,6 +445,14 @@ class UnpackTarget:
 
 @dataclass(frozen=True, slots=True)
 class PhiInstr:
+    """SSA merge node joining predecessor definitions into ``target``.
+
+    Note: for exception-handler entry blocks produced by ``_lower_try``,
+    ``incoming`` records a conservative summary edge pairing ``body_entry_bb``
+    with ``b_end`` rather than every intermediate potentially-raising block.
+    Consumers must not assume strict SSA dominance on exception-entry phis.
+    """
+
     target: SSAVar
     incoming: tuple[tuple[int, SSAVar], ...]
     location: SourceLocation
@@ -866,6 +874,16 @@ class LoopIR:
 
 @dataclass(frozen=True, slots=True)
 class TryIR:
+    """Structured metadata describing a lowered ``try`` / ``try*`` statement.
+
+    Invariant on ``handler_entry_ids``: entry ``PhiInstr`` nodes placed in
+    each handler block use a conservative summary edge pairing
+    ``body_entry_id`` and the body-exit block (``b_end``) rather than enumerating
+    every intermediate potentially-raising block inside ``body_ids``.
+    Downstream consumers must not assume strict SSA dominance on exception-entry
+    phis.
+    """
+
     try_id: int
     body_entry_id: int
     body_ids: tuple[int, ...]

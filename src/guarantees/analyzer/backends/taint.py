@@ -2512,7 +2512,7 @@ def _run_taint_cfg(
                             location=SourceLocation.from_node(fn.filename, ins.cond),
                             kind="branch",
                             secret_sources=cv.taint,
-                            expr=ins.cond if (is_top_level and not is_loop_hdr) else None,
+                            expr=ins.cond if is_top_level else None,
                         )
                     )
                 cur_branch_taint.update(pc | cv.taint)
@@ -2527,7 +2527,7 @@ def _run_taint_cfg(
                             location=SourceLocation.from_node(fn.filename, ins.subject),
                             kind="branch",
                             secret_sources=sv.taint,
-                            expr=None,
+                            expr=ins.subject if is_top_level else None,
                         )
                     )
                 c_vt, c_vc, c_vty, c_ct, c_gt = dict(vt), dict(vc), dict(vty), dict(ct), dict(gt)

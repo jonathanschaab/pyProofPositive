@@ -3594,28 +3594,114 @@ def _find_iterable_mutation(
             return r is not None and r in holders
         return False
 
+    def _target_has_slice_mutation(tgt: ast.AST) -> bool:
+        if isinstance(tgt, (ast.Tuple, ast.List)):
+            return any(_target_has_slice_mutation(e) for e in tgt.elts)
+        if isinstance(tgt, ast.Starred):
+            return _target_has_slice_mutation(tgt.value)
+        return (
+            isinstance(tgt, ast.Subscript)
+            and isinstance(tgt.slice, ast.Slice)
+            and _refers_to_iter_target(tgt.value)
+        )
+
+    def _target_has_del_mutation(tgt: ast.AST) -> bool:
+        if isinstance(tgt, (ast.Tuple, ast.List)):
+            return any(_target_has_del_mutation(e) for e in tgt.elts)
+        return isinstance(tgt, ast.Subscript) and _refers_to_iter_target(tgt.value)
+
+    def _body_has_shrinking_mutation() -> bool:
+        for node in iter_body_nodes(loop_body):
+            if isinstance(node, ast.Call):
+                if isinstance(node.func, ast.Attribute) and node.func.attr in ("pop", "clear", "remove"):
+                    if is_unbound_container_call(node, mod, fn_sid):
+                        target_arg = node.args[0] if node.args else None
+                        if target_arg is None:
+                            for kw in node.keywords:
+                                if kw.arg == "self":
+                                    target_arg = kw.value
+                                    break
+                        if target_arg is not None and _refers_to_iter_target(target_arg):
+                            return True
+                    elif _refers_to_iter_target(node.func.value):
+                        return True
+            elif isinstance(node, ast.Delete):
+                if any(_target_has_del_mutation(tgt) for tgt in node.targets):
+                    return True
+            elif isinstance(node, ast.Assign):
+                if any(_target_has_slice_mutation(tgt) for tgt in node.targets):
+                    return True
+            elif isinstance(node, ast.AnnAssign) and node.value is not None:
+                if _target_has_slice_mutation(node.target):
+                    return True
+            elif isinstance(node, ast.AugAssign):
+                if _target_has_slice_mutation(node.target):
+                    return True
+        return False
+
+    def _is_nonzero_num_const(expr: ast.expr) -> bool:
+        if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, (ast.UAdd, ast.USub)):
+            return _is_nonzero_num_const(expr.operand)
+        return (
+            isinstance(expr, ast.Constant)
+            and isinstance(expr.value, (int, float))
+            and not isinstance(expr.value, bool)
+            and expr.value != 0
+        )
+
+    def _body_may_raise_outside_call(ignore_call: ast.Call) -> bool:
+        for node in iter_body_nodes(loop_body):
+            if node is ignore_call:
+                continue
+            if isinstance(
+                node,
+                (ast.Call, ast.Assert, ast.Delete, ast.Subscript, ast.Await, ast.Yield, ast.YieldFrom),
+            ):
+                return True
+            if isinstance(node, ast.BinOp):
+                if isinstance(node.op, (ast.Div, ast.FloorDiv, ast.Mod)):
+                    if not _is_nonzero_num_const(node.right):
+                        return True
+                elif isinstance(node.op, (ast.Pow, ast.LShift)):
+                    rc = const_int(node.right)
+                    if rc is None or rc < 0:
+                        return True
+            elif isinstance(node, ast.AugAssign):
+                if isinstance(node.op, (ast.Div, ast.FloorDiv, ast.Mod)):
+                    if not _is_nonzero_num_const(node.value):
+                        return True
+                elif isinstance(node.op, (ast.Pow, ast.LShift)):
+                    rc = const_int(node.value)
+                    if rc is None or rc < 0:
+                        return True
+        return False
+
     # 2. Check unconditional top-level growth on a `must_alias` before any control-flow exit.
-    for stmt in loop_body:
-        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
-            call = stmt.value
-            if isinstance(call.func, ast.Attribute) and call.func.attr in ("append", "insert"):
-                if is_unbound_container_call(call, mod, fn_sid):
-                    if call.args and _refers_to_iter_target(call.args[0], strict_must=True):
+    # Only prove definite non-termination when the loop body has no loop exits, no shrinking
+    # mutations on any alias/holder, and no other potentially raising operations.
+    body_can_stop_unconditionally = has_loop_exit(loop_body) or _body_has_shrinking_mutation()
+    if not body_can_stop_unconditionally:
+        for stmt in loop_body:
+            if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+                call = stmt.value
+                if isinstance(call.func, ast.Attribute) and call.func.attr in ("append", "insert"):
+                    is_must_growth = False
+                    if is_unbound_container_call(call, mod, fn_sid):
+                        is_must_growth = bool(
+                            call.args and _refers_to_iter_target(call.args[0], strict_must=True)
+                        )
+                    else:
+                        is_must_growth = _refers_to_iter_target(call.func.value, strict_must=True)
+                    if is_must_growth and not _body_may_raise_outside_call(call):
                         return (
                             True,
                             SourceLocation.from_node(fn.filename, stmt),
                             f"`{ast.unparse(call)}`",
                         )
-                elif _refers_to_iter_target(call.func.value, strict_must=True):
-                    return (
-                        True,
-                        SourceLocation.from_node(fn.filename, stmt),
-                        f"`{ast.unparse(call)}`",
-                    )
-        if _stmts_may_exit_early([stmt]) or isinstance(
-            stmt, (ast.If, ast.Match, ast.Try, ast.TryStar, ast.For, ast.AsyncFor, ast.While)
-        ):
-            break
+            if _stmts_may_exit_early([stmt]) or isinstance(
+                stmt, (ast.If, ast.Match, ast.Try, ast.TryStar, ast.For, ast.AsyncFor, ast.While)
+            ):
+                break
 
     # 3. Check ALL possible mutations anywhere inside `loop_body`.
     def _check_write_target(tgt: ast.AST, node_for_loc: ast.AST) -> tuple[bool, SourceLocation, str] | None:

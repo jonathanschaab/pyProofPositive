@@ -1096,18 +1096,29 @@ def _verify_relational_pair_violation(
     bmc_truncated: bool = False,
 ) -> WitnessValidationResult:
     """Confirm no admissible interpretation of abstract calls satisfies a relational property."""
-    if not abstract_sources:
+    if not abstract_sources and not may_raise_flags:
         return WitnessValidationResult(WitnessValidationStatus.DEFINITE)
+    eff_sources = (
+        abstract_sources
+        if abstract_sources
+        else (
+            AbstractSource(
+                label="may_raise",
+                location=location,
+                reason="callee may raise an allowed exception",
+            ),
+        )
+    )
     if has_unsupported or bmc_truncated:
         return WitnessValidationResult(
             WitnessValidationStatus.OVERAPPROXIMATED,
-            hint=build_overapprox_hint(abstract_sources, location, guarantee=guarantee),
+            hint=build_overapprox_hint(eff_sources, location, guarantee=guarantee),
         )
     pin_clauses = pin_inputs_from_model(model, pin_params)
     if pin_clauses is None:
         return WitnessValidationResult(
             WitnessValidationStatus.OVERAPPROXIMATED,
-            hint=build_overapprox_hint(abstract_sources, location, guarantee=guarantee),
+            hint=build_overapprox_hint(eff_sources, location, guarantee=guarantee),
         )
     if may_raise_flags:
         reach_clauses = (
@@ -1119,7 +1130,7 @@ def _verify_relational_pair_violation(
         if rv != z3.sat:
             return WitnessValidationResult(
                 WitnessValidationStatus.OVERAPPROXIMATED,
-                hint=build_overapprox_hint(abstract_sources, location, guarantee=guarantee),
+                hint=build_overapprox_hint(eff_sources, location, guarantee=guarantee),
             )
     for alt_r1 in other_r1s:
         if z3.is_false(alt_r1.path_cond):
@@ -1130,7 +1141,7 @@ def _verify_relational_pair_violation(
         if av != z3.unsat:
             return WitnessValidationResult(
                 WitnessValidationStatus.OVERAPPROXIMATED,
-                hint=build_overapprox_hint(abstract_sources, location, guarantee=guarantee),
+                hint=build_overapprox_hint(eff_sources, location, guarantee=guarantee),
             )
     for cr1, cr2, sat_prop in candidate_pairs:
         if z3.is_false(cr1.path_cond) or z3.is_false(cr2.path_cond):
@@ -1138,7 +1149,7 @@ def _verify_relational_pair_violation(
         if sat_prop is None:
             return WitnessValidationResult(
                 WitnessValidationStatus.OVERAPPROXIMATED,
-                hint=build_overapprox_hint(abstract_sources, location, guarantee=guarantee),
+                hint=build_overapprox_hint(eff_sources, location, guarantee=guarantee),
             )
         if z3.is_false(sat_prop):
             continue
@@ -1148,7 +1159,7 @@ def _verify_relational_pair_violation(
         if sv != z3.unsat:
             return WitnessValidationResult(
                 WitnessValidationStatus.OVERAPPROXIMATED,
-                hint=build_overapprox_hint(abstract_sources, location, guarantee=guarantee),
+                hint=build_overapprox_hint(eff_sources, location, guarantee=guarantee),
             )
     return WitnessValidationResult(WitnessValidationStatus.DEFINITE)
 
@@ -1315,6 +1326,67 @@ def _secret_witness_pair(
     return witness
 
 
+def _validate_rel_witness(
+    *,
+    model: Any,
+    p1: Mapping[str, SymVal],
+    p2: Mapping[str, SymVal],
+    axioms: Sequence[Any],
+    base_clauses: Sequence[Any],
+    bad_cond: Any,
+    good_cond: Any,
+    abstract_sources: Sequence[AbstractSource],
+    may_raise_flags: Sequence[Any],
+    has_unsupported: bool,
+    bmc_truncated: bool,
+    location: SourceLocation,
+    guarantee: str,
+    timeout_ms: int,
+    z3: Any,
+) -> Hint | None:
+    """Confirm ``bad_cond`` holds across all admissible over-approximation interpretations at ``model``'s inputs."""
+    if not abstract_sources and not may_raise_flags:
+        return None
+    eff_sources = (
+        abstract_sources
+        if abstract_sources
+        else (
+            AbstractSource(
+                label="may_raise",
+                location=location,
+                reason="callee may raise an allowed exception",
+            ),
+        )
+    )
+    if has_unsupported or bmc_truncated:
+        return build_overapprox_hint(eff_sources, location, guarantee=guarantee)
+    pin_params = {
+        **{f"__r1_{k}": v for k, v in p1.items()},
+        **{f"__r2_{k}": v for k, v in p2.items()},
+    }
+    pin_clauses = pin_inputs_from_model(model, pin_params)
+    if pin_clauses is None:
+        return build_overapprox_hint(eff_sources, location, guarantee=guarantee)
+    if may_raise_flags:
+        rv, _, _, _ = _check_cond_sat(
+            axioms,
+            (*pin_clauses, *base_clauses, bad_cond, *(z3.Not(fl) for fl in may_raise_flags)),
+            timeout_ms,
+            z3,
+        )
+        if rv != z3.sat:
+            return build_overapprox_hint(eff_sources, location, guarantee=guarantee)
+    av, _, _, _ = _check_cond_sat(
+        axioms,
+        (*pin_clauses, *base_clauses, good_cond),
+        timeout_ms,
+        z3,
+    )
+    if av != z3.unsat:
+        return build_overapprox_hint(eff_sources, location, guarantee=guarantee)
+    return None
+
+
 def _check_relational_obligations(
     fn: ParsedFunction,
     gname: str,
@@ -1361,6 +1433,10 @@ def _check_relational_obligations(
 
     obs1 = [o for o in run1.obligations if o.aborts_normal_flow and not o.is_may_raise]
     obs2 = [o for o in run2.obligations if o.aborts_normal_flow and not o.is_may_raise]
+    combined_abs = (*run1.abstract_sources, *run2.abstract_sources)
+    combined_may_raise = (*run1.may_raise_flags, *run2.may_raise_flags)
+    has_unsup = bool(run1.unsupported or run2.unsupported)
+    is_trunc = run1.bmc_truncated or run2.bmc_truncated
 
     # Case A: one execution aborts with an uncaught exception while the other returns normally.
     for ob1 in obs1:
@@ -1381,6 +1457,26 @@ def _check_relational_obligations(
             assert model is not None
             if allow_bmc_defer and (any_ind or ob1.from_inductive_loop or r2.from_inductive_loop):
                 need_bmc = True
+                continue
+            ov_hint = _validate_rel_witness(
+                model=model,
+                p1=p1,
+                p2=p2,
+                axioms=axioms,
+                base_clauses=(),
+                bad_cond=conjoin(f1, r2.path_cond),
+                good_cond=z3.Or(z3.Not(f1), z3.Not(r2.path_cond)),
+                abstract_sources=combined_abs,
+                may_raise_flags=combined_may_raise,
+                has_unsupported=has_unsup,
+                bmc_truncated=is_trunc,
+                location=ob1.location,
+                guarantee=gname,
+                timeout_ms=timeout_ms,
+                z3=z3,
+            )
+            if ov_hint is not None:
+                hints.append(ov_hint)
                 continue
             ret2_val = _safe_extract_val(model, r2.val, z3)
             witness = _secret_witness_pair(
@@ -1440,6 +1536,26 @@ def _check_relational_obligations(
             assert model is not None
             if allow_bmc_defer and (any_ind or ob1.from_inductive_loop or ob2.from_inductive_loop):
                 need_bmc = True
+                continue
+            ov_hint = _validate_rel_witness(
+                model=model,
+                p1=p1,
+                p2=p2,
+                axioms=axioms,
+                base_clauses=(),
+                bad_cond=conjoin(f1, f2),
+                good_cond=z3.Or(z3.Not(f1), z3.Not(f2)),
+                abstract_sources=combined_abs,
+                may_raise_flags=combined_may_raise,
+                has_unsupported=has_unsup,
+                bmc_truncated=is_trunc,
+                location=ob1.location,
+                guarantee=gname,
+                timeout_ms=timeout_ms,
+                z3=z3,
+            )
+            if ov_hint is not None:
+                hints.append(ov_hint)
                 continue
             if c1 != c2:
                 witness = _secret_witness_pair(
@@ -3504,6 +3620,8 @@ def _run_observing_cfg(
     obs_start = len(shared_ctx.obligations)
     fp_start = len(shared_ctx.float_obligations)
     unsup_start = len(shared_ctx.unsupported)
+    abs_start = len(shared_ctx.abstract_sources)
+    mr_start = len(shared_ctx.may_raise_flags)
     hints: list[Hint] = []
 
     param_syms: dict[str, SymVal] = {}
@@ -3640,6 +3758,8 @@ def _run_observing_cfg(
         bmc_truncated=runner.bmc_truncated,
         raises=[o for o in run_obs if o.reason_code is ReasonCode.UNHANDLED_RAISE],
         unsupported=run_unsup,
+        abstract_sources=list(shared_ctx.abstract_sources[abs_start:]),
+        may_raise_flags=list(shared_ctx.may_raise_flags[mr_start:]),
     )
     return (summary, runner.observations, finished, runner.trace_obligations)
 
@@ -3661,6 +3781,10 @@ def _check_trace_exception_timing(
     *,
     allow_bmc_defer: bool,
     used_induction: bool,
+    abstract_sources: Sequence[AbstractSource] = (),
+    may_raise_flags: Sequence[Any] = (),
+    has_unsupported: bool = False,
+    bmc_truncated: bool = False,
 ) -> tuple[CheckResult | None, bool, list[Hint], tuple[ReasonCode, str] | None]:
     """Ensure even caught exceptions (inside ``try/except``) fire identically on both runs."""
     def _group_key(ob: SafetyObligation) -> tuple[str, int, int, str, tuple[str, ...]]:
@@ -3704,6 +3828,26 @@ def _check_trace_exception_timing(
             assert model is not None
             if allow_bmc_defer and grp_ind:
                 need_bmc = True
+                continue
+            ov_hint = _validate_rel_witness(
+                model=model,
+                p1=p1,
+                p2=p2,
+                axioms=axioms,
+                base_clauses=(pre1, pre2),
+                bad_cond=(f1 != f2),
+                good_cond=(f1 == f2),
+                abstract_sources=abstract_sources,
+                may_raise_flags=may_raise_flags,
+                has_unsupported=has_unsupported,
+                bmc_truncated=bmc_truncated,
+                location=sample.location,
+                guarantee="constant_time",
+                timeout_ms=timeout_ms,
+                z3=z3,
+            )
+            if ov_hint is not None:
+                hints.append(ov_hint)
                 continue
             witness = _secret_witness_pair(model, p1, p2, secrets, z3, {"exception": sample.exc_type})
             return (
@@ -4346,7 +4490,12 @@ def _eval_special_header_finding(
             )
             for o in obs1
         ] + sum1.returns,
-        [*sum1.obligations, *extra_obs1], [], [], loop_used_induction=sum1.loop_used_induction,
+        [*sum1.obligations, *extra_obs1],
+        [],
+        [],
+        loop_used_induction=sum1.loop_used_induction,
+        abstract_sources=list(sum1.abstract_sources),
+        may_raise_flags=list(sum1.may_raise_flags),
     )
     hdr_sum2 = ExecutionSummary(
         sum2.param_syms, sum2.precondition, list(shared_ctx.axioms),
@@ -4360,7 +4509,12 @@ def _eval_special_header_finding(
             )
             for o in obs2
         ] + sum2.returns,
-        [*sum2.obligations, *extra_obs2], [], [], loop_used_induction=sum2.loop_used_induction,
+        [*sum2.obligations, *extra_obs2],
+        [],
+        [],
+        loop_used_induction=sum2.loop_used_induction,
+        abstract_sources=list(sum2.abstract_sources),
+        may_raise_flags=list(sum2.may_raise_flags),
     )
     ob_res, ob_bmc, ob_hints, ob_unk = _check_relational_obligations(
         fn, "constant_time", finding.code, hdr_sum1, hdr_sum2, p1, p2, secrets,
@@ -4461,6 +4615,10 @@ def _compare_site_observations(
     *,
     allow_bmc_defer: bool,
     used_induction: bool,
+    abstract_sources: Sequence[AbstractSource] = (),
+    may_raise_flags: Sequence[Any] = (),
+    has_unsupported: bool = False,
+    bmc_truncated: bool = False,
 ) -> tuple[CheckResult | None, bool, list[Hint], tuple[ReasonCode, str] | None]:
     """Compare reachability and timing-observable obligations grouped by enclosing loop iter."""
     need_bmc = False
@@ -4490,6 +4648,26 @@ def _compare_site_observations(
             assert rm is not None
             if allow_bmc_defer and grp_ind:
                 need_bmc = True
+                continue
+            ov_hint = _validate_rel_witness(
+                model=rm,
+                p1=p1,
+                p2=p2,
+                axioms=shared_ctx.axioms,
+                base_clauses=(pre1, pre2),
+                bad_cond=(r1_cond != r2_cond),
+                good_cond=(r1_cond == r2_cond),
+                abstract_sources=abstract_sources,
+                may_raise_flags=may_raise_flags,
+                has_unsupported=has_unsupported,
+                bmc_truncated=bmc_truncated,
+                location=finding.location,
+                guarantee="constant_time",
+                timeout_ms=timeout_ms,
+                z3=z3,
+            )
+            if ov_hint is not None:
+                hints.append(ov_hint)
                 continue
             witness = _secret_witness_pair(rm, p1, p2, secrets, z3)
             return (
@@ -4561,6 +4739,26 @@ def _compare_site_observations(
                         assert model is not None
                         if allow_bmc_defer and pair_ind:
                             need_bmc = True
+                            continue
+                        ov_hint = _validate_rel_witness(
+                            model=model,
+                            p1=p1,
+                            p2=p2,
+                            axioms=shared_ctx.axioms,
+                            base_clauses=(),
+                            bad_cond=conjoin(o1.path_cond, conjoin(o2.path_cond, diff)),
+                            good_cond=z3.Or(z3.Not(o1.path_cond), z3.Not(o2.path_cond), z3.Not(diff)),
+                            abstract_sources=abstract_sources,
+                            may_raise_flags=may_raise_flags,
+                            has_unsupported=has_unsupported,
+                            bmc_truncated=bmc_truncated,
+                            location=finding.location,
+                            guarantee="constant_time",
+                            timeout_ms=timeout_ms,
+                            z3=z3,
+                        )
+                        if ov_hint is not None:
+                            hints.append(ov_hint)
                             continue
                         witness = _secret_witness_pair(model, p1, p2, secrets, z3)
                         return (
@@ -4716,6 +4914,10 @@ def _eval_constant_time_pass(
         z3,
         allow_bmc_defer=allow_defer,
         used_induction=used_ind,
+        abstract_sources=(*run1.abstract_sources, *run2.abstract_sources),
+        may_raise_flags=(*run1.may_raise_flags, *run2.may_raise_flags),
+        has_unsupported=bool(run1.unsupported or run2.unsupported),
+        bmc_truncated=run1.bmc_truncated or run2.bmc_truncated,
     )
     if tr_res is not None:
         return _RelPassOutcome(result=tr_res, used_induction=used_ind)
@@ -4744,6 +4946,10 @@ def _eval_constant_time_pass(
             z3,
             allow_bmc_defer=allow_defer,
             used_induction=used_ind,
+            abstract_sources=(*run1.abstract_sources, *run2.abstract_sources),
+            may_raise_flags=(*run1.may_raise_flags, *run2.may_raise_flags),
+            has_unsupported=bool(run1.unsupported or run2.unsupported),
+            bmc_truncated=run1.bmc_truncated or run2.bmc_truncated,
         )
         if f_res is not None:
             return _RelPassOutcome(result=f_res, used_induction=used_ind)

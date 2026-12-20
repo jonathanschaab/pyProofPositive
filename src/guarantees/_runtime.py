@@ -5,6 +5,7 @@ from __future__ import annotations
 import array
 import cmath
 import collections
+import collections.abc
 import decimal
 import functools
 import inspect
@@ -100,7 +101,7 @@ def _has_active_runtime_check(specs: tuple[GuaranteeSpec, ...]) -> bool:
 
 def get_guarantees(fn: Any) -> tuple[GuaranteeSpec, ...]:
     """Return the immutable tuple of guarantees attached to ``fn`` in top-to-bottom order."""
-    if isinstance(fn, (staticmethod, classmethod)):
+    if isinstance(fn, (staticmethod, classmethod, types.MethodType)):
         fn = fn.__func__
     try:
         obj_dict = object.__getattribute__(fn, "__dict__")
@@ -329,18 +330,32 @@ def _matches_strict_type(value: Any, expected: Any) -> bool:
             return len(value) == 0
         if not targs:
             return True
-        if origin in (list, set, frozenset) and len(targs) == 1:
-            return all(_matches_strict_type(item, targs[0]) for item in value)
-        if origin is dict and len(targs) == 2:
-            return all(
-                _matches_strict_type(k, targs[0]) and _matches_strict_type(v, targs[1])
-                for k, v in value.items()
-            )
         if origin is tuple:
             if len(targs) == 2 and targs[1] is Ellipsis:
                 return all(_matches_strict_type(item, targs[0]) for item in value)
             return len(value) == len(targs) and all(
                 _matches_strict_type(item, arm) for item, arm in zip(value, targs)
+            )
+        if len(targs) == 1 and (
+            origin in (list, set, frozenset)
+            or issubclass(
+                origin,
+                (
+                    collections.abc.Sequence,
+                    collections.abc.MutableSequence,
+                    collections.abc.Set,
+                    collections.abc.MutableSet,
+                ),
+            )
+        ):
+            return all(_matches_strict_type(item, targs[0]) for item in value)
+        if len(targs) == 2 and (
+            origin is dict
+            or issubclass(origin, (collections.abc.Mapping, collections.abc.MutableMapping))
+        ):
+            return all(
+                _matches_strict_type(k, targs[0]) and _matches_strict_type(v, targs[1])
+                for k, v in value.items()
             )
         return True
     if isinstance(expected, tuple):
@@ -594,22 +609,26 @@ def _build_wrapper(
     if inspect.isasyncgenfunction(orig):
 
         @functools.wraps(orig)
-        async def asyncgen_wrapper(*args: Any, **kwargs: Any) -> Any:
+        def asyncgen_wrapper(*args: Any, **kwargs: Any) -> Any:
             arg_map, _ = _run_pre(args, kwargs)
-            pending: GuaranteeViolationError | None = None
-            agen = orig(*args, **kwargs)
-            try:
-                async for item in agen:
-                    yield item
-            except GeneratorExit:
-                await agen.aclose()
-                raise
-            except BaseException as exc:  # noqa: BLE001
-                pending = _check_exc(exc, arg_map)
-                if pending is None:
+
+            async def _agen() -> Any:
+                pending: GuaranteeViolationError | None = None
+                agen = orig(*args, **kwargs)
+                try:
+                    async for item in agen:
+                        yield item
+                except GeneratorExit:
+                    await agen.aclose()
                     raise
-            if pending is not None:
-                raise pending
+                except BaseException as exc:  # noqa: BLE001
+                    pending = _check_exc(exc, arg_map)
+                    if pending is None:
+                        raise
+                if pending is not None:
+                    raise pending
+
+            return _agen()
 
         return _register(asyncgen_wrapper)
 
@@ -618,17 +637,21 @@ def _build_wrapper(
         @functools.wraps(orig)
         def gen_wrapper(*args: Any, **kwargs: Any) -> Any:
             arg_map, _ = _run_pre(args, kwargs)
-            pending: GuaranteeViolationError | None = None
-            try:
-                return (yield from orig(*args, **kwargs))
-            except GeneratorExit:
-                raise
-            except BaseException as exc:  # noqa: BLE001
-                pending = _check_exc(exc, arg_map)
-                if pending is None:
+
+            def _gen() -> Any:
+                pending: GuaranteeViolationError | None = None
+                try:
+                    return (yield from orig(*args, **kwargs))
+                except GeneratorExit:
                     raise
-            if pending is not None:
-                raise pending
+                except BaseException as exc:  # noqa: BLE001
+                    pending = _check_exc(exc, arg_map)
+                    if pending is None:
+                        raise
+                if pending is not None:
+                    raise pending
+
+            return _gen()
 
         return _register(gen_wrapper)
 

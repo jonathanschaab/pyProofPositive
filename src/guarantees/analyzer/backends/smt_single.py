@@ -655,22 +655,50 @@ def verify_definite_obligation_violation(
     has_unsupported: bool = False,
     bmc_truncated: bool = False,
     disallowed_may_raise_conds: Sequence[Any] = (),
+    may_raise_flags: Sequence[Any] = (),
 ) -> WitnessValidationResult:
     """Confirm ``path_cond ∧ trigger_cond`` (or an uncaught disallowed exception) MUST hold at ``model``'s inputs."""
-    if not abstract_sources:
+    if not abstract_sources and not may_raise_flags:
         return WitnessValidationResult(WitnessValidationStatus.DEFINITE)
+    eff_sources = (
+        abstract_sources
+        if abstract_sources
+        else (
+            AbstractSource(
+                label="may_raise",
+                location=location,
+                reason="callee may raise an allowed exception",
+            ),
+        )
+    )
     if has_unsupported or bmc_truncated:
         return WitnessValidationResult(
             WitnessValidationStatus.OVERAPPROXIMATED,
-            hint=build_overapprox_hint(abstract_sources, location, guarantee=guarantee),
+            hint=build_overapprox_hint(eff_sources, location, guarantee=guarantee),
         )
     pin_clauses = pin_inputs_from_model(model, param_syms)
     if pin_clauses is None:
         return WitnessValidationResult(
             WitnessValidationStatus.OVERAPPROXIMATED,
-            hint=build_overapprox_hint(abstract_sources, location, guarantee=guarantee),
+            hint=build_overapprox_hint(eff_sources, location, guarantee=guarantee),
         )
     z3 = require_z3()
+    if may_raise_flags:
+        reach_solver = make_solver(timeout_ms)
+        for ax in axioms:
+            reach_solver.add(ax)
+        for pc in pin_clauses:
+            reach_solver.add(pc)
+        reach_solver.add(path_cond)
+        reach_solver.add(trigger_cond)
+        for flag in may_raise_flags:
+            reach_solver.add(z3.Not(flag))
+        r_verdict, _, _ = safe_solver_check(reach_solver, z3)
+        if r_verdict != z3.sat:
+            return WitnessValidationResult(
+                WitnessValidationStatus.OVERAPPROXIMATED,
+                hint=build_overapprox_hint(eff_sources, location, guarantee=guarantee),
+            )
     solver = make_solver(timeout_ms)
     for ax in axioms:
         solver.add(ax)
@@ -684,7 +712,7 @@ def verify_definite_obligation_violation(
         return WitnessValidationResult(WitnessValidationStatus.DEFINITE)
     return WitnessValidationResult(
         WitnessValidationStatus.OVERAPPROXIMATED,
-        hint=build_overapprox_hint(abstract_sources, location, guarantee=guarantee),
+        hint=build_overapprox_hint(eff_sources, location, guarantee=guarantee),
     )
 
 
@@ -704,18 +732,29 @@ def verify_definite_return_violation(
     extra_unsupported: bool = False,
 ) -> WitnessValidationResult:
     """Confirm NO admissible interpretation of abstract calls satisfies ``guarantee`` at ``model``'s inputs."""
-    if not abstract_sources:
+    if not abstract_sources and not summary.may_raise_flags:
         return WitnessValidationResult(WitnessValidationStatus.DEFINITE)
+    eff_sources = (
+        abstract_sources
+        if abstract_sources
+        else (
+            AbstractSource(
+                label="may_raise",
+                location=location,
+                reason="callee may raise an allowed exception",
+            ),
+        )
+    )
     if summary.unsupported or summary.bmc_truncated or extra_unsupported:
         return WitnessValidationResult(
             WitnessValidationStatus.OVERAPPROXIMATED,
-            hint=build_overapprox_hint(abstract_sources, location, guarantee=guarantee),
+            hint=build_overapprox_hint(eff_sources, location, guarantee=guarantee),
         )
     pin_clauses = pin_inputs_from_model(model, param_syms)
     if pin_clauses is None:
         return WitnessValidationResult(
             WitnessValidationStatus.OVERAPPROXIMATED,
-            hint=build_overapprox_hint(abstract_sources, location, guarantee=guarantee),
+            hint=build_overapprox_hint(eff_sources, location, guarantee=guarantee),
         )
     z3 = require_z3()
 
@@ -733,7 +772,7 @@ def verify_definite_return_violation(
         if r_verdict != z3.sat:
             return WitnessValidationResult(
                 WitnessValidationStatus.OVERAPPROXIMATED,
-                hint=build_overapprox_hint(abstract_sources, location, guarantee=guarantee),
+                hint=build_overapprox_hint(eff_sources, location, guarantee=guarantee),
             )
 
     # Confirm normal execution at pinned inputs must reach at least one return path
@@ -744,15 +783,13 @@ def verify_definite_return_violation(
     for pc in pin_clauses:
         no_ret_solver.add(pc)
     no_ret_solver.add(summary.precondition)
-    for flag in summary.may_raise_flags:
-        no_ret_solver.add(z3.Not(flag))
     for r_j in summary.returns:
         no_ret_solver.add(z3.Not(r_j.path_cond))
     nr_verdict, _, _ = safe_solver_check(no_ret_solver, z3)
     if nr_verdict != z3.unsat:
         return WitnessValidationResult(
             WitnessValidationStatus.OVERAPPROXIMATED,
-            hint=build_overapprox_hint(abstract_sources, location, guarantee=guarantee),
+            hint=build_overapprox_hint(eff_sources, location, guarantee=guarantee),
         )
 
     for r_j in summary.returns:
@@ -762,7 +799,7 @@ def verify_definite_return_violation(
         if sat_spec is None:
             return WitnessValidationResult(
                 WitnessValidationStatus.OVERAPPROXIMATED,
-                hint=build_overapprox_hint(abstract_sources, location, guarantee=guarantee),
+                hint=build_overapprox_hint(eff_sources, location, guarantee=guarantee),
             )
         post_j, axioms_j = sat_spec
         if z3.is_false(post_j):
@@ -778,7 +815,7 @@ def verify_definite_return_violation(
         if v_j != z3.unsat:
             return WitnessValidationResult(
                 WitnessValidationStatus.OVERAPPROXIMATED,
-                hint=build_overapprox_hint(abstract_sources, location, guarantee=guarantee),
+                hint=build_overapprox_hint(eff_sources, location, guarantee=guarantee),
             )
 
     return WitnessValidationResult(WitnessValidationStatus.DEFINITE)
@@ -1712,7 +1749,7 @@ def _check_no_raise_obligation(
     else:
         chosen_model = solver.model()
 
-    if abstract_sources and param_syms is not None:
+    if (abstract_sources or may_raise_flags) and param_syms is not None:
         val_res = verify_definite_obligation_violation(
             axioms=axioms,
             path_cond=ob.path_cond,
@@ -1726,6 +1763,7 @@ def _check_no_raise_obligation(
             has_unsupported=has_unsupported,
             bmc_truncated=bmc_truncated,
             disallowed_may_raise_conds=disallowed_may_raise_conds,
+            may_raise_flags=may_raise_flags,
         )
         if val_res.status is WitnessValidationStatus.OVERAPPROXIMATED:
             return _ObligationVerdict(
@@ -2069,6 +2107,7 @@ def _check_float_obligations(
                     guarantee="no_nan_or_inf",
                     has_unsupported=bool(summary.unsupported),
                     bmc_truncated=summary.bmc_truncated,
+                    may_raise_flags=summary.may_raise_flags,
                 )
                 if val_res.status is WitnessValidationStatus.OVERAPPROXIMATED:
                     if val_res.hint is not None:
@@ -3337,6 +3376,11 @@ class _SymRunner:
                         return _PathState(cur_pc, work_env, st.branch_path, status="unsupported")
                     esort = z3_sort_for_scalar(base_c.typ.elem)
                     fresh_arr = z3.Array(self.ctx.fresh_name("iadd"), z3.IntSort(), esort)
+                    self.ctx.record_abstract_source(
+                        "list.__iadd__",
+                        loc,
+                        "list += other replaces backing elements with an unconstrained array",
+                    )
                     work_env[tgt.id] = SymVal(
                         typ=base_c.typ,
                         val=fresh_arr,
@@ -3578,6 +3622,11 @@ class _SymRunner:
                         )
                         cur_pc = conjoin(cur_pc, z3.Not(oob))
                         esort = z3_sort_for_scalar(ct.elem)
+                        self.ctx.record_abstract_source(
+                            "del list[i]",
+                            loc,
+                            "del list[i] replaces backing elements with an unconstrained array",
+                        )
                         work_env[cname] = SymVal(
                             typ=ct,
                             val=z3.Array(self.ctx.fresh_name("del"), z3.IntSort(), esort),

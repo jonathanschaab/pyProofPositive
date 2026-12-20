@@ -1251,7 +1251,7 @@ def ct_for_over_secret_not_verified(secret: list[int]) -> int:
     return c
 """,
             Outcome.REFUTED,
-            ProofBasis.COUNTEREXAMPLE_STATIC,
+            ProofBasis.COUNTEREXAMPLE_SMT,
             ReasonCode.SECRET_BRANCH,
         ),
         (
@@ -1269,7 +1269,7 @@ def ct_match_secret_not_verified(secret: int) -> int:
             return 2
 """,
             Outcome.REFUTED,
-            ProofBasis.COUNTEREXAMPLE_STATIC,
+            ProofBasis.COUNTEREXAMPLE_SMT,
             ReasonCode.SECRET_BRANCH,
         ),
         (

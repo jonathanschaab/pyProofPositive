@@ -4048,56 +4048,111 @@ def _find_unbounded_bigint_growth(
                 return hit
         return None
 
-    def _check_loop_cycle(loop: ast.While | ast.For | ast.AsyncFor) -> Hint | None:
+    def _const_expr_bits(expr: ast.expr) -> int | None:
+        c = const_int(expr)
+        if c is not None:
+            return abs(c).bit_length()
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.LShift):
+            lc = const_int(expr.left)
+            rc = const_int(expr.right)
+            if lc is not None and rc is not None and rc >= 0:
+                return 0 if lc == 0 else abs(lc).bit_length() + rc
+        return None
+
+    def _collected_assigned_names(seq: Sequence[ast.stmt]) -> set[str]:
+        out: set[str] = set()
+        for sub in iter_body_nodes(seq):
+            if isinstance(sub, ast.Assign):
+                for tgt in sub.targets:
+                    out.update(nm for nm, _ in collect_target_names(tgt))
+            elif isinstance(sub, ast.AnnAssign) and sub.value is not None:
+                out.update(nm for nm, _ in collect_target_names(sub.target))
+            elif isinstance(sub, ast.AugAssign):
+                out.update(nm for nm, _ in collect_target_names(sub.target))
+            elif isinstance(sub, (ast.For, ast.AsyncFor)):
+                out.update(nm for nm, _ in collect_target_names(sub.target))
+            elif isinstance(sub, (ast.With, ast.AsyncWith)):
+                for item in sub.items:
+                    if item.optional_vars is not None:
+                        out.update(nm for nm, _ in collect_target_names(item.optional_vars))
+            elif isinstance(sub, ast.Match):
+                for case in sub.cases:
+                    out.update(nm for nm, _ in collect_pattern_names(case.pattern))
+            elif isinstance(sub, ast.NamedExpr):
+                out.add(sub.target.id)
+            elif isinstance(sub, ast.Delete):
+                for tgt in sub.targets:
+                    out.update(nm for nm, _ in collect_target_names(tgt))
+        return out
+
+    def _check_loop_cycle(
+        loop: ast.While | ast.For | ast.AsyncFor,
+        const_init_bits: Mapping[str, int | None],
+    ) -> Hint | None:
         const_iters = _const_range_count(loop, mod, fn_sid)
         if const_iters == 0:
             return None
 
-        # Directed edges: dst -> list of (src, kind, node), where kind in {"copy", "add", "mul", "square"}
-        edges: dict[str, list[tuple[str, str, ast.AST]]] = {}
+        # Directed edges: dst -> list of (src, kind, step_bits, node),
+        # where kind in {"add", "mul", "square"}.
+        edges: dict[str, list[tuple[str, str, int | None, ast.AST]]] = {}
 
-        def _collect_deps(expr: ast.expr, mult_ctx: bool = False) -> list[tuple[str, str]]:
+        def _collect_deps(
+            expr: ast.expr, mult_ctx: bool = False, mult_bits: int | None = 0
+        ) -> list[tuple[str, str, int | None]]:
             if _is_small_mod_wrapped(expr) or _is_shrinking_div(expr):
                 return []
             if isinstance(expr, ast.Name):
-                return [(expr.id, "mul" if mult_ctx else "add")]
+                return [(expr.id, "mul" if mult_ctx else "add", mult_bits if mult_ctx else None)]
             if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, (ast.UAdd, ast.USub, ast.Invert)):
-                return _collect_deps(expr.operand, mult_ctx)
+                return _collect_deps(expr.operand, mult_ctx, mult_bits)
             if isinstance(expr, ast.BinOp):
                 if isinstance(expr.op, (ast.Add, ast.Sub)):
-                    return _collect_deps(expr.left, mult_ctx) + _collect_deps(expr.right, mult_ctx)
+                    return _collect_deps(expr.left, mult_ctx, mult_bits) + _collect_deps(
+                        expr.right, mult_ctx, mult_bits
+                    )
                 if isinstance(expr.op, ast.Mult):
                     lc = const_int(expr.left)
                     rc = const_int(expr.right)
                     if lc in (-1, 0, 1):
-                        return [] if lc == 0 else _collect_deps(expr.right, mult_ctx)
+                        return [] if lc == 0 else _collect_deps(expr.right, mult_ctx, mult_bits)
                     if rc in (-1, 0, 1):
-                        return [] if rc == 0 else _collect_deps(expr.left, mult_ctx)
+                        return [] if rc == 0 else _collect_deps(expr.left, mult_ctx, mult_bits)
                     if lc is not None:
-                        return _collect_deps(expr.right, True)
+                        step = abs(lc).bit_length()
+                        next_bits = (mult_bits + step) if mult_bits is not None else None
+                        return _collect_deps(expr.right, True, next_bits)
                     if rc is not None:
-                        return _collect_deps(expr.left, True)
+                        step = abs(rc).bit_length()
+                        next_bits = (mult_bits + step) if mult_bits is not None else None
+                        return _collect_deps(expr.left, True, next_bits)
                     # Multiplying two variable expressions (e.g. `x * x`, `x * y`) -> super-exponential if cyclic!
                     ln = load_names(expr.left)
                     rn = load_names(expr.right)
-                    res: list[tuple[str, str]] = []
+                    res: list[tuple[str, str, int | None]] = []
                     for nm in ln:
-                        res.append((nm, "square" if nm in rn else "mul"))
+                        if nm in rn:
+                            res.append((nm, "square", 2))
+                        else:
+                            res.append((nm, "mul", None))
                     for nm in rn - ln:
-                        res.append((nm, "mul"))
+                        res.append((nm, "mul", None))
                     return res
                 if isinstance(expr.op, ast.LShift):
                     sc = const_int(expr.right)
                     if sc == 0:
-                        return _collect_deps(expr.left, mult_ctx)
+                        return _collect_deps(expr.left, mult_ctx, mult_bits)
                     if sc is not None and sc > 0:
-                        return _collect_deps(expr.left, True)
-                    return [(nm, "square") for nm in load_names(expr)]
+                        next_bits = (mult_bits + sc) if mult_bits is not None else None
+                        return _collect_deps(expr.left, True, next_bits)
+                    return [(nm, "square", None) for nm in load_names(expr)]
                 if isinstance(expr.op, ast.Pow):
                     ec = const_int(expr.right)
                     if ec in (0, 1):
-                        return [] if ec == 0 else _collect_deps(expr.left, mult_ctx)
-                    return [(nm, "square") for nm in load_names(expr)]
+                        return [] if ec == 0 else _collect_deps(expr.left, mult_ctx, mult_bits)
+                    if ec is not None and ec >= 2:
+                        return [(nm, "square", ec) for nm in load_names(expr.left)]
+                    return [(nm, "square", None) for nm in load_names(expr)]
             if isinstance(expr, ast.Call) and mod.scope is not None and fn_sid in mod.scope.scopes:
                 ref = mod.scope.resolve_call(expr.func, fn_sid)
                 if not ref.is_shadowed_builtin and ref.canonical == "builtins.pow":
@@ -4108,13 +4163,25 @@ def _find_unbounded_bigint_growth(
                     if len(expr.args) >= 2:
                         ec = const_int(expr.args[1])
                         if ec in (0, 1):
-                            return [] if ec == 0 else _collect_deps(expr.args[0], mult_ctx)
-                        return [(nm, "square") for nm in load_names(expr.args[0]) | load_names(expr.args[1])]
+                            return [] if ec == 0 else _collect_deps(expr.args[0], mult_ctx, mult_bits)
+                        if ec is not None and ec >= 2:
+                            return [(nm, "square", ec) for nm in load_names(expr.args[0])]
+                        return [
+                            (nm, "square", None)
+                            for nm in load_names(expr.args[0]) | load_names(expr.args[1])
+                        ]
             if isinstance(expr, ast.IfExp):
-                return _collect_deps(expr.body, mult_ctx) + _collect_deps(expr.orelse, mult_ctx)
+                return _collect_deps(expr.body, mult_ctx, mult_bits) + _collect_deps(
+                    expr.orelse, mult_ctx, mult_bits
+                )
             if isinstance(expr, ast.NamedExpr):
-                return _collect_deps(expr.value, mult_ctx)
+                return _collect_deps(expr.value, mult_ctx, mult_bits)
             return []
+
+        def _combine_bits(a: int | None, b: int | None) -> int | None:
+            if a is None or b is None:
+                return None
+            return max(a, b)
 
         def _record_assign(tname: str, val: ast.expr, node: ast.AST) -> None:
             tk = state.types.get(tname) or _infer_kind(val, state, mod, fn_sid)
@@ -4129,16 +4196,22 @@ def _find_unbounded_bigint_growth(
                 return
             counts: dict[str, int] = {}
             max_kind: dict[str, str] = {}
+            max_bits: dict[str, int | None] = {}
             rank = {"add": 0, "mul": 1, "square": 2}
-            for src, dk in deps:
+            for src, dk, sb in deps:
                 counts[src] = counts.get(src, 0) + 1
                 if src not in max_kind or rank[dk] > rank[max_kind[src]]:
                     max_kind[src] = dk
+                    max_bits[src] = sb
+                elif rank[dk] == rank[max_kind[src]]:
+                    max_bits[src] = _combine_bits(max_bits[src], sb)
             for src, cnt in counts.items():
                 dk = max_kind[src]
+                sb = max_bits[src]
                 if cnt >= 2 and dk == "add":
                     dk = "mul"  # e.g. `x = y + y` or `x += x` doubles!
-                edges.setdefault(tname, []).append((src, dk, node))
+                    sb = (cnt - 1).bit_length()
+                edges.setdefault(tname, []).append((src, dk, sb, node))
 
         for sub in iter_body_nodes(loop.body):
             if isinstance(sub, ast.AugAssign) and isinstance(sub.target, ast.Name):
@@ -4166,7 +4239,7 @@ def _find_unbounded_bigint_growth(
         # Find every node participating in a directed cycle (`dst <- src`).
         def _can_reach(start: str, goal: str) -> bool:
             seen: set[str] = set()
-            stack = [src for src, _, _ in edges.get(start, ())]
+            stack = [src for src, _, _, _ in edges.get(start, ())]
             while stack:
                 cur_n = stack.pop()
                 if cur_n == goal:
@@ -4174,17 +4247,34 @@ def _find_unbounded_bigint_growth(
                 if cur_n in seen:
                     continue
                 seen.add(cur_n)
-                stack.extend(s for s, _, _ in edges.get(cur_n, ()))
+                stack.extend(s for s, _, _, _ in edges.get(cur_n, ()))
             return False
+
+        def _square_bounded(init_b: int | None, step_b: int | None) -> bool:
+            if const_iters is None or init_b is None or step_b is None:
+                return False
+            if init_b == 0:
+                return True
+            if const_iters > 6 or step_b > 60:
+                return False
+            return init_b * (step_b ** const_iters) <= 60
+
+        def _mul_bounded(init_b: int | None, step_b: int | None) -> bool:
+            if const_iters is None or init_b is None or step_b is None:
+                return False
+            return init_b + const_iters * step_b <= 60
 
         cyclic_nodes = {v for v in edges if _can_reach(v, v)}
         for dst in sorted(cyclic_nodes):
-            cyc_preds: list[tuple[str, str, ast.AST]] = [
-                (src, dk, nd) for src, dk, nd in edges.get(dst, ()) if src in cyclic_nodes and _can_reach(src, dst)
+            init_bits = const_init_bits.get(dst)
+            cyc_preds: list[tuple[str, str, int | None, ast.AST]] = [
+                (src, dk, sb, nd)
+                for src, dk, sb, nd in edges.get(dst, ())
+                if src in cyclic_nodes and _can_reach(src, dst)
             ]
-            for _, dk, nd in cyc_preds:
+            for _, dk, sb, nd in cyc_preds:
                 if dk == "square":
-                    if const_iters is None or const_iters > 3:
+                    if not _square_bounded(init_bits, sb):
                         return _bigint_hint(
                             fn,
                             nd,
@@ -4192,7 +4282,7 @@ def _find_unbounded_bigint_growth(
                             mem,
                         )
                 elif dk == "mul":
-                    if const_iters is None or const_iters > 16:
+                    if not _mul_bounded(init_bits, sb):
                         return _bigint_hint(
                             fn,
                             nd,
@@ -4200,18 +4290,40 @@ def _find_unbounded_bigint_growth(
                             mem,
                         )
             # Multiple distinct cyclic additive predecessors (e.g. Fibonacci `a, b = b, a + b`) grow exponentially!
-            distinct_add_srcs = {src for src, _, _ in cyc_preds}
-            if len(distinct_add_srcs) >= 2 and (const_iters is None or const_iters > 16):
-                first_nd = cyc_preds[0][2]
-                return _bigint_hint(
-                    fn,
-                    first_nd,
-                    f"Exponential multi-variable recurrence inside loop (`{ast.unparse(first_nd)}`)",
-                    mem,
-                )
+            distinct_add_srcs = {src for src, _, _, _ in cyc_preds}
+            if len(distinct_add_srcs) >= 2:
+                known_inits = [const_init_bits.get(v) for v in cyclic_nodes]
+                all_known = all(b is not None for b in known_inits)
+                if not (
+                    const_iters is not None
+                    and all_known
+                    and max((b for b in known_inits if b is not None), default=0) + const_iters <= 60
+                ):
+                    first_nd = cyc_preds[0][3]
+                    return _bigint_hint(
+                        fn,
+                        first_nd,
+                        f"Exponential multi-variable recurrence inside loop (`{ast.unparse(first_nd)}`)",
+                        mem,
+                    )
         return None
 
-    def _walk_stmts(seq: Sequence[ast.stmt], pc: Any) -> Hint | None:
+    def _merge_bits(
+        dst: dict[str, int | None], a: Mapping[str, int | None], b: Mapping[str, int | None]
+    ) -> None:
+        keys = set(a) | set(b)
+        dst.clear()
+        for k in keys:
+            av = a.get(k)
+            bv = b.get(k)
+            if av is not None and av == bv:
+                dst[k] = av
+            else:
+                dst[k] = None
+
+    def _walk_stmts(
+        seq: Sequence[ast.stmt], pc: Any, const_init_bits: dict[str, int | None]
+    ) -> Hint | None:
         for stmt in seq:
             if isinstance(stmt, ast.If):
                 hit = _check_non_loop_expr(stmt.test, pc)
@@ -4225,60 +4337,100 @@ def _find_unbounded_bigint_growth(
                 if cb is not None:
                     t_pc = conjoin(pc, cb)
                     f_pc = conjoin(pc, z3.Not(cb))
-                    if _is_sat_under(ctx.axioms, t_pc, timeout_ms):
-                        hit = _walk_stmts(stmt.body, t_pc)
+                    t_sat = _is_sat_under(ctx.axioms, t_pc, timeout_ms)
+                    f_sat = _is_sat_under(ctx.axioms, f_pc, timeout_ms)
+                    t_bits = dict(const_init_bits)
+                    f_bits = dict(const_init_bits)
+                    if t_sat:
+                        hit = _walk_stmts(stmt.body, t_pc, t_bits)
                         if hit is not None:
                             return hit
-                    if _is_sat_under(ctx.axioms, f_pc, timeout_ms):
-                        hit = _walk_stmts(stmt.orelse, f_pc)
+                    if f_sat:
+                        hit = _walk_stmts(stmt.orelse, f_pc, f_bits)
                         if hit is not None:
                             return hit
+                    if t_sat and f_sat:
+                        _merge_bits(const_init_bits, t_bits, f_bits)
+                    elif t_sat:
+                        const_init_bits.clear()
+                        const_init_bits.update(t_bits)
+                    elif f_sat:
+                        const_init_bits.clear()
+                        const_init_bits.update(f_bits)
                 else:
-                    hit = _walk_stmts(stmt.body, pc) or _walk_stmts(stmt.orelse, pc)
+                    t_bits = dict(const_init_bits)
+                    f_bits = dict(const_init_bits)
+                    hit = _walk_stmts(stmt.body, pc, t_bits) or _walk_stmts(stmt.orelse, pc, f_bits)
                     if hit is not None:
                         return hit
+                    _merge_bits(const_init_bits, t_bits, f_bits)
             elif isinstance(stmt, (ast.While, ast.For, ast.AsyncFor)):
                 hdr_expr = stmt.test if isinstance(stmt, ast.While) else stmt.iter
                 hit = _check_non_loop_expr(hdr_expr, pc)
                 if hit is not None:
                     return hit
-                hit = _check_loop_cycle(stmt)
+                hit = _check_loop_cycle(stmt, const_init_bits)
                 if hit is not None:
                     return hit
-                hit = _walk_stmts(stmt.body, pc) or _walk_stmts(stmt.orelse, pc)
+                assigned = _collected_assigned_names([stmt])
+                for nm in assigned:
+                    const_init_bits[nm] = None
+                body_bits = dict(const_init_bits)
+                else_bits = dict(const_init_bits)
+                hit = _walk_stmts(stmt.body, pc, body_bits) or _walk_stmts(stmt.orelse, pc, else_bits)
                 if hit is not None:
                     return hit
+                for nm in assigned:
+                    const_init_bits[nm] = None
             elif isinstance(stmt, (ast.With, ast.AsyncWith)):
                 for item in stmt.items:
                     hit = _check_non_loop_expr(item.context_expr, pc)
                     if hit is not None:
                         return hit
-                hit = _walk_stmts(stmt.body, pc)
+                    if item.optional_vars is not None:
+                        for nm, _ in collect_target_names(item.optional_vars):
+                            const_init_bits[nm] = None
+                hit = _walk_stmts(stmt.body, pc, const_init_bits)
                 if hit is not None:
                     return hit
             elif isinstance(stmt, (ast.Try, ast.TryStar)):
-                hit = _walk_stmts(stmt.body, pc)
+                assigned = _collected_assigned_names([stmt])
+                body_bits = dict(const_init_bits)
+                hit = _walk_stmts(stmt.body, pc, body_bits)
                 if hit is not None:
                     return hit
                 for h in stmt.handlers:
-                    hit = _walk_stmts(h.body, pc)
+                    h_bits = dict(const_init_bits)
+                    if h.name:
+                        h_bits[h.name] = None
+                    hit = _walk_stmts(h.body, pc, h_bits)
                     if hit is not None:
                         return hit
-                hit = _walk_stmts(stmt.orelse, pc) or _walk_stmts(stmt.finalbody, pc)
+                hit = _walk_stmts(stmt.orelse, pc, dict(body_bits)) or _walk_stmts(
+                    stmt.finalbody, pc, {**const_init_bits, **dict.fromkeys(assigned, None)}
+                )
                 if hit is not None:
                     return hit
+                for nm in assigned:
+                    const_init_bits[nm] = None
             elif isinstance(stmt, ast.Match):
                 hit = _check_non_loop_expr(stmt.subject, pc)
                 if hit is not None:
                     return hit
+                assigned = _collected_assigned_names([stmt])
                 for case in stmt.cases:
                     if case.guard is not None:
                         hit = _check_non_loop_expr(case.guard, pc)
                         if hit is not None:
                             return hit
-                    hit = _walk_stmts(case.body, pc)
+                    c_bits = dict(const_init_bits)
+                    for nm, _ in collect_pattern_names(case.pattern):
+                        c_bits[nm] = None
+                    hit = _walk_stmts(case.body, pc, c_bits)
                     if hit is not None:
                         return hit
+                for nm in assigned:
+                    const_init_bits[nm] = None
             elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 continue
             elif isinstance(stmt, (ast.Return, ast.Raise)):
@@ -4287,14 +4439,58 @@ def _find_unbounded_bigint_growth(
                     if hit is not None:
                         return hit
                 return None
+            elif isinstance(stmt, ast.Assign):
+                hit = _check_non_loop_expr(stmt.value, pc)
+                if hit is not None:
+                    return hit
+                for tgt in stmt.targets:
+                    if isinstance(tgt, ast.Name):
+                        const_init_bits[tgt.id] = _const_expr_bits(stmt.value)
+                    elif (
+                        isinstance(tgt, (ast.Tuple, ast.List))
+                        and isinstance(stmt.value, (ast.Tuple, ast.List))
+                        and len(tgt.elts) == len(stmt.value.elts)
+                    ):
+                        for te, ve in zip(tgt.elts, stmt.value.elts):
+                            if isinstance(te, ast.Name):
+                                const_init_bits[te.id] = _const_expr_bits(ve)
+                            else:
+                                for nm, _ in collect_target_names(te):
+                                    const_init_bits[nm] = None
+                    else:
+                        for nm, _ in collect_target_names(tgt):
+                            const_init_bits[nm] = None
+            elif isinstance(stmt, ast.AnnAssign):
+                if stmt.value is not None:
+                    hit = _check_non_loop_expr(stmt.value, pc)
+                    if hit is not None:
+                        return hit
+                    if isinstance(stmt.target, ast.Name):
+                        const_init_bits[stmt.target.id] = _const_expr_bits(stmt.value)
+                    else:
+                        for nm, _ in collect_target_names(stmt.target):
+                            const_init_bits[nm] = None
+            elif isinstance(stmt, ast.AugAssign):
+                hit = _check_non_loop_expr(stmt.value, pc)
+                if hit is not None:
+                    return hit
+                for nm, _ in collect_target_names(stmt.target):
+                    const_init_bits[nm] = None
+            elif isinstance(stmt, ast.Delete):
+                for tgt in stmt.targets:
+                    for nm, _ in collect_target_names(tgt):
+                        const_init_bits[nm] = None
             else:
                 for ch in ast.iter_child_nodes(stmt):
                     hit = _check_non_loop_expr(ch, pc)
                     if hit is not None:
                         return hit
+                for sub in ast.walk(stmt):
+                    if isinstance(sub, ast.NamedExpr):
+                        const_init_bits[sub.target.id] = None
         return None
 
-    return _walk_stmts(stmts, path_cond)
+    return _walk_stmts(stmts, path_cond, {})
 
 
 def _find_recursive_bigint_growth(

@@ -3193,6 +3193,23 @@ def _primitive_operand_size(
             ]
             if all(k in _NUMERIC_KINDS for k in kinds):
                 return BigO.constant()
+            scalar_cmp_types = (IntType, FloatType, BoolType, NoneType)
+            for a in pos_args:
+                st = _infer_expr_static_type(a, cur_types, cur_static_types, mod, cur_sid)
+                if st is None or isinstance(st, (UnknownType, TopType)):
+                    return None
+                if isinstance(st, (StrType, BytesType) + scalar_cmp_types):
+                    continue
+                if isinstance(st, EmptyListType):
+                    continue
+                if isinstance(st, (ListType, SequenceType, SetType, FrozenSetType)):
+                    if not isinstance(st.elem, scalar_cmp_types):
+                        return None
+                elif isinstance(st, TupleType):
+                    if any(not isinstance(e, scalar_cmp_types) for e in st.elems):
+                        return None
+                else:
+                    return None
             sizes = [_sz(a) for a in pos_args]
             if any(s is None for s in sizes):
                 return None

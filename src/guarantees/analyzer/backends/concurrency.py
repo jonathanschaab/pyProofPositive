@@ -272,6 +272,11 @@ def _instance_lock_parts(lock_id: str) -> tuple[str, str, str] | None:
 
 
 def _format_lock_label(lock_id: str) -> str:
+    parts = _instance_lock_parts(lock_id)
+    if parts is not None and parts[1].startswith("<caller:") and parts[1].endswith(">"):
+        inner = parts[1][1:-1].split(":", 2)
+        orig = inner[2] if len(inner) == 3 else parts[1]
+        return f"{parts[0]}.{orig}.{parts[2]} (caller)"
     return lock_id.replace("@", ".")
 
 
@@ -2020,6 +2025,8 @@ def _analyze_fn_concurrency(
                 offset = 1 if is_bound else 0
                 c_lock_al: dict[str, frozenset[str]] = {}
                 c_shared_al: dict[str, frozenset[str]] = {}
+                name_to_callee_params: dict[str, list[tuple[int, str]]] = {}
+                callee_param_to_caller_name: dict[str, str] = {}
                 for pi, pname in enumerate(c_params):
                     a_expr: ast.expr | None = None
                     if offset == 1 and pi == 0 and isinstance(expr.func, ast.Attribute):
@@ -2034,6 +2041,9 @@ def _analyze_fn_concurrency(
                                     a_expr = kw.value
                                     break
                     if a_expr is not None:
+                        if isinstance(a_expr, ast.Name):
+                            name_to_callee_params.setdefault(a_expr.id, []).append((pi, pname))
+                            callee_param_to_caller_name[pname] = a_expr.id
                         lks = _resolve_lock_expr(a_expr, lock_al, fn, mod, scope, scope_id, mutex_index)
                         if lks:
                             c_lock_al[pname] = lks
@@ -2041,18 +2051,84 @@ def _analyze_fn_concurrency(
                         if shs:
                             c_shared_al[pname] = shs
 
+                # Map caller instance-lock receivers onto callee parameter names so unrelated
+                # instances (e.g., `self.lock` across `other._credit(...)`) stay distinct.
+                recv_to_callee_param: dict[str, str] = {}
+                for caller_recv, matches in name_to_callee_params.items():
+                    if len(matches) == 1:
+                        recv_to_callee_param[caller_recv] = matches[0][1]
+                    elif is_bound:
+                        bound_hit = next((pn for pi, pn in matches if pi == 0), None)
+                        if bound_hit is not None:
+                            recv_to_callee_param[caller_recv] = bound_hit
+
+                caller_to_callee: dict[str, str] = {}
+                callee_to_caller: dict[str, str] = {}
+
+                def _remap_lock_to_callee(lk: str) -> str:
+                    if lk in caller_to_callee:
+                        return caller_to_callee[lk]
+                    parts = _instance_lock_parts(lk)
+                    if parts is None:
+                        mapped = lk
+                    else:
+                        cls_fq, caller_recv, attr = parts
+                        if caller_recv in recv_to_callee_param:
+                            mapped = f"{cls_fq}@{recv_to_callee_param[caller_recv]}.{attr}"
+                        else:
+                            mapped = f"{cls_fq}@<caller:{len(active)}:{caller_recv}>.{attr}"
+                    caller_to_callee[lk] = mapped
+                    callee_to_caller[mapped] = lk
+                    return mapped
+
+                def _map_callee_lock_back(lk: str) -> str:
+                    if lk in callee_to_caller:
+                        return callee_to_caller[lk]
+                    parts = _instance_lock_parts(lk)
+                    if parts is not None and parts[1] in callee_param_to_caller_name:
+                        return f"{parts[0]}@{callee_param_to_caller_name[parts[1]]}.{parts[2]}"
+                    return lk
+
+                def _map_lock_pair_back(l1: str, l2: str) -> tuple[str, str]:
+                    m1 = _map_callee_lock_back(l1)
+                    m2 = _map_callee_lock_back(l2)
+                    if m1 != m2:
+                        return (m1, m2)
+                    m1 = callee_to_caller.get(l1, l1)
+                    m2 = callee_to_caller.get(l2, l2)
+                    if m1 != m2:
+                        return (m1, m2)
+                    return (l1, l2)
+
+                callee_init_min: dict[str, int] = {}
+                for lk, d in min_d.items():
+                    mapped = _remap_lock_to_callee(lk)
+                    callee_init_min[mapped] = d
+                callee_init_max: dict[str, int] = {}
+                for lk, d in max_d.items():
+                    mapped = _remap_lock_to_callee(lk)
+                    callee_init_max[mapped] = d
+                remapped_c_lock_al: dict[str, frozenset[str]] = {
+                    pname: frozenset(
+                        lk if lk == _DYNAMIC_SENTINEL else _remap_lock_to_callee(lk)
+                        for lk in lks
+                    )
+                    for pname, lks in c_lock_al.items()
+                }
+
                 if ckey in active:
-                    # Recursive edge: check SCC locks_may_acquire + passed lock aliases for self-deadlock & order edges!
+                    # Recursive edge: check SCC locks_may_acquire + passed lock aliases using remapped locks.
                     may_acq = set(locks_may_acquire.get(ckey, ()))
-                    for passed_lks in c_lock_al.values():
+                    for passed_lks in remapped_c_lock_al.values():
                         may_acq.update(lk for lk in passed_lks if lk != _DYNAMIC_SENTINEL)
-                    cur_may = {k for k, v in max_d.items() if v > 0}
+                    remapped_cur_may = {_remap_lock_to_callee(k) for k, v in max_d.items() if v > 0}
                     for lk in sorted(may_acq):
-                        if lk in cur_may and not _is_lock_reentrant(lk, mutex_index, reentrant_set):
-                            _record_self_dl(lk, loc)
-                        for prev in sorted(cur_may):
+                        if lk in remapped_cur_may and not _is_lock_reentrant(lk, mutex_index, reentrant_set):
+                            _record_self_dl(_map_callee_lock_back(lk), loc)
+                        for prev in sorted(remapped_cur_may):
                             if prev != lk:
-                                _record_edge(prev, lk, loc)
+                                m_prev, m_lk = _map_lock_pair_back(prev, lk)
+                                _record_edge(m_prev, m_lk, loc)
                     return dyn_acquired
 
                 sub_cfg = get_cfg(ckey, callee_fn, callee_mod)  # type: ignore[operator]
@@ -2067,41 +2143,56 @@ def _analyze_fn_concurrency(
                     locks_may_acquire=locks_may_acquire,
                     get_cfg=get_cfg,
                     active=active | {ckey},
-                    initial_min=dict(min_d),
-                    initial_max=dict(max_d),
-                    param_lock_aliases=c_lock_al,
+                    initial_min=callee_init_min,
+                    initial_max=callee_init_max,
+                    param_lock_aliases=remapped_c_lock_al,
                     param_shared_aliases=c_shared_al,
                     extra_reentrant=reentrant_set,
                     is_entrypoint=False,
                 )
-                data.acquired_locks.update(sub.acquired_locks)
+                for lk in sub.acquired_locks:
+                    data.acquired_locks.add(_map_callee_lock_back(lk))
                 for a in sub.accesses:
                     ak = (a.var_name, a.held_locks, a.location.line, a.location.col, a.is_write, a.under_dynamic_lock)
                     if ak not in seen_accesses:
                         seen_accesses.add(ak)
                         data.accesses.append(a)
                 for e in sub.edges:
-                    ek = (e.src, e.dst, e.location.line, e.location.col, e.owner_key)
+                    m_src, m_dst = _map_lock_pair_back(e.src, e.dst)
+                    ek = (m_src, m_dst, e.location.line, e.location.col, e.owner_key)
                     if ek not in seen_edges:
                         seen_edges.add(ek)
-                        data.edges.append(e)
+                        data.edges.append(
+                            LockEdge(
+                                src=m_src,
+                                dst=m_dst,
+                                location=e.location,
+                                func_qualname=e.func_qualname,
+                                owner_key=e.owner_key,
+                            )
+                        )
                 for lname, sloc in sub.self_deadlocks:
-                    _record_self_dl(lname, sloc)
+                    _record_self_dl(_map_callee_lock_back(lname), sloc)
                 for l1, l2, mloc in sub.multi_instance_deadlocks:
-                    mk = (l1, l2, mloc.line)
+                    m1, m2 = _map_lock_pair_back(l1, l2)
+                    mk = (m1, m2, mloc.line)
                     if mk not in seen_multi_dl:
                         seen_multi_dl.add(mk)
-                        data.multi_instance_deadlocks.append((l1, l2, mloc))
+                        data.multi_instance_deadlocks.append((m1, m2, mloc))
                 for lname, uloc, det in sub.unmatched:
-                    _record_unmatched(lname, uloc, det)
+                    _record_unmatched(_map_callee_lock_back(lname), uloc, det)
                 for txt, dloc in sub.dynamic_locks:
                     _record_dyn(txt, dloc)
                 data.unsupported.extend(sub.unsupported)
                 if sub.has_normal_exit:
                     min_d.clear()
-                    min_d.update(sub.exit_min_depth)
+                    for lk, d in sub.exit_min_depth.items():
+                        mapped = callee_to_caller.get(lk, lk)
+                        min_d[mapped] = min(min_d[mapped], d) if mapped in min_d else d
                     max_d.clear()
-                    max_d.update(sub.exit_max_depth)
+                    for lk, d in sub.exit_max_depth.items():
+                        mapped = callee_to_caller.get(lk, lk)
+                        max_d[mapped] = max(max_d.get(mapped, 0), d)
             return dyn_acquired
 
         for child in ast.iter_child_nodes(expr):

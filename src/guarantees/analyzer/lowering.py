@@ -2811,7 +2811,10 @@ class _SSABuilder:
             for h, hbb in zip(stmt.handlers, handler_bbs):
                 h_loc = self._loc(h)
                 h_env = dict(pre_env)
-                # Conservative merge with body modifications at exception points.
+                # Conservative summary-edge merge pairing body_entry_bb and b_end
+                # rather than every intermediate potentially-raising block.
+                # Consumers must not assume strict SSA dominance on these
+                # exception-entry PhiInstr nodes.
                 body_mod = collect_modified_vars(
                     stmt.body, mod=self.mod, scope_id=self._fn_scope_id
                 )
@@ -2950,9 +2953,7 @@ class _SSABuilder:
                 sv = self._fresh_var(pname)
                 case_env[pname] = sv
                 bound_vars.append(sv)
-            guard_walrus = self._define_walrus_vars(case.guard, env=pre_env)
-            for sv in guard_walrus:
-                case_env[sv.name] = sv
+            guard_walrus = self._define_walrus_vars(case.guard, env=case_env)
             case_walrus = (*subj_walrus, *guard_walrus) if idx == 0 else guard_walrus
             if case.guard is not None:
                 self._walk_expr_ghosts(

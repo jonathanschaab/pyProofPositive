@@ -900,18 +900,21 @@ def _walk_shape_cfg(
 
             if isinstance(ins, BranchInstr):
                 _check_cond_expr(ins.cond, cur_st, ctx)
-                work.append(
-                    (
-                        ins.true_bb,
-                        _ShapePathState(dict(cur_env), frozenset(bound), dict(consts)),
+                cb = _eval_const_bool(ins.cond, consts)
+                if cb is not False:
+                    work.append(
+                        (
+                            ins.true_bb,
+                            _ShapePathState(dict(cur_env), frozenset(bound), dict(consts)),
+                        )
                     )
-                )
-                work.append(
-                    (
-                        ins.false_bb,
-                        _ShapePathState(dict(cur_env), frozenset(bound), dict(consts)),
+                if cb is not True:
+                    work.append(
+                        (
+                            ins.false_bb,
+                            _ShapePathState(dict(cur_env), frozenset(bound), dict(consts)),
+                        )
                     )
-                )
                 break
 
             if isinstance(ins, JumpInstr):
@@ -933,6 +936,100 @@ def _check_expr_for_side_shapes(
     if isinstance(expr, ast.Name) and expr.id not in st.env:
         return
     _eval_shape(expr, st, ctx)
+
+
+def _eval_const_int(expr: ast.expr, const_ints: Mapping[str, int]) -> int | None:
+    if isinstance(expr, ast.Constant) and type(expr.value) in (int, bool):
+        return int(expr.value)
+    if isinstance(expr, ast.Name):
+        return const_ints.get(expr.id)
+    if isinstance(expr, ast.UnaryOp):
+        v = _eval_const_int(expr.operand, const_ints)
+        if v is None:
+            return None
+        if isinstance(expr.op, ast.UAdd):
+            return +v
+        if isinstance(expr.op, ast.USub):
+            return -v
+        if isinstance(expr.op, ast.Invert):
+            return ~v
+        return None
+    if isinstance(expr, ast.BinOp):
+        lv = _eval_const_int(expr.left, const_ints)
+        rv = _eval_const_int(expr.right, const_ints)
+        if lv is None or rv is None:
+            return None
+        if isinstance(expr.op, ast.Add):
+            return lv + rv
+        if isinstance(expr.op, ast.Sub):
+            return lv - rv
+        if isinstance(expr.op, ast.Mult):
+            return lv * rv
+        if isinstance(expr.op, ast.FloorDiv):
+            return lv // rv if rv != 0 else None
+        if isinstance(expr.op, ast.Mod):
+            return lv % rv if rv != 0 else None
+    return None
+
+
+def _eval_const_bool(expr: ast.expr, const_ints: Mapping[str, int]) -> bool | None:
+    if isinstance(expr, ast.Constant):
+        return bool(expr.value)
+    if isinstance(expr, ast.Name):
+        if expr.id in const_ints:
+            return bool(const_ints[expr.id])
+        return None
+    if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.Not):
+        inner = _eval_const_bool(expr.operand, const_ints)
+        return None if inner is None else (not inner)
+    if isinstance(expr, ast.BoolOp):
+        if isinstance(expr.op, ast.And):
+            saw_unknown = False
+            for v in expr.values:
+                bv = _eval_const_bool(v, const_ints)
+                if bv is False:
+                    return False
+                if bv is None:
+                    saw_unknown = True
+            return None if saw_unknown else True
+        if isinstance(expr.op, ast.Or):
+            saw_unknown = False
+            for v in expr.values:
+                bv = _eval_const_bool(v, const_ints)
+                if bv is True:
+                    return True
+                if bv is None:
+                    saw_unknown = True
+            return None if saw_unknown else False
+        return None
+    if isinstance(expr, ast.Compare):
+        lv = _eval_const_int(expr.left, const_ints)
+        if lv is None:
+            return None
+        cur = lv
+        for op, comp in zip(expr.ops, expr.comparators):
+            rv = _eval_const_int(comp, const_ints)
+            if rv is None:
+                return None
+            if isinstance(op, ast.Eq):
+                ok = cur == rv
+            elif isinstance(op, ast.NotEq):
+                ok = cur != rv
+            elif isinstance(op, ast.Lt):
+                ok = cur < rv
+            elif isinstance(op, ast.LtE):
+                ok = cur <= rv
+            elif isinstance(op, ast.Gt):
+                ok = cur > rv
+            elif isinstance(op, ast.GtE):
+                ok = cur >= rv
+            else:
+                return None
+            if not ok:
+                return False
+            cur = rv
+        return True
+    return None
 
 
 def _check_cond_expr(
@@ -1058,7 +1155,27 @@ def _eval_shape(
         )
         return None
     if isinstance(expr, ast.UnaryOp):
-        return _eval_shape(expr.operand, st, ctx)
+        if isinstance(expr.op, (ast.UAdd, ast.USub, ast.Invert)):
+            return _eval_shape(expr.operand, st, ctx)
+        if isinstance(expr.op, ast.Not):
+            ctx.hints.append(
+                Hint(
+                    code=ReasonCode.UNSUPPORTED_CONSTRUCT,
+                    message=f"Boolean negation `not` on line {loc.line} does not preserve tensor shape.",
+                    location=loc,
+                    suggestion="Use elementwise logical negation (e.g., `~x` or a library helper) instead of `not`.",
+                )
+            )
+            return None
+        ctx.hints.append(
+            Hint(
+                code=ReasonCode.UNSUPPORTED_CONSTRUCT,
+                message=f"Unsupported unary operator `{type(expr.op).__name__}` on line {loc.line}.",
+                location=loc,
+                suggestion="Use `+`, `-`, or `~` for shape-preserving unary operations.",
+            )
+        )
+        return None
     if isinstance(expr, ast.Attribute) and expr.attr == "T":
         inner = _eval_shape(expr.value, st, ctx)
         return tuple(reversed(inner)) if inner is not None else None

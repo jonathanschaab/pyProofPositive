@@ -68,7 +68,10 @@ from guarantees.analyzer.ir import (
     strict_types_compatible,
 )
 from guarantees.analyzer.cost_model import callback_kwargs_for
-from guarantees.analyzer.lowering import MUTATING_CONTAINER_METHODS
+from guarantees.analyzer.lowering import (
+    MUTATING_CONTAINER_METHODS,
+    is_unbound_container_call,
+)
 from guarantees.analyzer.parser import ParsedFunction, ParsedModule
 from guarantees.analyzer.results import ReasonCode, SourceLocation
 from guarantees.specs import GuaranteeKind
@@ -288,21 +291,33 @@ def encode_call(
     canon, is_shadowed, local_fn_id, ref_kind = _resolve_call_safe(node.func, env, ctx)
 
     # 1. Dynamic receiver container methods (works for renamed CFGs, unannotated locals, and expressions).
-    if isinstance(node.func, ast.Attribute) and ref_kind != "import" and local_fn_id is None:
+    if isinstance(node.func, ast.Attribute) and local_fn_id is None:
         recv_node = node.func.value
         attr = node.func.attr
-        is_unbound_builtin_cls = canon in (
-            *(f"builtins.list.{m}" for m in MUTATING_CONTAINER_METHODS),
-            *(f"builtins.dict.{m}" for m in MUTATING_CONTAINER_METHODS),
-            "builtins.list.copy",
-            "builtins.dict.copy",
-            "builtins.dict.get",
-        ) and isinstance(recv_node, ast.Name) and recv_node.id not in env
-        if is_unbound_builtin_cls:
+        scope_id = (
+            id(ctx.caller.node)
+            if ctx.module.scope is not None and id(ctx.caller.node) in ctx.module.scope.scopes
+            else None
+        )
+        if (
+            not (isinstance(recv_node, ast.Name) and recv_node.id in env)
+            and is_unbound_container_call(node, ctx.module, scope_id)
+        ):
             return _encode_unbound_container_call(
-                canon or "", node, env, ctx, path_cond, branch_path, record_checks, inline_fn_cb
+                canon or f"{ast.unparse(recv_node)}.{attr}",
+                node,
+                env,
+                ctx,
+                path_cond,
+                branch_path,
+                record_checks,
+                inline_fn_cb,
             )
-        if not (isinstance(recv_node, ast.Name) and recv_node.id not in env and _is_module_or_class_ref(recv_node, ctx)):
+        if ref_kind != "import" and not (
+            isinstance(recv_node, ast.Name)
+            and recv_node.id not in env
+            and _is_module_or_class_ref(recv_node, ctx)
+        ):
             return _encode_method_call(
                 node, attr, env, ctx, path_cond, branch_path, record_checks, inline_fn_cb
             )
@@ -1033,6 +1048,11 @@ def _apply_list_mutation(
         ret = make_elem_symval(cur.typ.elem, z3.Select(cur.val, eff))
         esort = z3_sort_for_scalar(cur.typ.elem)
         fresh_arr = z3.Array(ctx.fresh_name("popped"), z3.IntSort(), esort)
+        ctx.record_abstract_source(
+            f"list.{attr}",
+            loc,
+            f"list.{attr} replaces backing elements with an unconstrained array",
+        )
         updated = SymVal(
             typ=cur.typ,
             val=fresh_arr,
@@ -1054,6 +1074,11 @@ def _apply_list_mutation(
         assert isinstance(cur.typ, ListType)
         esort = z3_sort_for_scalar(cur.typ.elem)
         fresh_arr = z3.Array(ctx.fresh_name(attr), z3.IntSort(), esort)
+        ctx.record_abstract_source(
+            f"list.{attr}",
+            loc,
+            f"list.{attr} replaces backing elements with an unconstrained array",
+        )
         updated = SymVal(
             typ=cur.typ,
             val=fresh_arr,
@@ -1090,6 +1115,11 @@ def _apply_list_mutation(
                 return None
             esort = z3_sort_for_scalar(cur.typ.elem)
             fresh_arr = z3.Array(ctx.fresh_name("ext"), z3.IntSort(), esort)
+            ctx.record_abstract_source(
+                f"list.{attr}",
+                loc,
+                f"list.{attr} replaces backing elements with an unconstrained array",
+            )
             updated = SymVal(
                 typ=cur.typ,
                 val=fresh_arr,
@@ -1135,6 +1165,11 @@ def _apply_list_mutation(
             return None
         esort = z3_sort_for_scalar(cur.typ.elem)
         fresh_arr = z3.Array(ctx.fresh_name("ins"), z3.IntSort(), esort)
+        ctx.record_abstract_source(
+            f"list.{attr}",
+            loc,
+            f"list.{attr} replaces backing elements with an unconstrained array",
+        )
         updated = SymVal(
             typ=cur.typ,
             val=fresh_arr,
@@ -1209,6 +1244,11 @@ def _apply_list_mutation(
             )
         esort = z3_sort_for_scalar(cur.typ.elem)
         fresh_arr = z3.Array(ctx.fresh_name("rem"), z3.IntSort(), esort)
+        ctx.record_abstract_source(
+            f"list.{attr}",
+            loc,
+            f"list.{attr} replaces backing elements with an unconstrained array",
+        )
         updated = SymVal(
             typ=cur.typ,
             val=fresh_arr,
@@ -1987,11 +2027,18 @@ def _encode_special_builtin(
                     branch_path=branch_path,
                     env=env,
                 )
-            r = z3.Int(ctx.fresh_name("round"))
+            r = apply_canonical_uf("__uf_round_fp", (fp64_sort(),), z3.IntSort(), (a.val,))
             fin = z3.And(z3.Not(z3.fpIsNaN(a.val)), z3.Not(z3.fpIsInf(a.val)))
             diff = z3.fpToReal(a.val) - z3.ToReal(r)
+            tie_even = z3.Implies(
+                z3.Or(diff == z3.RealVal("1/2"), diff == z3.RealVal("-1/2")),
+                r % 2 == 0,
+            )
             ctx.axioms.append(
-                z3.Implies(conjoin(cur_path, fin), z3.And(diff >= z3.RealVal("-1/2"), diff <= z3.RealVal("1/2")))
+                z3.Implies(
+                    conjoin(cur_path, fin),
+                    z3.And(diff >= z3.RealVal("-1/2"), diff <= z3.RealVal("1/2"), tie_even),
+                )
             )
             return SymVal(typ=INT_T, val=r)
         if record_checks:
@@ -2532,6 +2579,13 @@ def _encode_isinstance(
     return None
 
 
+def _coerce_bool_to_int(sv: SymVal) -> SymVal:
+    if isinstance(sv.typ, BoolType):
+        z3 = require_z3()
+        return SymVal(typ=INT_T, val=z3.If(sv.val, z3.IntVal(1), z3.IntVal(0)))
+    return sv
+
+
 def _encode_math_builtin(
     canon: str,
     node: ast.Call,
@@ -2560,6 +2614,7 @@ def _encode_math_builtin(
         if eval_res is None:
             return None
         args_sv, cur_path = eval_res
+        args_sv = [_coerce_bool_to_int(arg) for arg in args_sv]
         for a in args_sv:
             if not isinstance(a.typ, IntType):
                 if record_checks:
@@ -2598,6 +2653,7 @@ def _encode_math_builtin(
     if unw_res is None:
         return None
     a, cur_path = unw_res
+    a = _coerce_bool_to_int(a)
 
     if canon == "math.isqrt":
         if not isinstance(a.typ, IntType):
@@ -3499,6 +3555,9 @@ def summarize_contract_call(
                         continue
                     may_flag = z3.Bool(ctx.fresh_name(f"may_raise_{exc_name.replace('.', '_')}"))
                     ctx.may_raise_flags.append(may_flag)
+                    ctx.record_abstract_source(
+                        label, loc, f"callee `{label}` may raise `{exc_name}`"
+                    )
                     ctx.record_obligation(
                         exc_type=exc_name,
                         reason_code=ReasonCode.UNHANDLED_RAISE,

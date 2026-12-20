@@ -777,11 +777,13 @@ def _run_san_cfg(
         scope_id: int,
         *,
         is_aug: bool = False,
+        demote_lhs: bool = False,
     ) -> None:
         if isinstance(tgt, ast.Name):
             if is_aug:
                 prev_val = _lookup_name(tgt.id, vs, vc, cs, gs, scope_id)
-                merged = _join_san(prev_val.state, rhs.state)
+                lhs_state = _demote_sanitized(prev_val.state) if demote_lhs else prev_val.state
+                merged = _join_san(lhs_state, rhs.state)
                 _taint_cells(prev_val.cells, merged, cs, gs)
                 _bind_local(
                     tgt.id,
@@ -795,27 +797,43 @@ def _run_san_cfg(
             sl_val = _eval_expr(tgt.slice, vs, vc, cs, gs, scope_id)
             base_val = _eval_expr(tgt.value, vs, vc, cs, gs, scope_id)
             eff = _join_san(rhs.state, sl_val.state)
+            if is_aug and demote_lhs:
+                eff = _join_san(_demote_sanitized(base_val.state), eff)
             _taint_cells(base_val.cells, eff, cs, gs)
             if isinstance(tgt.value, ast.Name):
                 prev_st = vs.get(tgt.value.id, _SanState.CLEAN)
+                if is_aug and demote_lhs:
+                    prev_st = _demote_sanitized(prev_st)
                 vs[tgt.value.id] = _join_san(prev_st, eff)
                 if rhs.cells:
                     vc[tgt.value.id] = vc.get(tgt.value.id, frozenset()) | rhs.cells
             return
         if isinstance(tgt, ast.Attribute):
             base_val = _eval_expr(tgt.value, vs, vc, cs, gs, scope_id)
-            _taint_cells(base_val.cells, rhs.state, cs, gs)
+            eff = (
+                _join_san(_demote_sanitized(base_val.state), rhs.state)
+                if (is_aug and demote_lhs)
+                else rhs.state
+            )
+            _taint_cells(base_val.cells, eff, cs, gs)
             if isinstance(tgt.value, ast.Name):
-                vs[tgt.value.id] = _join_san(vs.get(tgt.value.id, _SanState.CLEAN), rhs.state)
+                prev_st = vs.get(tgt.value.id, _SanState.CLEAN)
+                if is_aug and demote_lhs:
+                    prev_st = _demote_sanitized(prev_st)
+                vs[tgt.value.id] = _join_san(prev_st, eff)
                 if rhs.cells:
                     vc[tgt.value.id] = vc.get(tgt.value.id, frozenset()) | rhs.cells
             return
         if isinstance(tgt, (ast.Tuple, ast.List)):
             for e in tgt.elts:
-                _mutate_target_ast(e, rhs, vs, vc, cs, gs, scope_id, is_aug=is_aug)
+                _mutate_target_ast(
+                    e, rhs, vs, vc, cs, gs, scope_id, is_aug=is_aug, demote_lhs=demote_lhs
+                )
             return
         if isinstance(tgt, ast.Starred):
-            _mutate_target_ast(tgt.value, rhs, vs, vc, cs, gs, scope_id, is_aug=is_aug)
+            _mutate_target_ast(
+                tgt.value, rhs, vs, vc, cs, gs, scope_id, is_aug=is_aug, demote_lhs=demote_lhs
+            )
 
     def _assign_unpack(
         utgt: UnpackTarget,
@@ -1408,9 +1426,12 @@ def _run_san_cfg(
                 continue
             if isinstance(ins, AugAssignInstr):
                 rv = _eval_expr(ins.value, vs, vc, cs, gs, sid)
-                if not isinstance(ins.op, ast.Add):
+                demote_op = not isinstance(ins.op, ast.Add)
+                if demote_op:
                     rv = _SanVal(_demote_sanitized(rv.state), rv.cells, rv.is_text)
-                _mutate_target_ast(ins.target_ast, rv, vs, vc, cs, gs, sid, is_aug=True)
+                _mutate_target_ast(
+                    ins.target_ast, rv, vs, vc, cs, gs, sid, is_aug=True, demote_lhs=demote_op
+                )
                 continue
             if isinstance(ins, IndexSetInstr):
                 rv = _eval_expr(ins.value, vs, vc, cs, gs, sid)

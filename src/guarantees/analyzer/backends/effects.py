@@ -1050,23 +1050,69 @@ def _all_paths_hit_yielding_await(
     return True
 
 
+def _is_nonzero_num_const(expr: ast.expr) -> bool:
+    if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, (ast.UAdd, ast.USub)):
+        return _is_nonzero_num_const(expr.operand)
+    return (
+        isinstance(expr, ast.Constant)
+        and isinstance(expr.value, (int, float))
+        and not isinstance(expr.value, bool)
+        and expr.value != 0
+    )
+
+
+def _is_nonneg_int_const(expr: ast.expr) -> bool:
+    if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.UAdd):
+        return _is_nonneg_int_const(expr.operand)
+    return isinstance(expr, ast.Constant) and type(expr.value) is int and expr.value >= 0
+
+
 def _is_unconditional_infinite_while(loop: LoopIR) -> bool:
     stmt = loop.stmt
     if not isinstance(stmt, ast.While):
         return False
     if not (isinstance(stmt.test, ast.Constant) and bool(stmt.test.value) is True):
         return False
-    stack: list[ast.AST] = list(reversed(stmt.body))
+    stack: list[tuple[ast.AST, bool]] = [(n, False) for n in reversed(stmt.body)]
     while stack:
-        cur = stack.pop()
+        cur, in_inner_loop = stack.pop()
+        if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            continue
+        if isinstance(cur, ast.Break):
+            if not in_inner_loop:
+                return False
+            continue
         if isinstance(
             cur,
-            (ast.While, ast.For, ast.AsyncFor, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef),
+            (
+                ast.Return,
+                ast.Raise,
+                ast.Call,
+                ast.Subscript,
+                ast.Assert,
+                ast.Delete,
+                ast.Await,
+                ast.Yield,
+                ast.YieldFrom,
+            ),
         ):
-            continue
-        if isinstance(cur, (ast.Break, ast.Return, ast.Raise)):
             return False
-        stack.extend(reversed(list(ast.iter_child_nodes(cur))))
+        if isinstance(cur, ast.BinOp):
+            if isinstance(cur.op, (ast.Div, ast.FloorDiv, ast.Mod)):
+                if not _is_nonzero_num_const(cur.right):
+                    return False
+            elif isinstance(cur.op, (ast.Pow, ast.LShift)):
+                if not _is_nonneg_int_const(cur.right):
+                    return False
+        elif isinstance(cur, ast.AugAssign):
+            if isinstance(cur.op, (ast.Div, ast.FloorDiv, ast.Mod)):
+                if not _is_nonzero_num_const(cur.value):
+                    return False
+            elif isinstance(cur.op, (ast.Pow, ast.LShift)):
+                if not _is_nonneg_int_const(cur.value):
+                    return False
+        next_inner = in_inner_loop or isinstance(cur, (ast.While, ast.For, ast.AsyncFor))
+        stack.extend((ch, next_inner) for ch in reversed(list(ast.iter_child_nodes(cur))))
     return True
 
 

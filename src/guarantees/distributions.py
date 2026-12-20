@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import keyword
 import math
 import random
@@ -54,6 +55,14 @@ def _strict_key_tag(key: Any) -> tuple[Any, ...]:
     if isinstance(key, float) and math.isnan(key):
         return (float, "nan")
     return (type(key), key)
+
+
+def _is_immutable_scalar(value: Any) -> bool:
+    return isinstance(value, (int, float, bool, str, bytes, type(None)))
+
+
+def _clone_element(value: Any) -> Any:
+    return value if _is_immutable_scalar(value) else copy.deepcopy(value)
 
 
 class Distribution(ABC):
@@ -331,14 +340,16 @@ class ListDist(Distribution):
                 # Singleton element support: one outcome per length, built directly
                 # (avoids copying every prefix on each of `length_val` iterations).
                 ev, pe = elem_pmf[0]
-                out.append(([ev] * length_val, p_len * pe**length_val))
+                out.append(([_clone_element(ev) for _ in range(length_val)], p_len * pe**length_val))
                 continue
             acc: list[tuple[list[Any], float]] = [([], p_len)]
             for _ in range(length_val):
                 nxt: list[tuple[list[Any], float]] = []
                 for prefix, pp in acc:
                     for ev, pe in elem_pmf:
-                        nxt.append(([*prefix, ev], pp * pe))
+                        nxt.append(
+                            ([*(_clone_element(item) for item in prefix), _clone_element(ev)], pp * pe)
+                        )
                 acc = nxt
             out.extend(acc)
         return out

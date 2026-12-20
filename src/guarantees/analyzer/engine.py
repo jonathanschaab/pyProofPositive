@@ -887,12 +887,19 @@ def _plan_analysis_targets(
             if callee_fn.has_guarantees or callee_fn.diagnostics:
                 gatekeeper_check_keys.add(callee_key)
                 if callee_key not in expanded_gk_keys:
+                    # Expand transitively across relied-upon callees, even through
+                    # intermediate callees whose declared kinds are not in dep_kinds.
+                    gk_queue: deque[str] = deque([callee_key])
                     expanded_gk_keys.add(callee_key)
-                    # Ensure transitive relied-upon callees of gatekeeper-checked callees are also reachable.
-                    for sub_callee in _get_relied(callee_key, inc_rt=False):
-                        sub_fn, _ = callgraph.functions[sub_callee]
-                        if sub_fn.has_guarantees or sub_fn.diagnostics:
-                            gatekeeper_check_keys.add(sub_callee)
+                    while gk_queue:
+                        gk_cur = gk_queue.popleft()
+                        for sub_callee in _get_relied(gk_cur, inc_rt=False):
+                            sub_fn, _ = callgraph.functions[sub_callee]
+                            if sub_fn.has_guarantees or sub_fn.diagnostics:
+                                gatekeeper_check_keys.add(sub_callee)
+                                if sub_callee not in expanded_gk_keys:
+                                    expanded_gk_keys.add(sub_callee)
+                                    gk_queue.append(sub_callee)
             callee_declared = frozenset(
                 g.kind for g in callee_fn.guarantees if g.kind not in METADATA_ONLY_KINDS
             )
@@ -965,6 +972,24 @@ def _downgrade_unverified_callee_contracts(
     callgraph: CallGraph,
 ) -> None:
     """Fixed-point assume-guarantee pass downgrading callers of unverified workspace callees."""
+    gk_failures: dict[str, _CalleeFailure] = dict(gatekeeper_failures)
+    gk_changed = True
+    while gk_changed:
+        gk_changed = False
+        # Propagate Stage 2 gatekeeper failures across relied-upon callees so callers
+        # are downgraded even when intermediate callees have no matching dep_kinds checks.
+        for caller_key in sorted(plan.relied_callees):
+            if caller_key in gk_failures:
+                continue
+            for callee_key in plan.relied_callees[caller_key]:
+                if callee_key == caller_key:
+                    continue
+                callee_gk = gk_failures.get(callee_key)
+                if callee_gk is not None:
+                    gk_failures[caller_key] = callee_gk
+                    gk_changed = True
+                    break
+
     changed = True
     while changed:
         changed = False
@@ -1006,7 +1031,7 @@ def _downgrade_unverified_callee_contracts(
                     continue
                 callee_fn, _ = callgraph.functions[callee_key]
 
-                gk_fail = gatekeeper_failures.get(callee_key)
+                gk_fail = gk_failures.get(callee_key)
                 if gk_fail is not None and callee_key != caller_key:
                     _record_failure(gk_fail)
                     continue
@@ -1122,6 +1147,7 @@ def _analyze_modules(
 
     # Collision-safe workspace map: include unique callgraph keys and unambiguous canonical names.
     workspace_funcs: dict[str, ParsedFunction] = {}
+    workspace_modules: dict[str, ParsedModule] = {}
     smt_workspace_funcs: dict[str, tuple[ParsedFunction, ParsedModule]] = {}
     for mod in valid_modules:
         for fn in mod.functions:
@@ -1133,8 +1159,10 @@ def _analyze_modules(
                 continue
             key = callgraph.key_for_function(fn)
             workspace_funcs[key] = fn
+            workspace_modules[key] = mod
             smt_workspace_funcs[key] = (fn, mod)
             workspace_funcs[fn.canonical_name] = fn
+            workspace_modules[fn.canonical_name] = mod
             smt_workspace_funcs[fn.canonical_name] = (fn, mod)
 
     # Stage 3: Build immutable SSA CFG cache once per function for all Stage 4 backends.
@@ -1289,6 +1317,7 @@ def _analyze_modules(
                 mod,
                 stubs,
                 workspace_funcs,
+                workspace_modules=workspace_modules,
                 infer_private_helpers=cfg.infer_private_helpers,
             )
 

@@ -40,7 +40,7 @@ async def spin_await_noop() -> None:
     while True:
         await noop()
 """,
-            Outcome.REFUTED,
+            Outcome.INCONCLUSIVE,
             ReasonCode.UNBOUNDED_CPU_LOOP,
         ),
         (
@@ -59,7 +59,7 @@ async def spin_await_conditional_yield(flag: bool) -> None:
     while True:
         await maybe_yield(flag)
 """,
-            Outcome.REFUTED,
+            Outcome.INCONCLUSIVE,
             ReasonCode.UNBOUNDED_CPU_LOOP,
         ),
         (
@@ -79,7 +79,7 @@ async def spin_await_raising_before_yield(flag: bool) -> None:
     while True:
         await raise_or_yield(flag)
 """,
-            Outcome.REFUTED,
+            Outcome.INCONCLUSIVE,
             ReasonCode.UNBOUNDED_CPU_LOOP,
         ),
         (
@@ -97,7 +97,7 @@ async def spin_try_except_skips_sleep(x: int) -> None:
         except ZeroDivisionError:
             pass
 """,
-            Outcome.REFUTED,
+            Outcome.INCONCLUSIVE,
             ReasonCode.UNBOUNDED_CPU_LOOP,
         ),
         (

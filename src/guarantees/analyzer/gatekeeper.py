@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 from guarantees.analyzer.exceptions_hierarchy import (
@@ -111,6 +112,7 @@ def check_verifiable_subset(
     stubs: StubRegistry,
     workspace_funcs: dict[str, ParsedFunction],
     *,
+    workspace_modules: Mapping[str, ParsedModule] | None = None,
     infer_private_helpers: bool = True,
 ) -> GatekeeperResult:
     """Validate ``fn`` (and auto-inferred private same-module helpers) against the subset."""
@@ -136,6 +138,7 @@ def check_verifiable_subset(
         scope=module.scope,
         stubs=stubs,
         workspace_funcs=workspace_funcs,
+        workspace_modules=workspace_modules,
         infer_private_helpers=infer_private_helpers,
         is_root=True,
         visited=visited,
@@ -323,7 +326,9 @@ def _check_expr_for_shadow_or_exec(
     filename: str,
     hints: list[Hint],
 ) -> None:
-    for node in ast.walk(expr):
+    stack: list[tuple[ast.AST, int]] = [(expr, scope_id)]
+    while stack:
+        node, cur_sid = stack.pop()
         if isinstance(node, ast.Attribute) and node.attr in _REFLECTION_DUNDER_ATTRS:
             hints.append(
                 Hint(
@@ -333,8 +338,30 @@ def _check_expr_for_shadow_or_exec(
                     suggestion="Avoid accessing low-level Python reflection attributes.",
                 )
             )
+        if isinstance(node, ast.Lambda):
+            child_sid = id(node) if id(node) in scope.scopes else cur_sid
+            children: list[tuple[ast.AST, int]] = [(d, cur_sid) for d in node.args.defaults]
+            children.extend((d, cur_sid) for d in node.args.kw_defaults if d is not None)
+            children.append((node.body, child_sid))
+            stack.extend(reversed(children))
+            continue
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            child_sid = id(node) if id(node) in scope.scopes else cur_sid
+            children = []
+            for gi, gen in enumerate(node.generators):
+                children.append((gen.iter, cur_sid if gi == 0 else child_sid))
+                children.append((gen.target, child_sid))
+                for cond in gen.ifs:
+                    children.append((cond, child_sid))
+            if isinstance(node, ast.DictComp):
+                children.append((node.key, child_sid))
+                children.append((node.value, child_sid))
+            else:
+                children.append((node.elt, child_sid))
+            stack.extend(reversed(children))
+            continue
         if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
-            shadow = scope.is_builtin_shadowed(node.id, scope_id)
+            shadow = scope.is_builtin_shadowed(node.id, cur_sid)
             if shadow is not None:
                 hints.append(
                     Hint(
@@ -348,8 +375,9 @@ def _check_expr_for_shadow_or_exec(
                     )
                 )
         if isinstance(node, ast.Call):
-            ref = scope.resolve_call(node.func, scope_id)
+            ref = scope.resolve_call(node.func, cur_sid)
             _check_dynamic_builtin_call(node, ref, filename, hints)
+        stack.extend((c, cur_sid) for c in reversed(list(ast.iter_child_nodes(node))))
 
 
 def _check_dynamic_builtin_call(
@@ -400,6 +428,7 @@ def _check_fn_recursive(
     scope: ModuleScope,
     stubs: StubRegistry,
     workspace_funcs: dict[str, ParsedFunction],
+    workspace_modules: Mapping[str, ParsedModule] | None,
     infer_private_helpers: bool,
     is_root: bool,
     visited: set[int],
@@ -631,6 +660,7 @@ def _check_fn_recursive(
                 scope=scope,
                 stubs=stubs,
                 workspace_funcs=workspace_funcs,
+                workspace_modules=workspace_modules,
                 infer_private_helpers=infer_private_helpers,
                 visited=visited,
                 hints=hints,
@@ -649,6 +679,7 @@ def _check_call(
     scope: ModuleScope,
     stubs: StubRegistry,
     workspace_funcs: dict[str, ParsedFunction],
+    workspace_modules: Mapping[str, ParsedModule] | None,
     infer_private_helpers: bool,
     visited: set[int],
     hints: list[Hint],
@@ -711,6 +742,7 @@ def _check_call(
                     scope=scope,
                     stubs=stubs,
                     workspace_funcs=workspace_funcs,
+                    workspace_modules=workspace_modules,
                     infer_private_helpers=infer_private_helpers,
                     is_root=False,
                     visited=visited,
@@ -745,7 +777,37 @@ def _check_call(
     # Cross-module workspace function
     if ref.canonical and ref.canonical in workspace_funcs:
         callee = workspace_funcs[ref.canonical]
+        if callee.has_verifiable_guarantees:
+            return
         if callee.has_guarantees:
+            callee_mod = workspace_modules.get(ref.canonical) if workspace_modules is not None else None
+            if callee_mod is not None and callee_mod.scope is not None:
+                _check_fn_recursive(
+                    fn=callee,
+                    module=callee_mod,
+                    scope=callee_mod.scope,
+                    stubs=stubs,
+                    workspace_funcs=workspace_funcs,
+                    workspace_modules=workspace_modules,
+                    infer_private_helpers=infer_private_helpers,
+                    is_root=False,
+                    visited=visited,
+                    hints=hints,
+                    missing_callees=missing_callees,
+                )
+                return
+            missing_callees.append(ref.canonical)
+            hints.append(
+                Hint(
+                    code=ReasonCode.MISSING_CALLEE_SPEC,
+                    message=(
+                        f"Calls metadata-only workspace function `{ref.canonical}` without "
+                        "module context to inspect its body."
+                    ),
+                    location=loc,
+                    suggestion=format_stub_hint(ref.canonical),
+                )
+            )
             return
         missing_callees.append(ref.canonical)
         hints.append(

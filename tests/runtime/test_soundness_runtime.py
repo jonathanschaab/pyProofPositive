@@ -3,13 +3,27 @@
 from __future__ import annotations
 
 import asyncio
+import collections.abc
 import gc
+import types
 import typing
-from typing import Tuple
+from typing import AbstractSet, Mapping, MutableMapping, MutableSequence, MutableSet, Sequence, Tuple
 
 import pytest
 
-from guarantees import GuaranteeViolationError, enforce_runtime, no_raise, returns
+from guarantees import (
+    Categorical,
+    DiscreteUniform,
+    GuaranteeKind,
+    GuaranteeViolationError,
+    ListDist,
+    enforce_runtime,
+    get_guarantees,
+    no_raise,
+    pure,
+    requires,
+    returns,
+)
 from guarantees._runtime import _matches_strict_type
 
 
@@ -171,3 +185,212 @@ def test_nested_empty_tuple_annotation_matches_singleton_of_empty_tuple() -> Non
     assert _matches_strict_type(((1,),), tuple[tuple[()]]) is False
     assert _matches_strict_type(((),), Tuple[Tuple[()]]) is True
     assert _matches_strict_type((), Tuple[Tuple[()]]) is False
+
+
+# ---------------------------------------------------------------------------
+# 5. get_guarantees unwrapping bound methods and descriptors
+# ---------------------------------------------------------------------------
+
+
+def test_get_guarantees_unwraps_bound_methods_and_descriptors() -> None:
+    class Service:
+        @pure
+        @requires(lambda self, x: x >= 0)
+        def compute(self, x: int) -> int:
+            return x + 1
+
+        @pure
+        @classmethod
+        def from_value(cls, x: int) -> int:
+            return x
+
+        @pure
+        @staticmethod
+        def helper(x: int) -> int:
+            return x
+
+        def undecorated(self, x: int) -> int:
+            return x
+
+    svc = Service()
+    assert isinstance(svc.compute, types.MethodType)
+    assert [s.kind for s in get_guarantees(svc.compute)] == [
+        GuaranteeKind.PURE,
+        GuaranteeKind.REQUIRES,
+    ]
+    assert [s.kind for s in get_guarantees(Service.compute)] == [
+        GuaranteeKind.PURE,
+        GuaranteeKind.REQUIRES,
+    ]
+    assert [s.kind for s in get_guarantees(Service.from_value)] == [GuaranteeKind.PURE]
+    assert [s.kind for s in get_guarantees(svc.from_value)] == [GuaranteeKind.PURE]
+    assert [s.kind for s in get_guarantees(Service.helper)] == [GuaranteeKind.PURE]
+    assert [s.kind for s in get_guarantees(svc.helper)] == [GuaranteeKind.PURE]
+    assert get_guarantees(svc.undecorated) == ()
+    assert get_guarantees(Service.undecorated) == ()
+
+
+# ---------------------------------------------------------------------------
+# 6. Eager call-time @requires enforcement on sync and async generators
+# ---------------------------------------------------------------------------
+
+
+def test_sync_generator_checks_requires_eagerly_at_call_time() -> None:
+    entered = False
+
+    @requires(lambda n: n >= 0)
+    @no_raise()
+    def count(n: int):
+        """Count from zero."""
+        nonlocal entered
+        entered = True
+        for i in range(n):
+            yield i
+
+    wrapped = enforce_runtime(count)
+    assert wrapped.__name__ == "count"
+    assert wrapped.__doc__ == "Count from zero."
+    assert wrapped.__wrapped__ is count
+
+    with pytest.raises(GuaranteeViolationError) as exc_info:
+        wrapped(-1)
+    assert exc_info.value.guarantee == "requires"
+    assert entered is False
+
+    g = wrapped(2)
+    assert entered is False
+    assert list(g) == [0, 1]
+    assert entered is True
+
+
+def test_async_generator_checks_requires_eagerly_at_call_time() -> None:
+    entered = False
+
+    @requires(lambda n: n >= 0)
+    @no_raise()
+    async def acount(n: int):
+        """Async count from zero."""
+        nonlocal entered
+        entered = True
+        for i in range(n):
+            yield i
+
+    wrapped = enforce_runtime(acount)
+    assert wrapped.__name__ == "acount"
+    assert wrapped.__doc__ == "Async count from zero."
+    assert wrapped.__wrapped__ is acount
+
+    # Call raises synchronously before creating or advancing the async generator.
+    with pytest.raises(GuaranteeViolationError) as exc_info:
+        wrapped(-1)
+    assert exc_info.value.guarantee == "requires"
+    assert entered is False
+
+    async def _collect() -> list[int]:
+        ag = wrapped(2)
+        assert entered is False
+        return [item async for item in ag]
+
+    assert asyncio.run(_collect()) == [0, 1]
+    assert entered is True
+
+
+# ---------------------------------------------------------------------------
+# 7. collections.abc generic runtime element validation
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("annotation", "valid_value", "invalid_value"),
+    [
+        (collections.abc.Sequence[int], [1, 2], [1, "x"]),
+        (collections.abc.Sequence[int], (1, 2), [1, True]),
+        (collections.abc.Sequence[int], b"ab", "ab"),
+        (collections.abc.Sequence[str], "ab", [1, 2]),
+        (Sequence[int], [1, 2], {1, 2}),
+        (collections.abc.MutableSequence[int], [1, 2], (1, 2)),
+        (MutableSequence[int], [1, 2], [1, False]),
+        (collections.abc.Mapping[str, int], {"a": 1}, {"a": True}),
+        (collections.abc.Mapping[str, int], types.MappingProxyType({"a": 1}), {1: 1}),
+        (Mapping[str, int], {"a": 1}, [("a", 1)]),
+        (collections.abc.MutableMapping[str, int], {"a": 1}, types.MappingProxyType({"a": 1})),
+        (MutableMapping[str, int], {"a": 1}, {"a": True}),
+        (collections.abc.Set[int], {1, 2}, {2, True}),
+        (collections.abc.Set[int], frozenset({1, 2}), [1, 2]),
+        (AbstractSet[int], frozenset({1, 2}), {1, "x"}),
+        (collections.abc.MutableSet[int], {1, 2}, frozenset({1, 2})),
+        (MutableSet[int], {1, 2}, {1, False}),
+    ],
+)
+def test_returns_validates_collections_abc_generic_elements(
+    annotation: object, valid_value: object, invalid_value: object
+) -> None:
+    @returns(type=annotation)
+    def echo(value: object) -> object:
+        return value
+
+    wrapped = enforce_runtime(echo)
+    assert wrapped(valid_value) == valid_value
+    with pytest.raises(GuaranteeViolationError) as exc_info:
+        wrapped(invalid_value)
+    assert exc_info.value.guarantee == "returns"
+
+
+def test_fixed_length_singleton_tuple_not_widened_by_sequence_check() -> None:
+    assert _matches_strict_type((1,), tuple[int]) is True
+    assert _matches_strict_type((1, 2), tuple[int]) is False
+    assert _matches_strict_type((True,), tuple[int]) is False
+
+
+# ---------------------------------------------------------------------------
+# 8. ListDist.enumerate_pmf mutable element non-aliasing
+# ---------------------------------------------------------------------------
+
+
+def test_list_dist_enumerate_pmf_singleton_support_does_not_alias_mutable_elements() -> None:
+    source = [1]
+    dist = ListDist(Categorical([(source, 1.0)]), DiscreteUniform(2, 2))
+    out = dist.enumerate_pmf()
+    assert out is not None
+    assert len(out) == 1
+    values, prob = out[0]
+    assert prob == pytest.approx(1.0)
+    assert values == [[1], [1]]
+
+    values[0].append(99)
+    assert values[0] == [1, 99]
+    assert values[1] == [1]
+    assert source == [1]
+
+
+def test_list_dist_enumerate_pmf_multi_support_does_not_alias_mutable_elements() -> None:
+    src_a = [1]
+    src_b = [2]
+    dist = ListDist(Categorical([(src_a, 0.5), (src_b, 0.5)]), DiscreteUniform(2, 2))
+    out = dist.enumerate_pmf()
+    assert out is not None
+    assert len(out) == 4
+    assert sum(p for _, p in out) == pytest.approx(1.0)
+
+    seen_ids: set[int] = set()
+    for values, _ in out:
+        for elem in values:
+            assert id(elem) not in seen_ids
+            seen_ids.add(id(elem))
+
+    out[0][0][0].append(99)
+    assert out[0][0][1] == [1]
+    assert all(99 not in elem for values, _ in out[1:] for elem in values)
+    assert src_a == [1]
+    assert src_b == [2]
+
+
+def test_list_dist_enumerate_pmf_deep_copies_nested_mutable_in_tuple() -> None:
+    inner = [10]
+    dist = ListDist(Categorical([((inner,), 1.0)]), DiscreteUniform(2, 2))
+    out = dist.enumerate_pmf()
+    assert out is not None
+    values, _ = out[0]
+    values[0][0].append(20)
+    assert values[1][0] == [10]
+    assert inner == [10]

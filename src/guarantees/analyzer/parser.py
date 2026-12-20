@@ -1405,6 +1405,13 @@ def _extract_guarantee(
                     return _make_spec_err(
                         loc, qualname, "@no_raise allowed= entries must be exception class names.", "Pass exception class names directly."
                     )
+                if not is_stub:
+                    ref = scope.resolve_call(elt, scope_id)
+                    if ref.canonical is not None:
+                        if ref.kind == "builtin" and ref.canonical.startswith("builtins."):
+                            name = ref.canonical[len("builtins."):]
+                        elif ref.kind == "import":
+                            name = ref.canonical
                 allowed.append(name)
         return (ParsedGuarantee(kind=kind, location=loc, node=dec, allowed_exceptions=tuple(allowed)), None)
 

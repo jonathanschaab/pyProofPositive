@@ -870,10 +870,12 @@ def as_fp(
     record_checks: bool,
     env: Mapping[str, SymVal] | None = None,
 ) -> Any | None:
-    """Convert ``IntType`` or ``FloatType`` ``SymVal`` to IEEE-754 binary64, recording overflow."""
+    """Convert ``IntType``, ``BoolType``, or ``FloatType`` ``SymVal`` to IEEE-754 binary64, recording overflow."""
     z3 = require_z3()
     if isinstance(sv.typ, FloatType):
         return sv.val
+    if isinstance(sv.typ, BoolType):
+        return z3.If(sv.val, z3.FPVal(1.0, fp64_sort()), z3.FPVal(0.0, fp64_sort()))
     if isinstance(sv.typ, IntType):
         if record_checks:
             overflow_cond = z3.Or(

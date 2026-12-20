@@ -438,12 +438,119 @@ def _is_dist_zero_constant(dist: Distribution) -> bool:
     return False
 
 
-def _stmts_unconditionally_raise(stmts: Sequence[ast.stmt]) -> bool:
-    for stmt in stmts:
-        if isinstance(stmt, ast.Raise):
-            return True
-        if isinstance(stmt, ast.Return):
+_PROVABLY_TOTAL_BUILTINS = frozenset(
+    {"len", "abs", "bool", "sum", "list", "tuple", "set", "dict"}
+)
+
+
+def _is_nonzero_finite_number(expr: ast.expr) -> bool:
+    val = eval_numeric_literal(expr)
+    if val is None or isinstance(val, bool) or not isinstance(val, (int, float)):
+        return False
+    return math.isfinite(val) and val != 0
+
+
+def _is_small_nonneg_int(expr: ast.expr, *, limit: int = 60) -> bool:
+    val = eval_numeric_literal(expr)
+    return type(val) is int and 0 <= val <= limit
+
+
+def _is_total_call(
+    call: ast.Call,
+    mod: ParsedModule,
+    fn_sid: int,
+    callgraph: CallGraph,
+    stubs: StubRegistry,
+) -> bool:
+    if mod.scope is None or fn_sid not in mod.scope.scopes:
+        return False
+    ref = mod.scope.resolve_call(call.func, fn_sid)
+    if not ref.is_shadowed_builtin and ref.canonical is not None:
+        short = ref.canonical.removeprefix("builtins.")
+        if short in _PROVABLY_TOTAL_BUILTINS:
+            return not any(kw.arg is None for kw in call.keywords)
+        if short == "range":
+            if call.keywords or any(isinstance(a, ast.Starred) for a in call.args):
+                return False
+            if len(call.args) <= 2:
+                return True
+            if len(call.args) == 3:
+                step = eval_numeric_literal(call.args[2])
+                return type(step) is int and step != 0
             return False
+        if short in ("min", "max"):
+            if call.keywords or len(call.args) < 2:
+                return False
+            return all(
+                (type(eval_numeric_literal(a)) in (int, float))
+                or isinstance(a, ast.Name)
+                for a in call.args
+            )
+        if short == "sorted":
+            return not any(kw.arg is None or kw.arg == "key" for kw in call.keywords)
+
+    # Workspace callee or stub with unconditional @no_raise.
+    ckey: str | None = None
+    if ref.local_func_node_id is not None:
+        local_fn = mod.functions_by_id.get(ref.local_func_node_id)
+        if local_fn is not None:
+            ckey = callgraph.key_for_function(local_fn)
+    if ckey is None and ref.canonical is not None:
+        if ref.canonical in callgraph.canonical_to_key:
+            ckey = callgraph.canonical_to_key[ref.canonical]
+        elif ref.canonical in callgraph.functions:
+            ckey = ref.canonical
+    if ckey is not None and ckey in callgraph.functions:
+        callee_fn, _ = callgraph.functions[ckey]
+        nr = callee_fn.get_guarantees(GuaranteeKind.NO_RAISE)
+        return bool(nr and all(g.allowed_exceptions == () for g in nr))
+    if ref.canonical is not None:
+        stub = stubs.lookup(ref.canonical)
+        if stub is not None:
+            nr = stub.get(GuaranteeKind.NO_RAISE)
+            return bool(nr and all(g.allowed_exceptions == () for g in nr))
+    return False
+
+
+def _stmts_may_raise_at_runtime(
+    stmts: Sequence[ast.stmt],
+    mod: ParsedModule,
+    fn_sid: int,
+    callgraph: CallGraph,
+    stubs: StubRegistry,
+) -> bool:
+    stack: list[ast.AST] = list(stmts)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            continue
+        if isinstance(node, (ast.Raise, ast.Assert)):
+            return True
+        if isinstance(node, ast.BinOp):
+            if isinstance(node.op, (ast.Div, ast.FloorDiv, ast.Mod)):
+                if not _is_nonzero_finite_number(node.right):
+                    return True
+            elif isinstance(node.op, (ast.Pow, ast.LShift)):
+                if not _is_small_nonneg_int(node.right):
+                    return True
+        elif isinstance(node, ast.AugAssign):
+            if isinstance(node.op, (ast.Div, ast.FloorDiv, ast.Mod)):
+                if not _is_nonzero_finite_number(node.value):
+                    return True
+            elif isinstance(node.op, (ast.Pow, ast.LShift)):
+                if not _is_small_nonneg_int(node.value):
+                    return True
+        elif isinstance(node, ast.Subscript):
+            if not isinstance(node.slice, ast.Slice):
+                return True
+            if node.slice.step is not None:
+                step = eval_numeric_literal(node.slice.step)
+                if type(step) is not int or step == 0:
+                    return True
+        elif isinstance(node, ast.Call):
+            if not _is_total_call(node, mod, fn_sid, callgraph, stubs):
+                return True
+        stack.extend(ast.iter_child_nodes(node))
     return False
 
 
@@ -500,7 +607,12 @@ def _try_exact_uniform_interval(
     else:
         return None
 
-    if _stmts_unconditionally_raise(t_stmts) or _stmts_unconditionally_raise(f_stmts):
+    fn_sid = id(fn.node)
+    if (
+        _stmts_may_raise_at_runtime([ast.Expr(value=if_stmt.test)], mod, fn_sid, callgraph, stubs)
+        or _stmts_may_raise_at_runtime(t_stmts, mod, fn_sid, callgraph, stubs)
+        or _stmts_may_raise_at_runtime(f_stmts, mod, fn_sid, callgraph, stubs)
+    ):
         return None
 
     interval = _extract_1d_threshold(if_stmt.test, uniform_params)

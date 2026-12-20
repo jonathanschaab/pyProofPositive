@@ -29,6 +29,7 @@ from guarantees.analyzer.exceptions_hierarchy import is_exception_subclass, norm
 from guarantees.analyzer.ir import (
     INT_T,
     STR_T,
+    BoolType,
     EdgeKind,
     EmptyListType,
     ExceptMatchInstr,
@@ -1283,7 +1284,7 @@ def _encode_range_int_arg(
             env=work_env,
         )
         return None
-    if isinstance(typ, OptionalType) and isinstance(typ.inner, IntType):
+    if isinstance(typ, OptionalType) and isinstance(typ.inner, (IntType, BoolType)):
         runner.ctx.record_obligation(
             exc_type="TypeError",
             reason_code=ReasonCode.NONE_DEREFERENCE,
@@ -1297,6 +1298,8 @@ def _encode_range_int_arg(
         cur_path = conjoin(cur_path, z3.Not(sv.is_none))
         sv = unwrap_opt(sv)
         typ = sv.typ
+    if isinstance(typ, BoolType):
+        return (z3.If(sv.val, z3.IntVal(1), z3.IntVal(0)), cur_path)
     if not isinstance(typ, IntType):
         runner.ctx.record_obligation(
             exc_type="TypeError",
