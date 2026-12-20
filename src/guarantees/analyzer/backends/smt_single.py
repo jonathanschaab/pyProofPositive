@@ -256,6 +256,7 @@ def execute_function_symbolic(
     cfgs: Mapping[str, SSACFG] | None = None,
     workspace_funcs: Mapping[str, ParsedFunction | tuple[ParsedFunction, ParsedModule]] | None = None,
     max_paths: int = DEFAULT_MAX_PATHS,
+    require_callee_no_raise: bool = True,
 ) -> ExecutionSummary:
     """Symbolically execute ``fn`` via its Stage 3 ``SSACFG`` in ``inductive`` or ``bmc`` mode.
 
@@ -301,6 +302,7 @@ def execute_function_symbolic(
     prev_suffix = ctx.rename_suffix
     prev_ws = ctx.workspace_funcs
     prev_pkinds = ctx.param_container_kinds
+    prev_req_nr = ctx.require_callee_no_raise
 
     obs_start = len(ctx.obligations)
     fp_start = len(ctx.float_obligations)
@@ -383,6 +385,7 @@ def execute_function_symbolic(
     if norm_ws is not None:
         ctx.workspace_funcs = norm_ws
     ctx.param_container_kinds = MappingProxyType(pkinds)
+    ctx.require_callee_no_raise = require_callee_no_raise
 
     try:
         # Encode value-level @requires preconditions using unsuffixed lambda parameter names;
@@ -438,6 +441,7 @@ def execute_function_symbolic(
         ctx.rename_suffix = prev_suffix
         ctx.workspace_funcs = prev_ws
         ctx.param_container_kinds = prev_pkinds
+        ctx.require_callee_no_raise = prev_req_nr
 
     run_obs = list(ctx.obligations[obs_start:])
     run_fps = list(ctx.float_obligations[fp_start:])
@@ -941,6 +945,7 @@ def check_ensures(
         cfgs=cfgs,
         workspace_funcs=workspace_funcs,
         max_paths=max_paths,
+        require_callee_no_raise=False,
     )
     return _check_ensures_with_bmc_fallback(
         fn, mod, spec, stubs, summary, active_cfg, cfgs, workspace_funcs, timeout_ms, bmc_depth, max_paths
@@ -1097,6 +1102,7 @@ def _check_ensures_with_bmc_fallback(
             cfgs=cfgs,
             workspace_funcs=workspace_funcs,
             max_paths=max_paths,
+            require_callee_no_raise=False,
         )
         bmc_env = _eval_ensures_param_map(bmc, active_cfg.rename_suffix)
         for ret in bmc.returns:
@@ -1663,6 +1669,7 @@ def check_returns(
         cfgs=cfgs,
         workspace_funcs=workspace_funcs,
         max_paths=max_paths,
+        require_callee_no_raise=False,
     )
 
     ind_out = _verify_returns_summary(
@@ -1692,6 +1699,7 @@ def check_returns(
             cfgs=cfgs,
             workspace_funcs=workspace_funcs,
             max_paths=max_paths,
+            require_callee_no_raise=False,
         )
         bmc_out = _verify_returns_summary(
             fn,
@@ -2255,6 +2263,7 @@ def check_no_nan_or_inf(
         cfgs=cfgs,
         workspace_funcs=workspace_funcs,
         max_paths=max_paths,
+        require_callee_no_raise=False,
     )
 
     ind_out = _check_float_obligations(
@@ -2276,6 +2285,7 @@ def check_no_nan_or_inf(
             cfgs=cfgs,
             workspace_funcs=workspace_funcs,
             max_paths=max_paths,
+            require_callee_no_raise=False,
         )
         bmc_out = _check_float_obligations(
             fn, bmc, timeout_ms, active_cfg.rename_suffix, allow_bmc_defer=False

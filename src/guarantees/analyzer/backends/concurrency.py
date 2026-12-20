@@ -158,9 +158,10 @@ class _WorkspaceMutexIndex:
     """Workspace-wide mutex registry built strictly from ``threading.Lock`` and ``threading.RLock``."""
 
     modules_by_name: Mapping[str, ParsedModule]
-    global_locks: frozenset[str]  # "mod.LOCK"
-    reentrant_locks: frozenset[str]  # "mod.RLOCK" or "mod.Cls.<inst>.attr"
+    global_locks: frozenset[str]  # "mod.LOCK" or "mod.Cls.LOCK"
+    reentrant_locks: frozenset[str]  # "mod.RLOCK", "mod.Cls.RLOCK", or "mod.Cls.<inst>.attr"
     instance_mutex_attrs: Mapping[tuple[str, str], Mapping[str, str]]  # (mod, cls) -> {attr: "lock"|"rlock"}
+    class_mutex_attrs: Mapping[tuple[str, str], Mapping[str, str]]  # (mod, cls) -> {attr: "lock"|"rlock"}
 
 
 def _lock_ctor_kind(node: ast.AST, aliases: Mapping[str, str]) -> str | None:
@@ -199,6 +200,8 @@ def _build_mutex_index(callgraph: CallGraph) -> _WorkspaceMutexIndex:
     reentrant_locks: set[str] = set()
     inst_attrs: dict[tuple[str, str], dict[str, str]] = {}
     poisoned_inst_attrs: dict[tuple[str, str], set[str]] = {}
+    class_attrs: dict[tuple[str, str], dict[str, str]] = {}
+    poisoned_class_attrs: dict[tuple[str, str], set[str]] = {}
 
     for _, mod in callgraph.functions.values():
         if mod.module_name in modules_by_name:
@@ -221,6 +224,8 @@ def _build_mutex_index(callgraph: CallGraph) -> _WorkspaceMutexIndex:
             "",
             inst_attrs,
             poisoned_inst_attrs,
+            class_attrs,
+            poisoned_class_attrs,
         )
         # Reconcile with ModuleScope.reentrant_self_attrs (which clears on non-RLock rebind).
         for cls_name, r_attrs in mod.scope.reentrant_self_attrs.items():
@@ -235,12 +240,39 @@ def _build_mutex_index(callgraph: CallGraph) -> _WorkspaceMutexIndex:
             if kind == "rlock":
                 reentrant_locks.add(f"{mname}.{cls_name}.<inst>.{attr}")
 
+    for (mname, cls_name), cmap in class_attrs.items():
+        for attr, kind in cmap.items():
+            fq = f"{mname}.{cls_name}.{attr}"
+            global_locks.add(fq)
+            if kind == "rlock":
+                reentrant_locks.add(fq)
+
     return _WorkspaceMutexIndex(
         modules_by_name=modules_by_name,
         global_locks=frozenset(global_locks),
         reentrant_locks=frozenset(reentrant_locks),
         instance_mutex_attrs=inst_attrs,
+        class_mutex_attrs=class_attrs,
     )
+
+
+def _record_mutex_attr_kind(
+    attr: str,
+    kind: str | None,
+    key: tuple[str, str],
+    target_map: dict[tuple[str, str], dict[str, str]],
+    poisoned: dict[tuple[str, str], set[str]],
+) -> None:
+    if kind is not None and attr not in poisoned.get(key, ()):
+        prev = target_map.setdefault(key, {}).get(attr)
+        if prev is None or prev == kind:
+            target_map[key][attr] = kind
+        else:
+            # Reassigned between Lock and RLock -> conservatively non-reentrant mutex.
+            target_map[key][attr] = "lock"
+    else:
+        poisoned.setdefault(key, set()).add(attr)
+        target_map.get(key, {}).pop(attr, None)
 
 
 def _scan_class_mutex_attrs(
@@ -250,6 +282,8 @@ def _scan_class_mutex_attrs(
     prefix: str,
     inst_attrs: dict[tuple[str, str], dict[str, str]],
     poisoned: dict[tuple[str, str], set[str]],
+    class_attrs: dict[tuple[str, str], dict[str, str]],
+    poisoned_class: dict[tuple[str, str], set[str]],
 ) -> None:
     for stmt in body:
         if not isinstance(stmt, ast.ClassDef):
@@ -259,23 +293,40 @@ def _scan_class_mutex_attrs(
         for member in stmt.body:
             if isinstance(member, ast.ClassDef):
                 _scan_class_mutex_attrs(
-                    [member], mod_name, aliases, f"{cls_qual}.", inst_attrs, poisoned
+                    [member],
+                    mod_name,
+                    aliases,
+                    f"{cls_qual}.",
+                    inst_attrs,
+                    poisoned,
+                    class_attrs,
+                    poisoned_class,
                 )
             elif isinstance(member, ast.AnnAssign) and isinstance(member.target, ast.Name):
-                ak = (
-                    _lock_ctor_kind(member.value, aliases)
-                    if member.value is not None
-                    else _lock_ann_kind(member.annotation, aliases)
-                )
-                if ak is not None and member.target.id not in poisoned.get(key, ()):
-                    prev = inst_attrs.setdefault(key, {}).get(member.target.id)
-                    if prev is None or prev == ak:
-                        inst_attrs[key][member.target.id] = ak
+                if member.value is None:
+                    ak = _lock_ann_kind(member.annotation, aliases)
+                    if ak is not None and member.target.id not in poisoned.get(key, ()):
+                        prev = inst_attrs.setdefault(key, {}).get(member.target.id)
+                        if prev is None or prev == ak:
+                            inst_attrs[key][member.target.id] = ak
+                        else:
+                            inst_attrs[key][member.target.id] = "lock"
+                else:
+                    ck = _lock_ctor_kind(member.value, aliases)
+                    if ck is not None:
+                        _record_mutex_attr_kind(
+                            member.target.id, ck, key, class_attrs, poisoned_class
+                        )
                     else:
-                        inst_attrs[key][member.target.id] = "lock"
-                elif member.value is not None:
-                    poisoned.setdefault(key, set()).add(member.target.id)
-                    inst_attrs.get(key, {}).pop(member.target.id, None)
+                        poisoned_class.setdefault(key, set()).add(member.target.id)
+                        class_attrs.get(key, {}).pop(member.target.id, None)
+                        poisoned.setdefault(key, set()).add(member.target.id)
+                        inst_attrs.get(key, {}).pop(member.target.id, None)
+            elif isinstance(member, ast.Assign):
+                ck = _lock_ctor_kind(member.value, aliases)
+                for tgt in member.targets:
+                    if isinstance(tgt, ast.Name):
+                        _record_mutex_attr_kind(tgt.id, ck, key, class_attrs, poisoned_class)
             elif isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 for node in ast.walk(member):
                     if isinstance(node, ast.Assign):
@@ -1970,10 +2021,18 @@ def _resolve_declared_lock_name(
             return ref.canonical if ref.canonical in mutex_index.global_locks else None
         return None
     if len(parts) == 2 and parts[0] == "self" and fn.enclosing_class is not None:
-        amap = mutex_index.instance_mutex_attrs.get((mod.module_name, fn.enclosing_class), {})
-        if parts[1] in amap:
+        key = (mod.module_name, fn.enclosing_class)
+        if parts[1] in mutex_index.instance_mutex_attrs.get(key, {}):
             return f"{mod.module_name}.{fn.enclosing_class}@self.{parts[1]}"
+        if parts[1] in mutex_index.class_mutex_attrs.get(key, {}):
+            return f"{mod.module_name}.{fn.enclosing_class}.{parts[1]}"
         return None
+    if len(parts) == 2 and parts[0] in mod.scope.class_scope_ids:
+        rref = mod.scope.resolve_name(parts[0], id(fn.node))
+        if rref.kind == "global":
+            fq = f"{mod.module_name}.{parts[0]}.{parts[1]}"
+            if fq in mutex_index.global_locks:
+                return fq
     if len(parts) >= 2:
         rref = mod.scope.resolve_name(parts[0], id(fn.node))
         if rref.kind == "import" and rref.canonical is not None:
@@ -2085,19 +2144,26 @@ def _resolve_lock_expr(
     if len(chain) == 2:
         attr = chain[1]
         if root == "self" and fn.has_implicit_receiver() and fn.enclosing_class is not None:
-            amap = mutex_index.instance_mutex_attrs.get((mod.module_name, fn.enclosing_class), {})
-            if attr in amap:
+            key = (mod.module_name, fn.enclosing_class)
+            if attr in mutex_index.instance_mutex_attrs.get(key, {}):
                 return frozenset({f"{mod.module_name}.{fn.enclosing_class}@self.{attr}"})
+            if attr in mutex_index.class_mutex_attrs.get(key, {}):
+                return frozenset({f"{mod.module_name}.{fn.enclosing_class}.{attr}"})
             return frozenset()
         ref = scope.resolve_name(root, scope_id)
         if ref.kind in ("param", "local"):
             raw_t = scope._lookup_receiver_type(root, ref, scope_id)
             cls_pair = _normalize_class_type(raw_t, scope, scope_id, mod.module_name)
             if cls_pair is not None:
-                amap = mutex_index.instance_mutex_attrs.get(cls_pair, {})
-                if attr in amap:
+                if attr in mutex_index.instance_mutex_attrs.get(cls_pair, {}):
                     return frozenset({f"{cls_pair[0]}.{cls_pair[1]}@{root}.{attr}"})
+                if attr in mutex_index.class_mutex_attrs.get(cls_pair, {}):
+                    return frozenset({f"{cls_pair[0]}.{cls_pair[1]}.{attr}"})
             return frozenset()
+        if ref.kind == "global" and root in scope.class_scope_ids:
+            fq = f"{mod.module_name}.{root}.{attr}"
+            if fq in mutex_index.global_locks:
+                return frozenset({fq})
 
     rref = scope.resolve_name(root, scope_id)
     if rref.kind == "import" and rref.canonical is not None:
@@ -2659,7 +2725,11 @@ def _analyze_fn_concurrency(
             cls_fq = f"{mod.module_name}.{fn.enclosing_class}"
             if (fn.enclosing_class, attr) in scope.class_methods:
                 return None
-            if attr in mutex_index.instance_mutex_attrs.get((mod.module_name, fn.enclosing_class), {}):
+            key = (mod.module_name, fn.enclosing_class)
+            if (
+                attr in mutex_index.instance_mutex_attrs.get(key, {})
+                or attr in mutex_index.class_mutex_attrs.get(key, {})
+            ):
                 return None
             return (f"{cls_fq}.{attr}", (cls_fq, "self"))
         ref = scope.resolve_name(root, scope_id)
@@ -2671,7 +2741,10 @@ def _analyze_fn_concurrency(
                 if cmod is not None and cmod.scope is not None:
                     if (cls_pair[1], attr) in cmod.scope.class_methods:
                         return None
-                if attr in mutex_index.instance_mutex_attrs.get(cls_pair, {}):
+                if (
+                    attr in mutex_index.instance_mutex_attrs.get(cls_pair, {})
+                    or attr in mutex_index.class_mutex_attrs.get(cls_pair, {})
+                ):
                     return None
                 cls_fq = f"{cls_pair[0]}.{cls_pair[1]}"
                 return (f"{cls_fq}.{attr}", (cls_fq, root))
@@ -2684,7 +2757,11 @@ def _analyze_fn_concurrency(
             ):
                 if (fn.enclosing_class, attr) in scope.class_methods:
                     return None
-                if attr in mutex_index.instance_mutex_attrs.get((mod.module_name, fn.enclosing_class), {}):
+                key = (mod.module_name, fn.enclosing_class)
+                if (
+                    attr in mutex_index.instance_mutex_attrs.get(key, {})
+                    or attr in mutex_index.class_mutex_attrs.get(key, {})
+                ):
                     return None
                 cls_fq = f"{mod.module_name}.{fn.enclosing_class}"
                 return (f"{cls_fq}.{attr}", (cls_fq, root))
@@ -2836,8 +2913,12 @@ def _analyze_fn_concurrency(
             if chain is not None:
                 rref = scope.resolve_name(chain[0], scope_id)
                 if rref.kind == "global" and chain[0] in scope.class_scope_ids:
-                    if not (len(chain) == 2 and (chain[0], chain[1]) in scope.class_methods):
-                        return frozenset({f"{mod.module_name}.{'.'.join(chain)}"})
+                    fq = f"{mod.module_name}.{'.'.join(chain)}"
+                    if (
+                        fq not in mutex_index.global_locks
+                        and not (len(chain) == 2 and (chain[0], chain[1]) in scope.class_methods)
+                    ):
+                        return frozenset({fq})
                 if rref.kind == "import" and rref.canonical is not None:
                     full = ".".join([rref.canonical, *chain[1:]])
                     if full not in mutex_index.global_locks and not _is_immutable_or_callable_import(
@@ -3308,9 +3389,13 @@ def _analyze_fn_concurrency(
                 if chain is not None:
                     rref = scope.resolve_name(chain[0], scope_id)
                     if rref.kind == "global" and chain[0] in scope.class_scope_ids:
-                        if not (len(chain) == 2 and (chain[0], chain[1]) in scope.class_methods):
+                        fq = f"{mod.module_name}.{'.'.join(chain)}"
+                        if (
+                            fq not in mutex_index.global_locks
+                            and not (len(chain) == 2 and (chain[0], chain[1]) in scope.class_methods)
+                        ):
                             _record_access(
-                                f"{mod.module_name}.{'.'.join(chain)}",
+                                fq,
                                 must,
                                 _loc(expr),
                                 is_write=False,

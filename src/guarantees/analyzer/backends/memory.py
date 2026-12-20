@@ -1289,7 +1289,18 @@ def _stmts_alloc_bytes(
         active=active,
         skip_call_ids=skip_call_ids,
     )
-    return res[0] if res is not None else None
+    return res.bound if res is not None else None
+
+
+class _StmtAllocResult(NamedTuple):
+    """Allocation bound and post-state produced by analyzing a statement sequence."""
+
+    bound: _AllocBound
+    state: _MemState
+    pc: Any
+    must_term: bool
+    alive_cond: Any
+    exact_alive: bool
 
 
 def _stmts_alloc_impl(
@@ -1312,15 +1323,49 @@ def _stmts_alloc_impl(
     hints: list[Hint],
     active: frozenset[str],
     skip_call_ids: frozenset[int],
-) -> tuple[_AllocBound, _MemState, Any, bool] | None:
+) -> _StmtAllocResult | None:
     z3 = require_z3()
     zero = z3.IntVal(0)
     up: Any = zero
     lo: Any = zero
     cur = state.copy()
     cur_pc = path_cond
+    cur_alive: Any = z3.BoolVal(True)
+    cur_exact_alive: bool = True
     fn_sid = id(fn.node)
     callee_mut = make_callee_mutates_fn(fn, mod, callgraph, stubs)
+
+    def _eff_pc() -> Any:
+        return cur_pc if z3.is_true(cur_alive) else conjoin(cur_pc, cur_alive)
+
+    def _add_alloc(du: Any, dl: Any) -> None:
+        nonlocal up, lo
+        if z3.is_true(cur_alive):
+            up = up + du
+            if cur_exact_alive:
+                lo = lo + dl
+        else:
+            if not _is_z3_zero(du):
+                up = up + z3.If(cur_alive, du, zero)
+            if cur_exact_alive and not _is_z3_zero(dl):
+                lo = lo + z3.If(cur_alive, dl, zero)
+
+    def _combine_alive(
+        cond_b: Any, t_res: _StmtAllocResult, e_res: _StmtAllocResult
+    ) -> tuple[Any, bool]:
+        t_a = z3.BoolVal(False) if t_res.must_term else t_res.alive_cond
+        e_a = z3.BoolVal(False) if e_res.must_term else e_res.alive_cond
+        if z3.is_true(t_a) and z3.is_true(e_a):
+            branch_alive: Any = z3.BoolVal(True)
+        elif t_res.must_term and e_res.must_term:
+            branch_alive = z3.BoolVal(False)
+        elif t_res.must_term and z3.is_true(e_a):
+            branch_alive = z3.Not(cond_b)
+        elif e_res.must_term and z3.is_true(t_a):
+            branch_alive = cond_b
+        else:
+            branch_alive = z3.If(cond_b, t_a, e_a)
+        return (branch_alive, t_res.exact_alive and e_res.exact_alive)
 
     def _ea(expr: ast.expr, st_override: _MemState | None = None, pc_override: Any = None) -> _AllocBound | None:
         target_st = cur if st_override is None else st_override
@@ -1328,7 +1373,7 @@ def _stmts_alloc_impl(
         return _expr_alloc_bytes(
             expr,
             target_st,
-            cur_pc if pc_override is None else pc_override,
+            _eff_pc() if pc_override is None else pc_override,
             ctx,
             fn,
             mod,
@@ -1367,7 +1412,7 @@ def _stmts_alloc_impl(
             if isinstance(tgt.slice, ast.Slice):
                 if rhs is None:
                     return None
-                rcnt = _iter_len_z3(rhs, cur, cur_pc, ctx, mod, fn_sid)
+                rcnt = _iter_len_z3(rhs, cur, _eff_pc(), ctx, mod, fn_sid)
                 if rcnt is None:
                     hints.append(
                         Hint(
@@ -1407,7 +1452,7 @@ def _stmts_alloc_impl(
         _apply_expr_length_mutation(
             e,
             cur,
-            cur_pc,
+            _eff_pc(),
             ctx,
             mod,
             fn_sid,
@@ -1453,9 +1498,10 @@ def _stmts_alloc_impl(
                 st.static_types[tgt.id] = rst
             else:
                 st.static_types.pop(tgt.id, None)
-            rlen = _expr_result_len_z3(val_expr, st, cur_pc, ctx, mod, fn_sid)
+            eff_pc = _eff_pc()
+            rlen = _expr_result_len_z3(val_expr, st, eff_pc, ctx, mod, fn_sid)
             unsup_b = len(ctx.unsupported)
-            sv = encode_expr(val_expr, st.env, ctx, cur_pc, record_checks=False)
+            sv = encode_expr(val_expr, st.env, ctx, eff_pc, record_checks=False)
             ok = sv is not None and len(ctx.unsupported) == unsup_b
             del ctx.unsupported[unsup_b:]
             if ok and sv is not None:
@@ -1503,9 +1549,10 @@ def _stmts_alloc_impl(
                         st.static_types[te.id] = rst
                     else:
                         st.static_types.pop(te.id, None)
-                    rlen = _expr_result_len_z3(re, snap, cur_pc, ctx, mod, fn_sid)
+                    eff_pc = _eff_pc()
+                    rlen = _expr_result_len_z3(re, snap, eff_pc, ctx, mod, fn_sid)
                     unsup_b = len(ctx.unsupported)
-                    sv = encode_expr(re, snap.env, ctx, cur_pc, record_checks=False)
+                    sv = encode_expr(re, snap.env, ctx, eff_pc, record_checks=False)
                     ok = sv is not None and len(ctx.unsupported) == unsup_b
                     del ctx.unsupported[unsup_b:]
                     if ok and sv is not None:
@@ -1610,7 +1657,7 @@ def _stmts_alloc_impl(
 
         _walk(node, conditional)
 
-    def _sub(sub_stmts: Sequence[ast.stmt], st_in: _MemState, pc_in: Any) -> tuple[_AllocBound, _MemState, Any, bool] | None:
+    def _sub(sub_stmts: Sequence[ast.stmt], st_in: _MemState, pc_in: Any) -> _StmtAllocResult | None:
         return _stmts_alloc_impl(
             stmts=sub_stmts,
             state=st_in,
@@ -1636,7 +1683,9 @@ def _stmts_alloc_impl(
         if isinstance(stmt, (ast.Pass, ast.Global, ast.Nonlocal)):
             continue
         if isinstance(stmt, (ast.Break, ast.Continue)):
-            return (_AllocBound(up, lo), cur, cur_pc, True)
+            return _StmtAllocResult(
+                _AllocBound(up, lo), cur, cur_pc, True, z3.BoolVal(False), cur_exact_alive
+            )
         if isinstance(stmt, (ast.Import, ast.ImportFrom)):
             for al in stmt.names:
                 if al.name != "*":
@@ -1655,19 +1704,19 @@ def _stmts_alloc_impl(
             eb = _ea(stmt.value)
             if eb is None:
                 return None
-            up, lo = up + eb.upper, lo + eb.lower
+            _add_alloc(eb.upper, eb.lower)
             _apply_named_exprs(stmt.value)
             _apply_mutations(stmt.value)
         elif isinstance(stmt, ast.Assign):
             eb = _ea(stmt.value)
             if eb is None:
                 return None
-            up, lo = up + eb.upper, lo + eb.lower
+            _add_alloc(eb.upper, eb.lower)
             for tgt in stmt.targets:
                 tb = _target_alloc(tgt, stmt.value)
                 if tb is None:
                     return None
-                up, lo = up + tb.upper, lo + tb.lower
+                _add_alloc(tb.upper, tb.lower)
             _apply_named_exprs(stmt.value)
             _apply_mutations(stmt.value)
             for tgt in stmt.targets:
@@ -1686,12 +1735,12 @@ def _stmts_alloc_impl(
             tb = _target_alloc(stmt.target, stmt.value)
             if tb is None:
                 return None
-            up, lo = up + tb.upper, lo + tb.lower
+            _add_alloc(tb.upper, tb.lower)
             if stmt.value is not None:
                 eb = _ea(stmt.value)
                 if eb is None:
                     return None
-                up, lo = up + eb.upper, lo + eb.lower
+                _add_alloc(eb.upper, eb.lower)
                 _apply_named_exprs(stmt.value)
                 _apply_mutations(stmt.value)
                 if not isinstance(stmt.target, ast.Name):
@@ -1717,7 +1766,7 @@ def _stmts_alloc_impl(
             eb = _ea(stmt.value)
             if tb is None or eb is None:
                 return None
-            up, lo = up + tb.upper + eb.upper, lo + tb.lower + eb.lower
+            _add_alloc(tb.upper + eb.upper, tb.lower + eb.lower)
             _apply_named_exprs(stmt.value)
             _apply_mutations(stmt.value)
             if not isinstance(stmt.target, ast.Name):
@@ -1745,7 +1794,7 @@ def _stmts_alloc_impl(
                             cur.static_types[nm] = INT_T
                     elif lk in _IMMUTABLE_SEQ_KINDS and rk in _SEQ_KINDS:
                         ll = _var_len_z3(nm, cur)
-                        rl = _expr_result_len_z3(stmt.value, cur, cur_pc, ctx, mod, fn_sid)
+                        rl = _expr_result_len_z3(stmt.value, cur, _eff_pc(), ctx, mod, fn_sid)
                         if ll is None or rl is None:
                             hints.append(
                                 Hint(
@@ -1764,13 +1813,13 @@ def _stmts_alloc_impl(
                             if lk == "sequence"
                             else z3.IntVal(unit.lo_hdr) + new_len * unit.lo_item
                         )
-                        up, lo = up + alloc_u, lo + alloc_l
+                        _add_alloc(alloc_u, alloc_l)
                         cur.lengths[nm] = new_len
                         cur.env.pop(nm, None)
                         if lk == "list":
                             cur.fresh_containers.discard(nm)
                     elif lk in ("list", "bytearray"):
-                        rl = _iter_len_z3(stmt.value, cur, cur_pc, ctx, mod, fn_sid)
+                        rl = _iter_len_z3(stmt.value, cur, _eff_pc(), ctx, mod, fn_sid)
                         if rl is None:
                             hints.append(
                                 Hint(
@@ -1782,10 +1831,9 @@ def _stmts_alloc_impl(
                             )
                             return None
                         item_b = 1 if lk == "bytearray" else mem.list_append_slot_bytes
-                        up = up + rl * item_b + mem.list_append_overhead_bytes
                         is_fresh = nm in cur.fresh_containers
                         lo_item = 1 if lk == "bytearray" else (mem.list_slot_bytes if is_fresh else 0)
-                        lo = lo + rl * lo_item
+                        _add_alloc(rl * item_b + mem.list_append_overhead_bytes, rl * lo_item)
                         ll = _var_len_z3(nm, cur)
                         if ll is not None:
                             cur.lengths[nm] = ll + rl
@@ -1820,7 +1868,7 @@ def _stmts_alloc_impl(
                             cur.static_types[nm] = INT_T
                     elif lk in _SEQ_KINDS and rk in ("int", "bool"):
                         ll = _var_len_z3(nm, cur)
-                        rsv, r_err = encode_expr_checked(stmt.value, cur.env, ctx, cur_pc)
+                        rsv, r_err = encode_expr_checked(stmt.value, cur.env, ctx, _eff_pc())
                         if ll is None or rsv is None or r_err or not isinstance(rsv.typ, IntType):
                             hints.append(
                                 Hint(
@@ -1835,7 +1883,7 @@ def _stmts_alloc_impl(
                         new_len = _nonneg(rsv.val) * ll
                         alloc_u = z3.IntVal(unit.up_hdr) + new_len * unit.up_item
                         alloc_l = z3.IntVal(unit.lo_hdr) + new_len * unit.lo_item
-                        up, lo = up + alloc_u, lo + alloc_l
+                        _add_alloc(alloc_u, alloc_l)
                         cur.lengths[nm] = new_len
                         cur.env.pop(nm, None)
                         if lk == "list":
@@ -1864,7 +1912,7 @@ def _stmts_alloc_impl(
                     elif (lk == "dict" and rk == "dict") or (
                         lk == "set" and rk in ("set", "frozenset")
                     ):
-                        rl = _iter_len_z3(stmt.value, cur, cur_pc, ctx, mod, fn_sid)
+                        rl = _iter_len_z3(stmt.value, cur, _eff_pc(), ctx, mod, fn_sid)
                         if rl is None:
                             hints.append(
                                 Hint(
@@ -1876,7 +1924,7 @@ def _stmts_alloc_impl(
                             )
                             return None
                         eb_u = mem.set_entry_bytes if lk == "set" else mem.dict_entry_bytes
-                        up = up + rl * eb_u
+                        _add_alloc(rl * eb_u, zero)
                         ll = _var_len_z3(nm, cur)
                         if ll is not None:
                             cur.lengths[nm] = ll + rl
@@ -1921,7 +1969,7 @@ def _stmts_alloc_impl(
                             cur.static_types[nm] = INT_T
                     elif lk == "set" and rk in ("set", "frozenset"):
                         if isinstance(stmt.op, ast.BitXor):
-                            rl = _iter_len_z3(stmt.value, cur, cur_pc, ctx, mod, fn_sid)
+                            rl = _iter_len_z3(stmt.value, cur, _eff_pc(), ctx, mod, fn_sid)
                             if rl is None:
                                 hints.append(
                                     Hint(
@@ -1932,7 +1980,7 @@ def _stmts_alloc_impl(
                                     )
                                 )
                                 return None
-                            up = up + rl * mem.set_entry_bytes
+                            _add_alloc(rl * mem.set_entry_bytes, zero)
                             ll = _var_len_z3(nm, cur)
                             if ll is not None:
                                 cur.lengths[nm] = ll + rl
@@ -2099,49 +2147,59 @@ def _stmts_alloc_impl(
                 eb = _ea(stmt.value)
                 if eb is None:
                     return None
-                up, lo = up + eb.upper, lo + eb.lower
+                _add_alloc(eb.upper, eb.lower)
                 _apply_named_exprs(stmt.value)
                 _apply_mutations(stmt.value)
-            return (_AllocBound(up, lo), cur, cur_pc, True)
+            return _StmtAllocResult(
+                _AllocBound(up, lo), cur, cur_pc, True, z3.BoolVal(False), cur_exact_alive
+            )
         elif isinstance(stmt, ast.Raise):
             if stmt.exc is not None:
                 eb = _ea(stmt.exc)
                 if eb is None:
                     return None
-                up, lo = up + eb.upper, lo + eb.lower
+                _add_alloc(eb.upper, eb.lower)
             if stmt.cause is not None:
                 cb = _ea(stmt.cause)
                 if cb is None:
                     return None
-                up, lo = up + cb.upper, lo + cb.lower
-            return (_AllocBound(up, lo), cur, cur_pc, True)
+                _add_alloc(cb.upper, cb.lower)
+            return _StmtAllocResult(
+                _AllocBound(up, lo), cur, cur_pc, True, z3.BoolVal(False), cur_exact_alive
+            )
         elif isinstance(stmt, ast.Assert):
             tb = _ea(stmt.test)
             if tb is None:
                 return None
-            up, lo = up + tb.upper, lo + tb.lower
+            _add_alloc(tb.upper, tb.lower)
             _apply_named_exprs(stmt.test)
+            eff_pc = _eff_pc()
             unsup_b = len(ctx.unsupported)
-            tsv = encode_expr(stmt.test, cur.env, ctx, cur_pc, record_checks=False)
+            tsv = encode_expr(stmt.test, cur.env, ctx, eff_pc, record_checks=False)
             ok = tsv is not None and len(ctx.unsupported) == unsup_b
             del ctx.unsupported[unsup_b:]
             cond_b = truthy_bool(tsv) if (ok and tsv is not None) else None
             if stmt.msg is not None:
                 if cond_b is not None:
-                    fail_pc = conjoin(cur_pc, z3.Not(cond_b))
+                    fail_pc = conjoin(eff_pc, z3.Not(cond_b))
                     if _is_sat_under(ctx.axioms, fail_pc, timeout_ms):
                         mb = _ea(stmt.msg, pc_override=fail_pc)
                         if mb is None:
                             return None
-                        up = up + z3.If(z3.Not(cond_b), mb.upper, zero)
-                        lo = lo + z3.If(z3.Not(cond_b), mb.lower, zero)
+                        _add_alloc(
+                            z3.If(z3.Not(cond_b), mb.upper, zero),
+                            z3.If(z3.Not(cond_b), mb.lower, zero),
+                        )
                 else:
                     mb = _ea(stmt.msg)
                     if mb is None:
                         return None
-                    up = up + mb.upper
+                    _add_alloc(mb.upper, zero)
             if cond_b is not None:
-                cur_pc = conjoin(cur_pc, cond_b)
+                cur_pc = conjoin(
+                    cur_pc,
+                    cond_b if z3.is_true(cur_alive) else z3.Implies(cur_alive, cond_b),
+                )
         elif isinstance(stmt, ast.Delete):
             for tgt in stmt.targets:
                 if isinstance(tgt, ast.Subscript):
@@ -2149,7 +2207,7 @@ def _stmts_alloc_impl(
                     sb = _ea(tgt.slice) if not isinstance(tgt.slice, ast.Slice) else _slice_parts_alloc(tgt.slice)
                     if vb is None or sb is None:
                         return None
-                    up, lo = up + vb.upper + sb.upper, lo + vb.lower + sb.lower
+                    _add_alloc(vb.upper + sb.upper, vb.lower + sb.lower)
                     rn = root_name(tgt.value)
                     if rn is not None:
                         _havoc_mem_state(cur, {rn})
@@ -2158,7 +2216,7 @@ def _stmts_alloc_impl(
                     vb = _ea(tgt.value)
                     if vb is None:
                         return None
-                    up, lo = up + vb.upper, lo + vb.lower
+                    _add_alloc(vb.upper, vb.lower)
                 elif isinstance(tgt, ast.Name):
                     cur.env.pop(tgt.id, None)
                     cur.lengths.pop(tgt.id, None)
@@ -2170,83 +2228,108 @@ def _stmts_alloc_impl(
             tb_alloc = _ea(stmt.test)
             if tb_alloc is None:
                 return None
-            up, lo = up + tb_alloc.upper, lo + tb_alloc.lower
+            _add_alloc(tb_alloc.upper, tb_alloc.lower)
             _apply_named_exprs(stmt.test)
 
+            eff_pc = _eff_pc()
             unsup_b = len(ctx.unsupported)
-            tsv = encode_expr(stmt.test, cur.env, ctx, cur_pc, record_checks=False)
+            tsv = encode_expr(stmt.test, cur.env, ctx, eff_pc, record_checks=False)
             ok = tsv is not None and len(ctx.unsupported) == unsup_b
             del ctx.unsupported[unsup_b:]
             cond_b = truthy_bool(tsv) if (ok and tsv is not None) else None
 
             if cond_b is not None:
-                t_pc = conjoin(cur_pc, cond_b)
-                f_pc = conjoin(cur_pc, z3.Not(cond_b))
+                t_pc = conjoin(eff_pc, cond_b)
+                f_pc = conjoin(eff_pc, z3.Not(cond_b))
                 t_reach = _is_sat_under(ctx.axioms, t_pc, timeout_ms)
                 f_reach = _is_sat_under(ctx.axioms, f_pc, timeout_ms)
                 if not t_reach and not f_reach:
-                    return (_AllocBound(up, lo), cur, cur_pc, True)
+                    return _StmtAllocResult(
+                        _AllocBound(up, lo), cur, cur_pc, True, z3.BoolVal(False), cur_exact_alive
+                    )
                 if t_reach and not f_reach:
-                    tr = _sub(stmt.body, cur.copy(), t_pc)
-                    if tr is None:
+                    t_res = _sub(stmt.body, cur.copy(), t_pc)
+                    if t_res is None:
                         return None
-                    tb_b, cur, cur_pc, t_term = tr
-                    up, lo = up + tb_b.upper, lo + tb_b.lower
-                    if t_term:
-                        return (_AllocBound(up, lo), cur, cur_pc, True)
+                    _add_alloc(t_res.bound.upper, t_res.bound.lower)
+                    if t_res.must_term:
+                        return _StmtAllocResult(
+                            _AllocBound(up, lo),
+                            t_res.state,
+                            t_res.pc,
+                            True,
+                            z3.BoolVal(False),
+                            cur_exact_alive and t_res.exact_alive,
+                        )
+                    cur, cur_pc = t_res.state, t_res.pc
+                    cur_alive = (
+                        t_res.alive_cond
+                        if z3.is_true(cur_alive)
+                        else conjoin(cur_alive, t_res.alive_cond)
+                    )
+                    cur_exact_alive = cur_exact_alive and t_res.exact_alive
                     continue
                 if f_reach and not t_reach:
-                    er = _sub(stmt.orelse, cur.copy(), f_pc)
-                    if er is None:
+                    e_res = _sub(stmt.orelse, cur.copy(), f_pc)
+                    if e_res is None:
                         return None
-                    eb_b, cur, cur_pc, e_term = er
-                    up, lo = up + eb_b.upper, lo + eb_b.lower
-                    if e_term:
-                        return (_AllocBound(up, lo), cur, cur_pc, True)
+                    _add_alloc(e_res.bound.upper, e_res.bound.lower)
+                    if e_res.must_term:
+                        return _StmtAllocResult(
+                            _AllocBound(up, lo),
+                            e_res.state,
+                            e_res.pc,
+                            True,
+                            z3.BoolVal(False),
+                            cur_exact_alive and e_res.exact_alive,
+                        )
+                    cur, cur_pc = e_res.state, e_res.pc
+                    cur_alive = (
+                        e_res.alive_cond
+                        if z3.is_true(cur_alive)
+                        else conjoin(cur_alive, e_res.alive_cond)
+                    )
+                    cur_exact_alive = cur_exact_alive and e_res.exact_alive
                     continue
 
-                tr = _sub(stmt.body, cur.copy(), t_pc)
-                er = _sub(stmt.orelse, cur.copy(), f_pc)
-                if tr is None or er is None:
+                t_res = _sub(stmt.body, cur.copy(), t_pc)
+                e_res = _sub(stmt.orelse, cur.copy(), f_pc)
+                if t_res is None or e_res is None:
                     return None
-                tb_b, t_st, t_out_pc, t_term = tr
-                eb_b, e_st, e_out_pc, e_term = er
-                rem = stmts[stmt_idx + 1 :]
-                if t_term != e_term and rem:
-                    if t_term:
-                        rr = _sub(rem, e_st, e_out_pc)
-                        if rr is None:
-                            return None
-                        rem_b, rem_st, rem_pc, rem_term = rr
-                        up = up + z3.If(cond_b, tb_b.upper, eb_b.upper + rem_b.upper)
-                        lo = lo + z3.If(cond_b, tb_b.lower, eb_b.lower + rem_b.lower)
-                    else:
-                        rr = _sub(rem, t_st, t_out_pc)
-                        if rr is None:
-                            return None
-                        rem_b, rem_st, rem_pc, rem_term = rr
-                        up = up + z3.If(cond_b, tb_b.upper + rem_b.upper, eb_b.upper)
-                        lo = lo + z3.If(cond_b, tb_b.lower + rem_b.lower, eb_b.lower)
-                    return (_AllocBound(up, lo), rem_st, rem_pc, rem_term)
-                up = up + z3.If(cond_b, tb_b.upper, eb_b.upper)
-                lo = lo + z3.If(cond_b, tb_b.lower, eb_b.lower)
-                if t_term and e_term:
-                    return (_AllocBound(up, lo), cur, cur_pc, True)
-                if t_term:
-                    cur, cur_pc = e_st, e_out_pc
-                elif e_term:
-                    cur, cur_pc = t_st, t_out_pc
+                _add_alloc(
+                    z3.If(cond_b, t_res.bound.upper, e_res.bound.upper),
+                    z3.If(cond_b, t_res.bound.lower, e_res.bound.lower),
+                )
+                if t_res.must_term and e_res.must_term:
+                    return _StmtAllocResult(
+                        _AllocBound(up, lo),
+                        cur,
+                        cur_pc,
+                        True,
+                        z3.BoolVal(False),
+                        cur_exact_alive and t_res.exact_alive and e_res.exact_alive,
+                    )
+                branch_alive, branch_exact = _combine_alive(cond_b, t_res, e_res)
+                cur_alive = (
+                    branch_alive
+                    if z3.is_true(cur_alive)
+                    else conjoin(cur_alive, branch_alive)
+                )
+                cur_exact_alive = cur_exact_alive and branch_exact
+                if t_res.must_term:
+                    cur, cur_pc = e_res.state, e_res.pc
+                elif e_res.must_term:
+                    cur, cur_pc = t_res.state, t_res.pc
                 else:
-                    cur = _merge_mem_states(cur, cond_b, t_st, e_st, ctx)
+                    cur = _merge_mem_states(cur, cond_b, t_res.state, e_res.state, ctx)
+                    cur_pc = conjoin(cur_pc, cur_alive)
             else:
-                tr = _sub(stmt.body, cur.copy(), cur_pc)
-                er = _sub(stmt.orelse, cur.copy(), cur_pc)
-                if tr is None or er is None:
+                t_res = _sub(stmt.body, cur.copy(), eff_pc)
+                e_res = _sub(stmt.orelse, cur.copy(), eff_pc)
+                if t_res is None or e_res is None:
                     return None
-                tb_b, _, _, t_term = tr
-                eb_b, _, _, e_term = er
                 rem = stmts[stmt_idx + 1 :]
-                if t_term != e_term and rem:
+                if t_res.must_term != e_res.must_term and rem:
                     mv = collect_modified_vars(
                         [stmt],
                         alias_map=build_alias_map(cur.env, fn.node.body, include_syntactic=True),
@@ -2254,21 +2337,90 @@ def _stmts_alloc_impl(
                     )
                     cont_st = cur.copy()
                     _havoc_mem_state(cont_st, mv)
-                    rr = _sub(rem, cont_st, cur_pc)
-                    if rr is None:
+                    rem_res = _sub(rem, cont_st, eff_pc)
+                    if rem_res is None:
                         return None
-                    rem_b, rem_st, rem_pc, rem_term = rr
-                    if t_term:
-                        up = up + _z3_max(tb_b.upper, eb_b.upper + rem_b.upper)
-                        lo = lo + _z3_min(tb_b.lower, eb_b.lower + rem_b.lower)
+                    if t_res.must_term:
+                        surv_alive = e_res.alive_cond
+                        surv_exact = e_res.exact_alive
+                        rem_u = (
+                            rem_res.bound.upper
+                            if z3.is_true(surv_alive)
+                            else z3.If(surv_alive, rem_res.bound.upper, zero)
+                        )
+                        rem_l = (
+                            rem_res.bound.lower
+                            if z3.is_true(surv_alive)
+                            else z3.If(surv_alive, rem_res.bound.lower, zero)
+                        )
+                        du = _z3_max(t_res.bound.upper, e_res.bound.upper + rem_u)
+                        dl = _z3_min(
+                            t_res.bound.lower,
+                            e_res.bound.lower + (rem_l if surv_exact else zero),
+                        )
                     else:
-                        up = up + _z3_max(tb_b.upper + rem_b.upper, eb_b.upper)
-                        lo = lo + _z3_min(tb_b.lower + rem_b.lower, eb_b.lower)
-                    return (_AllocBound(up, lo), rem_st, rem_pc, rem_term)
-                up = up + _z3_max(tb_b.upper, eb_b.upper)
-                lo = lo + (_z3_min(tb_b.lower, eb_b.lower) if stmt.orelse else zero)
-                if t_term and e_term:
-                    return (_AllocBound(up, lo), cur, cur_pc, True)
+                        surv_alive = t_res.alive_cond
+                        surv_exact = t_res.exact_alive
+                        rem_u = (
+                            rem_res.bound.upper
+                            if z3.is_true(surv_alive)
+                            else z3.If(surv_alive, rem_res.bound.upper, zero)
+                        )
+                        rem_l = (
+                            rem_res.bound.lower
+                            if z3.is_true(surv_alive)
+                            else z3.If(surv_alive, rem_res.bound.lower, zero)
+                        )
+                        du = _z3_max(t_res.bound.upper + rem_u, e_res.bound.upper)
+                        dl = _z3_min(
+                            t_res.bound.lower + (rem_l if surv_exact else zero),
+                            e_res.bound.lower,
+                        )
+                    _add_alloc(du, dl)
+                    all_exact = (
+                        cur_exact_alive
+                        and t_res.exact_alive
+                        and e_res.exact_alive
+                        and rem_res.exact_alive
+                    )
+                    if rem_res.must_term:
+                        return _StmtAllocResult(
+                            _AllocBound(up, lo),
+                            rem_res.state,
+                            rem_res.pc,
+                            True,
+                            z3.BoolVal(False),
+                            all_exact,
+                        )
+                    return _StmtAllocResult(
+                        _AllocBound(up, lo),
+                        rem_res.state,
+                        rem_res.pc,
+                        False,
+                        cur_alive,
+                        False,
+                    )
+                du = _z3_max(t_res.bound.upper, e_res.bound.upper)
+                dl = _z3_min(t_res.bound.lower, e_res.bound.lower) if stmt.orelse else zero
+                _add_alloc(du, dl)
+                if t_res.must_term and e_res.must_term:
+                    return _StmtAllocResult(
+                        _AllocBound(up, lo),
+                        cur,
+                        cur_pc,
+                        True,
+                        z3.BoolVal(False),
+                        cur_exact_alive and t_res.exact_alive and e_res.exact_alive,
+                    )
+                if (
+                    t_res.must_term
+                    or e_res.must_term
+                    or not z3.is_true(t_res.alive_cond)
+                    or not z3.is_true(e_res.alive_cond)
+                    or not t_res.exact_alive
+                    or not e_res.exact_alive
+                ):
+                    cur_exact_alive = False
                 mv = collect_modified_vars(
                     [stmt],
                     alias_map=build_alias_map(cur.env, fn.node.body, include_syntactic=True),
@@ -2279,23 +2431,37 @@ def _stmts_alloc_impl(
             ib = _ea(stmt.iter)
             if ib is None:
                 return None
-            up, lo = up + ib.upper, lo + ib.lower
-            iters = _iter_len_z3(stmt.iter, cur, cur_pc, ctx, mod, fn_sid)
+            _add_alloc(ib.upper, ib.lower)
+            eff_pc = _eff_pc()
+            iters = _iter_len_z3(stmt.iter, cur, eff_pc, ctx, mod, fn_sid)
             _apply_named_exprs(stmt.iter)
             if iters is not None and _is_z3_zero(iters):
                 # 0-iteration loop: execute only `orelse`!
                 if stmt.orelse:
-                    orr = _sub(stmt.orelse, cur.copy(), cur_pc)
+                    orr = _sub(stmt.orelse, cur.copy(), eff_pc)
                     if orr is None:
                         return None
-                    ob, cur, cur_pc, o_term = orr
-                    up, lo = up + ob.upper, lo + ob.lower
-                    if o_term:
-                        return (_AllocBound(up, lo), cur, cur_pc, True)
+                    _add_alloc(orr.bound.upper, orr.bound.lower)
+                    if orr.must_term:
+                        return _StmtAllocResult(
+                            _AllocBound(up, lo),
+                            orr.state,
+                            orr.pc,
+                            True,
+                            z3.BoolVal(False),
+                            cur_exact_alive and orr.exact_alive,
+                        )
+                    cur, cur_pc = orr.state, orr.pc
+                    cur_alive = (
+                        orr.alive_cond
+                        if z3.is_true(cur_alive)
+                        else conjoin(cur_alive, orr.alive_cond)
+                    )
+                    cur_exact_alive = cur_exact_alive and orr.exact_alive
                 continue
 
             loop_st, concat_extra_up = _prepare_loop_mem_state(
-                stmt.body, cur, iters, cur_pc, ctx, fn, mod, callgraph, stubs, mem
+                stmt.body, cur, iters, eff_pc, ctx, fn, mod, callgraph, stubs, mem
             )
             if loop_st is None:
                 hints.append(
@@ -2308,7 +2474,7 @@ def _stmts_alloc_impl(
                 )
                 return None
             # Constrain simple `for i in range(...)` target and bind element types inside body.
-            body_pc = cur_pc
+            body_pc = eff_pc
             is_rng = _is_range_node(stmt.iter, mod, fn_sid)
             elem_st = (
                 INT_T
@@ -2333,7 +2499,7 @@ def _stmts_alloc_impl(
                 idx_v = z3.Int(ctx.fresh_name(f"fi_{stmt.target.id}"))
                 loop_st.env[stmt.target.id] = SymVal(INT_T, idx_v)
                 if len(stmt.iter.args) == 1:  # type: ignore[attr-defined]
-                    hv = _encode_int_z3(stmt.iter.args[0], cur.env, ctx, cur_pc)  # type: ignore[attr-defined]
+                    hv = _encode_int_z3(stmt.iter.args[0], cur.env, ctx, eff_pc)  # type: ignore[attr-defined]
                     if hv is not None:
                         body_pc = conjoin(body_pc, z3.And(idx_v >= 0, idx_v < hv))
 
@@ -2341,8 +2507,7 @@ def _stmts_alloc_impl(
             br = _sub(stmt.body, loop_st.copy(), body_pc)
             if tgt_b is None or br is None:
                 return None
-            bb, _, _, _ = br
-            per_iter_up = tgt_b.upper + bb.upper
+            per_iter_up = tgt_b.upper + br.bound.upper
             if not _is_z3_zero(per_iter_up) or not _is_z3_zero(concat_extra_up):
                 if iters is None:
                     hints.append(
@@ -2354,26 +2519,36 @@ def _stmts_alloc_impl(
                         )
                     )
                     return None
-                up = up + iters * per_iter_up + concat_extra_up
-                if not has_loop_exit(stmt.body):
-                    lo = lo + iters * (tgt_b.lower + bb.lower)
+                _add_alloc(
+                    iters * per_iter_up + concat_extra_up,
+                    iters * (tgt_b.lower + br.bound.lower)
+                    if not has_loop_exit(stmt.body)
+                    else zero,
+                )
 
             cur = loop_st
             if stmt.orelse:
-                orr = _sub(stmt.orelse, cur.copy(), cur_pc)
+                orr = _sub(stmt.orelse, cur.copy(), eff_pc)
                 if orr is None:
                     return None
-                ob, o_st, _, _ = orr
-                up = up + ob.upper
-                if not has_loop_exit(stmt.body):
-                    lo = lo + ob.lower
+                _add_alloc(
+                    orr.bound.upper,
+                    orr.bound.lower if not has_loop_exit(stmt.body) else zero,
+                )
+                if (
+                    orr.must_term
+                    or not z3.is_true(orr.alive_cond)
+                    or not orr.exact_alive
+                ):
+                    cur_exact_alive = False
                 mv = collect_modified_vars(
                     stmt.orelse,
                     alias_map=build_alias_map(cur.env, fn.node.body, include_syntactic=True),
                     callee_mutates_arg=callee_mut,
                 )
                 _havoc_mem_state(cur, mv)
-                del o_st
+            if br.must_term or not z3.is_true(br.alive_cond) or not br.exact_alive:
+                cur_exact_alive = False
         elif isinstance(stmt, ast.AsyncFor):
             hints.append(
                 Hint(
@@ -2398,8 +2573,9 @@ def _stmts_alloc_impl(
                 return None
 
             # Check whether loop entry condition is provably false (0-iter loop).
+            eff_pc = _eff_pc()
             unsup_b = len(ctx.unsupported)
-            tsv = encode_expr(stmt.test, cur.env, ctx, cur_pc, record_checks=False)
+            tsv = encode_expr(stmt.test, cur.env, ctx, eff_pc, record_checks=False)
             ok = tsv is not None and len(ctx.unsupported) == unsup_b
             del ctx.unsupported[unsup_b:]
             entry_cond = truthy_bool(tsv) if (ok and tsv is not None) else None
@@ -2407,16 +2583,29 @@ def _stmts_alloc_impl(
             if entry_test_b is None:
                 return None
             _apply_named_exprs(stmt.test)
-            if entry_cond is not None and not _is_sat_under(ctx.axioms, conjoin(cur_pc, entry_cond), timeout_ms):
-                up, lo = up + entry_test_b.upper, lo + entry_test_b.lower
+            if entry_cond is not None and not _is_sat_under(ctx.axioms, conjoin(eff_pc, entry_cond), timeout_ms):
+                _add_alloc(entry_test_b.upper, entry_test_b.lower)
                 if stmt.orelse:
-                    orr = _sub(stmt.orelse, cur.copy(), cur_pc)
+                    orr = _sub(stmt.orelse, cur.copy(), eff_pc)
                     if orr is None:
                         return None
-                    ob, cur, cur_pc, o_term = orr
-                    up, lo = up + ob.upper, lo + ob.lower
-                    if o_term:
-                        return (_AllocBound(up, lo), cur, cur_pc, True)
+                    _add_alloc(orr.bound.upper, orr.bound.lower)
+                    if orr.must_term:
+                        return _StmtAllocResult(
+                            _AllocBound(up, lo),
+                            orr.state,
+                            orr.pc,
+                            True,
+                            z3.BoolVal(False),
+                            cur_exact_alive and orr.exact_alive,
+                        )
+                    cur, cur_pc = orr.state, orr.pc
+                    cur_alive = (
+                        orr.alive_cond
+                        if z3.is_true(cur_alive)
+                        else conjoin(cur_alive, orr.alive_cond)
+                    )
+                    cur_exact_alive = cur_exact_alive and orr.exact_alive
                 continue
 
             # Preliminary havoced state to check if body/test performs any allocation at all.
@@ -2429,15 +2618,20 @@ def _stmts_alloc_impl(
             _havoc_mem_state(havoc_st, mv_w)
             test_iter_b = _ea(stmt.test, st_override=havoc_st)
             _apply_named_exprs(stmt.test, st_override=havoc_st)
-            br_probe = _sub(stmt.body, havoc_st.copy(), cur_pc)
+            br_probe = _sub(stmt.body, havoc_st.copy(), eff_pc)
             if test_iter_b is None or br_probe is None:
                 # Could be because a container length grew inside the loop; proceed if `# decreases:` proves iters.
                 probe_zero = False
             else:
-                probe_zero = _is_z3_zero(test_iter_b.upper) and _is_z3_zero(br_probe[0].upper)
+                probe_zero = _is_z3_zero(test_iter_b.upper) and _is_z3_zero(br_probe.bound.upper)
 
+            body_may_term = br_probe is not None and (
+                br_probe.must_term
+                or not z3.is_true(br_probe.alive_cond)
+                or not br_probe.exact_alive
+            )
             if probe_zero:
-                up, lo = up + entry_test_b.upper, lo + entry_test_b.lower
+                _add_alloc(entry_test_b.upper, entry_test_b.lower)
                 cur = havoc_st
             else:
                 anns = fn.loop_annotations.get(id(stmt))
@@ -2498,7 +2692,7 @@ def _stmts_alloc_impl(
                     cfgs=cfgs,
                 )
                 if not entry_states:
-                    up, lo = up + entry_test_b.upper, lo + entry_test_b.lower
+                    _add_alloc(entry_test_b.upper, entry_test_b.lower)
                     continue
                 r0_max: Any = None
                 for es in entry_states:
@@ -2519,7 +2713,7 @@ def _stmts_alloc_impl(
                 iters_w = z3.If(entry_cond, r0_max, zero) if entry_cond is not None else r0_max
 
                 loop_st, concat_extra_up = _prepare_loop_mem_state(
-                    stmt.body, cur, iters_w, cur_pc, ctx, fn, mod, callgraph, stubs, mem
+                    stmt.body, cur, iters_w, eff_pc, ctx, fn, mod, callgraph, stubs, mem
                 )
                 if loop_st is None:
                     hints.append(
@@ -2533,49 +2727,77 @@ def _stmts_alloc_impl(
                     return None
                 test_b2 = _ea(stmt.test, st_override=loop_st)
                 _apply_named_exprs(stmt.test, st_override=loop_st)
-                br2 = _sub(stmt.body, loop_st.copy(), cur_pc)
+                br2 = _sub(stmt.body, loop_st.copy(), eff_pc)
                 if test_b2 is None or br2 is None:
                     return None
-                up = up + entry_test_b.upper + iters_w * (test_b2.upper + br2[0].upper) + concat_extra_up
-                lo = lo + entry_test_b.lower
+                _add_alloc(
+                    entry_test_b.upper + iters_w * (test_b2.upper + br2.bound.upper) + concat_extra_up,
+                    entry_test_b.lower,
+                )
+                body_may_term = (
+                    br2.must_term
+                    or not z3.is_true(br2.alive_cond)
+                    or not br2.exact_alive
+                )
                 cur = loop_st
 
             if stmt.orelse:
-                orr = _sub(stmt.orelse, cur.copy(), cur_pc)
+                orr = _sub(stmt.orelse, cur.copy(), eff_pc)
                 if orr is None:
                     return None
-                up = up + orr[0].upper
+                _add_alloc(orr.bound.upper, zero)
+                if (
+                    orr.must_term
+                    or not z3.is_true(orr.alive_cond)
+                    or not orr.exact_alive
+                ):
+                    cur_exact_alive = False
                 mv_o = collect_modified_vars(
                     stmt.orelse,
                     alias_map=build_alias_map(cur.env, fn.node.body, include_syntactic=True),
                     callee_mutates_arg=callee_mut,
                 )
                 _havoc_mem_state(cur, mv_o)
+            if body_may_term:
+                cur_exact_alive = False
         elif isinstance(stmt, (ast.With, ast.AsyncWith)):
             for item in stmt.items:
                 cb = _ea(item.context_expr)
                 if cb is None:
                     return None
-                up, lo = up + cb.upper, lo + cb.lower
+                _add_alloc(cb.upper, cb.lower)
                 _apply_named_exprs(item.context_expr)
                 if item.optional_vars is not None:
                     tb = _target_alloc(item.optional_vars)
                     if tb is None:
                         return None
-                    up, lo = up + tb.upper, lo + tb.lower
+                    _add_alloc(tb.upper, tb.lower)
                     _havoc_mem_state(cur, {nm for nm, _ in collect_target_names(item.optional_vars)})
-            wr = _sub(stmt.body, cur, cur_pc)
+            wr = _sub(stmt.body, cur, _eff_pc())
             if wr is None:
                 return None
-            wb, cur, cur_pc, w_term = wr
-            up, lo = up + wb.upper, lo + wb.lower
-            if w_term:
-                return (_AllocBound(up, lo), cur, cur_pc, True)
+            _add_alloc(wr.bound.upper, wr.bound.lower)
+            if wr.must_term:
+                return _StmtAllocResult(
+                    _AllocBound(up, lo),
+                    wr.state,
+                    wr.pc,
+                    True,
+                    z3.BoolVal(False),
+                    cur_exact_alive and wr.exact_alive,
+                )
+            cur, cur_pc = wr.state, wr.pc
+            cur_alive = (
+                wr.alive_cond
+                if z3.is_true(cur_alive)
+                else conjoin(cur_alive, wr.alive_cond)
+            )
+            cur_exact_alive = cur_exact_alive and wr.exact_alive
         elif isinstance(stmt, (ast.Try, ast.TryStar)):
-            br = _sub(stmt.body, cur.copy(), cur_pc)
+            eff_pc = _eff_pc()
+            br = _sub(stmt.body, cur.copy(), eff_pc)
             if br is None:
                 return None
-            bb, b_st, b_pc, b_term = br
             exc_st = cur.copy()
             _havoc_mem_state(
                 exc_st,
@@ -2586,6 +2808,7 @@ def _stmts_alloc_impl(
                 ),
             )
             h_max_up: Any = zero
+            any_handler_may_term = False
             for h in stmt.handlers:
                 if h.type is not None:
                     htb = _ea(h.type, st_override=exc_st)
@@ -2596,18 +2819,28 @@ def _stmts_alloc_impl(
                 if h.name is not None:
                     h_st.env.pop(h.name, None)
                     h_st.lengths.pop(h.name, None)
-                hr = _sub(h.body, h_st, cur_pc)
+                hr = _sub(h.body, h_st, eff_pc)
                 if hr is None:
                     return None
-                h_max_up = _z3_max(h_max_up, hr[0].upper)
+                if hr.must_term or not z3.is_true(hr.alive_cond) or not hr.exact_alive:
+                    any_handler_may_term = True
+                h_max_up = _z3_max(h_max_up, hr.bound.upper)
             o_up: Any = zero
-            if stmt.orelse and not b_term:
-                orr = _sub(stmt.orelse, b_st.copy(), b_pc)
+            orelse_may_term = False
+            if stmt.orelse and not br.must_term:
+                orr = _sub(stmt.orelse, br.state.copy(), br.pc)
                 if orr is None:
                     return None
-                o_up = orr[0].upper
+                o_up = orr.bound.upper
+                orelse_may_term = (
+                    orr.must_term or not z3.is_true(orr.alive_cond) or not orr.exact_alive
+                )
             # Body may allocate before raising into a handler, OR complete and enter `orelse`.
-            up = up + bb.upper + _z3_max(h_max_up, o_up)
+            _add_alloc(br.bound.upper + _z3_max(h_max_up, o_up), zero)
+            body_may_term = (
+                br.must_term or not z3.is_true(br.alive_cond) or not br.exact_alive
+            )
+            try_may_term = body_may_term or any_handler_may_term or orelse_may_term
             fin_st = cur.copy()
             _havoc_mem_state(
                 fin_st,
@@ -2618,21 +2851,38 @@ def _stmts_alloc_impl(
                 ),
             )
             if stmt.finalbody:
-                fr = _sub(stmt.finalbody, fin_st, cur_pc)
+                fr = _sub(stmt.finalbody, fin_st, eff_pc)
                 if fr is None:
                     return None
-                fb, fin_st, _, f_term = fr
-                up, lo = up + fb.upper, lo + fb.lower
-                if f_term:
-                    return (_AllocBound(up, lo), fin_st, cur_pc, True)
+                _add_alloc(fr.bound.upper, fr.bound.lower)
+                if fr.must_term:
+                    return _StmtAllocResult(
+                        _AllocBound(up, lo),
+                        fr.state,
+                        eff_pc,
+                        True,
+                        z3.BoolVal(False),
+                        cur_exact_alive and fr.exact_alive,
+                    )
+                fin_st = fr.state
+                cur_alive = (
+                    fr.alive_cond
+                    if z3.is_true(cur_alive)
+                    else conjoin(cur_alive, fr.alive_cond)
+                )
+                cur_exact_alive = cur_exact_alive and fr.exact_alive
+            if try_may_term:
+                cur_exact_alive = False
             cur = fin_st
         elif isinstance(stmt, ast.Match):
             sb = _ea(stmt.subject)
             if sb is None:
                 return None
-            up, lo = up + sb.upper, lo + sb.lower
+            _add_alloc(sb.upper, sb.lower)
             _apply_named_exprs(stmt.subject)
+            eff_pc = _eff_pc()
             c_max_up: Any = zero
+            case_may_term = False
             for case in stmt.cases:
                 c_st = cur.copy()
                 for pname, _ in collect_pattern_names(case.pattern):
@@ -2646,11 +2896,15 @@ def _stmts_alloc_impl(
                     g_up = gb.upper
                     _apply_named_exprs(case.guard, st_override=c_st)
                     _apply_named_exprs(case.guard, conditional=True)
-                cr = _sub(case.body, c_st, cur_pc)
+                cr = _sub(case.body, c_st, eff_pc)
                 if cr is None:
                     return None
-                c_max_up = _z3_max(c_max_up, g_up + cr[0].upper)
-            up = up + c_max_up
+                if cr.must_term or not z3.is_true(cr.alive_cond) or not cr.exact_alive:
+                    case_may_term = True
+                c_max_up = _z3_max(c_max_up, g_up + cr.bound.upper)
+            _add_alloc(c_max_up, zero)
+            if case_may_term:
+                cur_exact_alive = False
             _havoc_mem_state(
                 cur,
                 collect_modified_vars(
@@ -2664,19 +2918,19 @@ def _stmts_alloc_impl(
                 db = _ea(dec)
                 if db is None:
                     return None
-                up, lo = up + db.upper, lo + db.lower
+                _add_alloc(db.upper, db.lower)
             for d in stmt.args.defaults:
                 db = _ea(d)
                 if db is None:
                     return None
-                up, lo = up + db.upper, lo + db.lower
+                _add_alloc(db.upper, db.lower)
             for d in stmt.args.kw_defaults:
                 if d is not None:
                     db = _ea(d)
                     if db is None:
                         return None
-                    up, lo = up + db.upper, lo + db.lower
-            up = up + mem.base_frame_bytes
+                    _add_alloc(db.upper, db.lower)
+            _add_alloc(mem.base_frame_bytes, zero)
             cur.env.pop(stmt.name, None)
             cur.lengths.pop(stmt.name, None)
         elif isinstance(stmt, ast.ClassDef):
@@ -2684,18 +2938,18 @@ def _stmts_alloc_impl(
                 db = _ea(dec)
                 if db is None:
                     return None
-                up, lo = up + db.upper, lo + db.lower
+                _add_alloc(db.upper, db.lower)
             for base in stmt.bases:
                 bb_e = _ea(base)
                 if bb_e is None:
                     return None
-                up, lo = up + bb_e.upper, lo + bb_e.lower
+                _add_alloc(bb_e.upper, bb_e.lower)
             for kw in stmt.keywords:
                 kb = _ea(kw.value)
                 if kb is None:
                     return None
-                up, lo = up + kb.upper, lo + kb.lower
-            up = up + mem.dict_header_bytes
+                _add_alloc(kb.upper, kb.lower)
+            _add_alloc(mem.dict_header_bytes, zero)
             cur.env.pop(stmt.name, None)
             cur.lengths.pop(stmt.name, None)
         else:
@@ -2709,7 +2963,7 @@ def _stmts_alloc_impl(
             )
             return None
 
-    return (_AllocBound(up, lo), cur, cur_pc, False)
+    return _StmtAllocResult(_AllocBound(up, lo), cur, cur_pc, False, cur_alive, cur_exact_alive)
 
 
 def _merge_mem_states(

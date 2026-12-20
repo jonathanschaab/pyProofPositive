@@ -445,6 +445,8 @@ class EncodeContext:
         default_factory=lambda: MappingProxyType({})
     )
     active_const_names: frozenset[str] = frozenset()
+    require_callee_no_raise: bool = True
+    try_depth: int = 0
 
     def fresh_name(self, prefix: str) -> str:
         self.counter += 1

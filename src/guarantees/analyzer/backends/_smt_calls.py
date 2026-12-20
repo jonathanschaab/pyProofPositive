@@ -3451,16 +3451,22 @@ def bind_sym_args(
                         ),
                     )
                 elif isinstance(actual_inner, IntType) and isinstance(target_inner, FloatType):
+                    is_stub_boundary = arity_mismatch is ArityMismatchPolicy.UNSUPPORTED
+                    before_fp = len(ctx.obligations)
                     fp_val = as_fp(
                         inner_sv,
                         ctx,
                         conv_path,
                         arg_node,
                         branch_path,
-                        record_checks,
+                        record_checks and is_stub_boundary,
                         env=env,
                     )
                     if fp_val is not None:
+                        if record_checks and is_stub_boundary:
+                            cur_path = gate_path_after_obligations(
+                                cur_path, ctx.obligations[before_fp:]
+                            )
                         widened_sv = SymVal(typ=FLOAT_T, val=fp_val)
                 if widened_sv is not None:
                     if expected_is_opt:
@@ -3732,12 +3738,13 @@ def summarize_contract_call(
     if record_checks:
         nr_specs = callee.get_guarantees(GuaranteeKind.NO_RAISE)
         if not nr_specs:
-            ctx.add_unsupported(
-                ReasonCode.MISSING_CALLEE_SPEC,
-                f"Callee `{label}` does not declare `@no_raise`, so uncaught exceptions cannot be ruled out.",
-                call_node,
-                f"Annotate `{label}` with `@no_raise` or `@no_raise(allowed=(...))`.",
-            )
+            if ctx.require_callee_no_raise or ctx.try_depth > 0:
+                ctx.add_unsupported(
+                    ReasonCode.MISSING_CALLEE_SPEC,
+                    f"Callee `{label}` does not declare `@no_raise`, so uncaught exceptions cannot be ruled out.",
+                    call_node,
+                    f"Annotate `{label}` with `@no_raise` or `@no_raise(allowed=(...))`.",
+                )
         else:
             seen_exc: set[str] = set()
             for nr in nr_specs:

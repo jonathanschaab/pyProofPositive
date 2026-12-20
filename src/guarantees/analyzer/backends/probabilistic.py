@@ -872,6 +872,55 @@ def _collect_assigned_names(nodes: Sequence[ast.stmt]) -> set[str]:
     return names
 
 
+def _collect_non_assign_modified_names(nodes: Sequence[ast.stmt]) -> tuple[set[str], set[str]]:
+    """Collect names modified outside Assign/AnnAssign/AugAssign and names deleted via ``del``."""
+    non_assign_mod_names: set[str] = set()
+    deleted_names: set[str] = set()
+    stack: list[ast.AST] = list(nodes)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            non_assign_mod_names.add(node.name)
+            continue
+        if isinstance(node, ast.Lambda):
+            continue
+        if isinstance(node, ast.NamedExpr):
+            if isinstance(node.target, ast.Name):
+                non_assign_mod_names.add(node.target.id)
+        elif isinstance(node, ast.Delete):
+            for tgt in node.targets:
+                for sub in ast.walk(tgt):
+                    if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Del):
+                        non_assign_mod_names.add(sub.id)
+                        deleted_names.add(sub.id)
+        elif isinstance(node, (ast.For, ast.AsyncFor)):
+            for sub in ast.walk(node.target):
+                if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
+                    non_assign_mod_names.add(sub.id)
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                if item.optional_vars is not None:
+                    for sub in ast.walk(item.optional_vars):
+                        if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
+                            non_assign_mod_names.add(sub.id)
+        elif isinstance(node, ast.ExceptHandler):
+            if node.name is not None:
+                non_assign_mod_names.add(node.name)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                bound_name = alias.asname or alias.name.split(".", 1)[0]
+                non_assign_mod_names.add(bound_name)
+        elif isinstance(node, ast.Match):
+            for case in node.cases:
+                for sub in ast.walk(case.pattern):
+                    if isinstance(sub, (ast.MatchAs, ast.MatchStar)) and sub.name is not None:
+                        non_assign_mod_names.add(sub.name)
+                    elif isinstance(sub, ast.MatchMapping) and sub.rest is not None:
+                        non_assign_mod_names.add(sub.rest)
+        stack.extend(ast.iter_child_nodes(node))
+    return (non_assign_mod_names, deleted_names)
+
+
 def _collect_assign_stmts(nodes: Sequence[ast.stmt]) -> list[ast.Assign | ast.AnnAssign | ast.AugAssign]:
     out: list[ast.Assign | ast.AnnAssign | ast.AugAssign] = []
     stack: list[ast.AST] = list(nodes)
@@ -992,6 +1041,8 @@ def _stmts_may_raise_at_runtime(
                     return True
             return False
         if isinstance(node, ast.Subscript):
+            if not isinstance(node.ctx, ast.Load):
+                return True
             if not isinstance(node.slice, ast.Slice):
                 return True
             if _expr_may_raise(node.value, ltypes, bound):
@@ -1092,9 +1143,8 @@ def _stmts_may_raise_at_runtime(
             if isinstance(stmt, ast.Assign):
                 if _expr_may_raise(stmt.value, ltypes, bound):
                     return True
-                for tgt in stmt.targets:
-                    if not isinstance(tgt, ast.Name) and _expr_may_raise(tgt, ltypes, bound):
-                        return True
+                if any(not isinstance(tgt, ast.Name) for tgt in stmt.targets):
+                    return True
                 if len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
                     bound.add(stmt.targets[0].id)
                     vt = _infer_expr_type_flow(stmt.value, mod, fn_sid, cfg, ltypes)
@@ -1110,44 +1160,41 @@ def _stmts_may_raise_at_runtime(
                                 ltypes.pop(sub.id, None)
                 continue
             if isinstance(stmt, ast.AnnAssign):
+                if not isinstance(stmt.target, ast.Name):
+                    return True
                 if stmt.value is not None and _expr_may_raise(stmt.value, ltypes, bound):
                     return True
-                if not isinstance(stmt.target, ast.Name) and _expr_may_raise(stmt.target, ltypes, bound):
-                    return True
-                if isinstance(stmt.target, ast.Name):
-                    if stmt.value is not None:
-                        bound.add(stmt.target.id)
-                        vt = _infer_expr_type_flow(stmt.value, mod, fn_sid, cfg, ltypes)
-                        if vt is not None:
-                            ltypes[stmt.target.id] = vt
-                        else:
-                            ltypes.pop(stmt.target.id, None)
+                if stmt.value is not None:
+                    bound.add(stmt.target.id)
+                    vt = _infer_expr_type_flow(stmt.value, mod, fn_sid, cfg, ltypes)
+                    if vt is not None:
+                        ltypes[stmt.target.id] = vt
                     else:
                         ltypes.pop(stmt.target.id, None)
+                else:
+                    ltypes.pop(stmt.target.id, None)
                 continue
             if isinstance(stmt, ast.AugAssign):
-                if isinstance(stmt.target, ast.Name):
-                    if not _name_is_bound(stmt.target.id, ltypes, bound):
-                        return True
-                elif _expr_may_raise(stmt.target, ltypes, bound):
+                if not isinstance(stmt.target, ast.Name):
+                    return True
+                if not _name_is_bound(stmt.target.id, ltypes, bound):
                     return True
                 if _expr_may_raise(stmt.value, ltypes, bound):
                     return True
                 if _binop_may_raise(stmt.op, stmt.target, stmt.value, mod, fn_sid, cfg, ltypes):
                     return True
-                if isinstance(stmt.target, ast.Name):
-                    bound.add(stmt.target.id)
-                    res_t = _infer_expr_type_flow(
-                        ast.BinOp(left=stmt.target, op=stmt.op, right=stmt.value),
-                        mod,
-                        fn_sid,
-                        cfg,
-                        ltypes,
-                    )
-                    if res_t is not None:
-                        ltypes[stmt.target.id] = res_t
-                    else:
-                        ltypes.pop(stmt.target.id, None)
+                bound.add(stmt.target.id)
+                res_t = _infer_expr_type_flow(
+                    ast.BinOp(left=stmt.target, op=stmt.op, right=stmt.value),
+                    mod,
+                    fn_sid,
+                    cfg,
+                    ltypes,
+                )
+                if res_t is not None:
+                    ltypes[stmt.target.id] = res_t
+                else:
+                    ltypes.pop(stmt.target.id, None)
                 continue
             if isinstance(stmt, ast.If):
                 if _expr_may_raise(stmt.test, ltypes, bound):
@@ -1183,14 +1230,24 @@ def _stmts_may_raise_at_runtime(
                 body_types[target_name] = INT_T
                 body_bound.add(target_name)
                 # Pre-invalidate loop-modified variables whose loop body assigns a non-matching/unknown type.
+                non_assign_mod_names, deleted_names = _collect_non_assign_modified_names(stmt.body)
+                non_assign_mod_names.discard(target_name)
+                deleted_names.discard(target_name)
+                for dname in deleted_names:
+                    body_bound.discard(dname)
+                    body_types.pop(dname, None)
                 mod_names = _collect_assigned_names(stmt.body)
                 mod_names.discard(target_name)
                 assigns = _collect_assign_stmts(stmt.body)
                 for mname in mod_names:
+                    if mname in non_assign_mod_names:
+                        body_types.pop(mname, None)
+                        continue
                     cur_t = body_types.get(mname)
                     if cur_t is None:
                         continue
                     preserved = True
+                    matched_any = False
                     for asgn in assigns:
                         if isinstance(asgn, ast.Assign):
                             if any(
@@ -1198,6 +1255,7 @@ def _stmts_may_raise_at_runtime(
                                 for t in asgn.targets
                                 for s in ast.walk(t)
                             ):
+                                matched_any = True
                                 if not (
                                     len(asgn.targets) == 1
                                     and isinstance(asgn.targets[0], ast.Name)
@@ -1207,6 +1265,7 @@ def _stmts_may_raise_at_runtime(
                                     break
                         elif isinstance(asgn, ast.AnnAssign):
                             if isinstance(asgn.target, ast.Name) and asgn.target.id == mname:
+                                matched_any = True
                                 if (
                                     asgn.value is None
                                     or _infer_expr_type_flow(asgn.value, mod, fn_sid, cfg, body_types) != cur_t
@@ -1215,6 +1274,7 @@ def _stmts_may_raise_at_runtime(
                                     break
                         elif isinstance(asgn, ast.AugAssign):
                             if isinstance(asgn.target, ast.Name) and asgn.target.id == mname:
+                                matched_any = True
                                 res_t = _infer_expr_type_flow(
                                     ast.BinOp(left=asgn.target, op=asgn.op, right=asgn.value),
                                     mod,
@@ -1225,7 +1285,7 @@ def _stmts_may_raise_at_runtime(
                                 if res_t != cur_t:
                                     preserved = False
                                     break
-                    if not preserved:
+                    if not preserved or not matched_any:
                         body_types.pop(mname, None)
                 if _walk_stmts(stmt.body, body_types, body_bound):
                     return True

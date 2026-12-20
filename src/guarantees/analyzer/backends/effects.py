@@ -3670,6 +3670,14 @@ class _FnEffectAnalyzer:
         self, loop: LoopIR, yield_call_ids: frozenset[int]
     ) -> bool:
         """Return True iff every CFG cycle through ``loop.header_id`` hits a yielding ``await``."""
+        if loop.kind in ("for", "async_for"):
+            return _all_paths_hit_yielding_await(
+                self.cfg,
+                start_ids=(loop.body_entry_id,),
+                yield_call_ids=yield_call_ids,
+                allowed_blocks=frozenset(loop.body_ids),
+                target_block_id=loop.header_id,
+            )
         return _all_paths_hit_yielding_await(
             self.cfg,
             start_ids=(loop.header_id,),

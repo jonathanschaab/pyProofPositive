@@ -515,14 +515,18 @@ def exec_try_ir(
 
     # 1. Execute `try` body capturing obligations emitted BEFORE `TryPopInstr(tr.try_id)`.
     before_obs = len(runner.ctx.obligations)
-    body_states, body_pops = runner.exec_block_region(
-        cfg,
-        tr.body_entry_id,
-        inner_stop_f,
-        [st],
-        active_loop=active_loop,
-        capture_try_id=tr.try_id,
-    )
+    runner.ctx.try_depth += 1
+    try:
+        body_states, body_pops = runner.exec_block_region(
+            cfg,
+            tr.body_entry_id,
+            inner_stop_f,
+            [st],
+            active_loop=active_loop,
+            capture_try_id=tr.try_id,
+        )
+    finally:
+        runner.ctx.try_depth -= 1
     try_obs = list(runner.ctx.obligations[before_obs:])
     del runner.ctx.obligations[before_obs:]
 

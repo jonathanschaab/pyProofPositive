@@ -114,7 +114,37 @@ def test_numeric_widening_verifies_in_call_binding(fn_name: str, src: str) -> No
     assert res.proof_basis is ProofBasis.DEDUCTIVE_SMT
 
 
-def test_int_to_float_widening_overflow_refutes() -> None:
+def test_int_to_float_widening_overflow_refutes_at_stub_boundary(tmp_path: Path) -> None:
+    stub_file = tmp_path / "ext_fp_ovf.guarantees.pyi"
+    stub_file.write_text(
+        """
+from guarantees import no_raise
+
+@no_raise
+def scale(x: float) -> float: ...
+""",
+        encoding="utf-8",
+    )
+    src_file = tmp_path / "app.py"
+    src_file.write_text(
+        """
+import ext_fp_ovf
+from guarantees import no_raise
+
+@no_raise
+def caller(n: int) -> float:
+    return ext_fp_ovf.scale(n)
+""",
+        encoding="utf-8",
+    )
+    cfg = AnalyzerConfig(stub_paths=(tmp_path,))
+    res = find_check(analyze_paths([src_file], config=cfg), "no_raise", function="caller")
+    assert res.outcome is Outcome.REFUTED
+    assert res.proof_basis is ProofBasis.COUNTEREXAMPLE_SMT
+    assert res.reason_code is ReasonCode.OVERFLOW_ERROR
+
+
+def test_int_to_float_widening_pure_python_callee_verifies() -> None:
     src = """
 from guarantees import no_raise
 
@@ -127,9 +157,8 @@ def caller(n: int) -> float:
     return scale(n)
 """
     res = find_check(analyze_source(src), "no_raise", function="caller")
-    assert res.outcome is Outcome.REFUTED
-    assert res.proof_basis is ProofBasis.COUNTEREXAMPLE_SMT
-    assert res.reason_code is ReasonCode.OVERFLOW_ERROR
+    assert res.outcome is Outcome.VERIFIED
+    assert res.proof_basis is ProofBasis.DEDUCTIVE_SMT
 
 
 def test_optional_int_to_float_widening_reports_none_dereference() -> None:
