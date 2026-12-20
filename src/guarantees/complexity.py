@@ -493,13 +493,18 @@ class _BigOParser:
         if (nxt := self._peek()) is not None and nxt[0] == "POW":
             self._consume("POW")
             exp_tok = self._peek()
-            if exp_tok is not None and exp_tok[0] == "NUM":
-                const_exp = self._parse_number()
-                if const_exp < 0 or const_exp > _MAX_EXPONENT:
-                    raise InvalidSpecError(
-                        f"Constant exponent {const_exp} out of range in Big-O expression {self.src!r}."
-                    )
-                return [Term.constant()]
+            if exp_tok is not None and exp_tok[0] in ("NUM", "LPAREN"):
+                const_exp = (
+                    self._parse_number()
+                    if exp_tok[0] == "NUM"
+                    else self._try_parse_paren_rational()
+                )
+                if const_exp is not None:
+                    if const_exp < 0 or const_exp > _MAX_EXPONENT:
+                        raise InvalidSpecError(
+                            f"Constant exponent {const_exp} out of range in Big-O expression {self.src!r}."
+                        )
+                    return [Term.constant()]
             var, _ = self._parse_var_name()
             if num < 1:
                 raise InvalidSpecError(

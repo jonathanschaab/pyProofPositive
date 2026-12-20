@@ -1172,8 +1172,17 @@ def _analyze_modules(
             key = callgraph.key_for_function(fn)
             cfgs[key] = lower_to_ssa(fn, mod)
 
+    want_non_blocking = (
+        not cfg.only_guarantees or GuaranteeKind.NON_BLOCKING.value in cfg.only_guarantees
+    ) and any(
+        fn.get_guarantees(GuaranteeKind.NON_BLOCKING) for fn, _ in callgraph.functions.values()
+    )
     effect_summaries = compute_effect_summaries(
-        callgraph, stubs, infer_private_helpers=cfg.infer_private_helpers, cfgs=cfgs
+        callgraph,
+        stubs,
+        infer_private_helpers=cfg.infer_private_helpers,
+        cfgs=cfgs,
+        check_non_blocking=want_non_blocking,
     )
     thread_safe_results = check_thread_safe_all(callgraph, cfgs=cfgs)
     plan = _plan_analysis_targets(valid_modules, callgraph, cfg)

@@ -1092,6 +1092,11 @@ class _SSAInterpreter:
                 self.name_sizes[pname] = eff_psz
                 self.name_const[pname] = False
 
+        try_exit_to_ids: dict[int, list[int]] = {}
+        for t in self.cfg.trys:
+            if t.exit_id is not None:
+                try_exit_to_ids.setdefault(t.exit_id, []).append(t.try_id)
+
         cur_bb_id: int | None = self.cfg.entry_id
         prev_bb_id: int | None = None
         via_exception = False
@@ -1177,11 +1182,13 @@ class _SSAInterpreter:
                     if not is_c:
                         wframe.is_closed_const = False
 
-            # Drop expired active_exc_stack frames once control reaches a block outside the handler's try.
-            if not via_exception and bb.label.startswith("try_join_"):
-                self._in_exc_region = bool(self.pending_finally_exc)
-                if self.active_exc_stack:
-                    self.active_exc_stack.pop()
+            # Drop expired active_exc_stack frames once control reaches the matching try exit block.
+            ended_try_ids = try_exit_to_ids.get(bb.id)
+            if not via_exception and ended_try_ids is not None:
+                for ended_try_id in ended_try_ids:
+                    while self.active_exc_stack and self.active_exc_stack[-1][0] == ended_try_id:
+                        self.active_exc_stack.pop()
+                self._in_exc_region = bool(self.pending_finally_exc or self.active_exc_stack)
 
             via_exception = False
             next_bb_id: int | None = None

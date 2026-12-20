@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
@@ -1009,6 +1010,27 @@ def _is_nonblocking_or_timed_acquire(call: ast.Call) -> bool:
     return False
 
 
+def _eval_int_const(expr: ast.expr) -> int | None:
+    if isinstance(expr, ast.Constant) and type(expr.value) is int:
+        return expr.value
+    if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, (ast.UAdd, ast.USub)):
+        inner = _eval_int_const(expr.operand)
+        if inner is None:
+            return None
+        return inner if isinstance(expr.op, ast.UAdd) else -inner
+    return None
+
+
+def _is_nonneg_int_const(expr: ast.expr) -> bool:
+    val = _eval_int_const(expr)
+    return val is not None and val >= 0
+
+
+def _is_small_nonneg_int_const(expr: ast.expr, *, limit: int = 60) -> bool:
+    val = _eval_int_const(expr)
+    return val is not None and 0 <= val <= limit
+
+
 def _expr_possible_exceptions(
     expr: ast.AST | None,
     fn: ParsedFunction,
@@ -1041,6 +1063,18 @@ def _expr_possible_exceptions(
         if isinstance(expr.op, (ast.Div, ast.FloorDiv, ast.Mod)):
             if not (isinstance(expr.right, ast.Constant) and expr.right.value not in (0, 0.0, False)):
                 out.add("ZeroDivisionError")
+        elif isinstance(expr.op, ast.LShift):
+            if not _is_small_nonneg_int_const(expr.right):
+                out.add("ValueError")
+                out.add("OverflowError")
+        elif isinstance(expr.op, ast.RShift):
+            if not _is_nonneg_int_const(expr.right):
+                out.add("ValueError")
+        elif isinstance(expr.op, ast.Pow):
+            if not _is_small_nonneg_int_const(expr.right):
+                out.add("ZeroDivisionError")
+                out.add("OverflowError")
+                out.add("ValueError")
         both_int = _is_known_int_expr(expr.left, cfg) and _is_known_int_expr(expr.right, cfg)
         if isinstance(expr.op, ast.Div) and both_int:
             out.add("OverflowError")
@@ -1385,6 +1419,7 @@ def _analyze_fn_concurrency(
         max_d: dict[str, int],
         *,
         guaranteed: bool,
+        blocking: bool = True,
     ) -> str | None:
         if not lks or _DYNAMIC_SENTINEL in lks:
             _record_dyn(expr_txt, loc)
@@ -1392,11 +1427,12 @@ def _analyze_fn_concurrency(
         may = {k for k, v in max_d.items() if v > 0}
         for lk in sorted(lks):
             data.acquired_locks.add(lk)
-            if lk in may and not _is_lock_reentrant(lk, mutex_index, reentrant_set):
-                _record_self_dl(lk, loc)
-            for prev in sorted(may):
-                if prev != lk:
-                    _record_edge(prev, lk, loc)
+            if blocking:
+                if lk in may and not _is_lock_reentrant(lk, mutex_index, reentrant_set):
+                    _record_self_dl(lk, loc)
+                for prev in sorted(may):
+                    if prev != lk:
+                        _record_edge(prev, lk, loc)
             max_d[lk] = min(_MAX_LOCK_DEPTH, max_d.get(lk, 0) + 1)
         if guaranteed and len(lks) == 1:
             only = next(iter(lks))
@@ -1932,7 +1968,15 @@ def _analyze_fn_concurrency(
                         _record_dyn(recv_txt, loc)
                         return True
                     non_blk = _is_nonblocking_or_timed_acquire(expr)
-                    _do_acquire(lks, loc, recv_txt, min_d, max_d, guaranteed=not non_blk)
+                    _do_acquire(
+                        lks,
+                        loc,
+                        recv_txt,
+                        min_d,
+                        max_d,
+                        guaranteed=not non_blk,
+                        blocking=not non_blk,
+                    )
                     return dyn_acquired
                 else:
                     if not lks or _DYNAMIC_SENTINEL in lks:
@@ -2322,10 +2366,30 @@ def _analyze_fn_concurrency(
                 excs = _expr_possible_exceptions(
                     ins.value, fn, cfg, scope, sid, mutex_index, lock_al, min_d
                 )
+                aug_excs: set[str] = set()
                 if isinstance(ins.op, (ast.Div, ast.FloorDiv, ast.Mod)):
-                    excs = None if excs is None else (excs | frozenset({"ZeroDivisionError"}))
-                elif isinstance(ins.target_ast, ast.Subscript):
-                    excs = None if excs is None else (excs | frozenset({"IndexError", "KeyError"}))
+                    if not (
+                        isinstance(ins.value, ast.Constant)
+                        and ins.value.value not in (0, 0.0, False)
+                        and (
+                            type(ins.value.value) is int
+                            or (type(ins.value.value) is float and math.isfinite(ins.value.value))
+                        )
+                    ):
+                        aug_excs.add("ZeroDivisionError")
+                elif isinstance(ins.op, ast.LShift):
+                    if not _is_small_nonneg_int_const(ins.value):
+                        aug_excs.update(("ValueError", "OverflowError"))
+                elif isinstance(ins.op, ast.RShift):
+                    if not _is_nonneg_int_const(ins.value):
+                        aug_excs.add("ValueError")
+                elif isinstance(ins.op, ast.Pow):
+                    if not _is_small_nonneg_int_const(ins.value):
+                        aug_excs.update(("ZeroDivisionError", "OverflowError", "ValueError"))
+                if isinstance(ins.target_ast, ast.Subscript):
+                    aug_excs.update(("IndexError", "KeyError"))
+                if aug_excs:
+                    excs = None if excs is None else (excs | frozenset(aug_excs))
             elif isinstance(ins, (IndexSetInstr, AttrSetInstr, UnpackAssignInstr, DeleteInstr, ForIterStepInstr, MatchCaseInstr, ImportInstr, FuncOrClassDefInstr)):
                 excs = None
             else:
@@ -2505,7 +2569,13 @@ def _analyze_fn_concurrency(
                         t_dyn = True
                     else:
                         _do_acquire(
-                            lks, ins.location, ast.unparse(ins.cond.func.value), t_min, t_max, guaranteed=True
+                            lks,
+                            ins.location,
+                            ast.unparse(ins.cond.func.value),
+                            t_min,
+                            t_max,
+                            guaranteed=True,
+                            blocking=False,
                         )
                     edge_out[ins.true_bb] = _LockState(
                         min_depth=_pack_depths(t_min),

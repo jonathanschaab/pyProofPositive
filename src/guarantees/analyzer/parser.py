@@ -327,6 +327,7 @@ def parse_source(
     if not is_stub:
         _collect_guarantees_star_import_diags(scope, module_diags)
         _collect_nested_decorated_function_diags(functions, scope, module_diags)
+        _collect_class_decorator_diags(tree, scope, module_diags)
         _collect_call_form_guarantee_diags(tree, scope, module_diags)
 
     by_id = {id(f.node): f for f in functions}
@@ -767,6 +768,47 @@ def _collect_nested_decorated_function_diags(
         _walk_body(fn.node.body, fn_sid, f"{fn.qualname}.<locals>.")
 
 
+def _collect_class_decorator_diags(
+    tree: ast.Module,
+    scope: ModuleScope,
+    module_diags: list[ParseDiagnostic],
+) -> None:
+    """Emit INVALID_SPEC diagnostics for guarantee decorators applied directly to classes."""
+
+    def _visit(node: ast.AST, cur_scope_id: int, qual_prefix: str) -> None:
+        if isinstance(node, ast.ClassDef):
+            cls_qual = f"{qual_prefix}{node.name}"
+            for dec in node.decorator_list:
+                resolved = scope.resolve_decorator(dec, cur_scope_id)
+                if resolved is not None and resolved.kind is not None:
+                    module_diags.append(
+                        ParseDiagnostic(
+                            code=ReasonCode.INVALID_SPEC,
+                            message=(
+                                f"Guarantee decorator `@{resolved.name}` cannot decorate class "
+                                f"`{cls_qual}`; guarantees decorate functions or methods."
+                            ),
+                            location=resolved.location,
+                            suggestion=f"Move `@{resolved.name}` onto individual methods of `{cls_qual}`.",
+                            function=cls_qual,
+                        )
+                    )
+            cls_sid = id(node) if id(node) in scope.scopes else cur_scope_id
+            for stmt in node.body:
+                _visit(stmt, cls_sid, f"{cls_qual}.")
+            return
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            fn_qual = f"{qual_prefix}{node.name}"
+            fn_sid = id(node) if id(node) in scope.scopes else cur_scope_id
+            for stmt in node.body:
+                _visit(stmt, fn_sid, f"{fn_qual}.<locals>.")
+            return
+        for child in ast.iter_child_nodes(node):
+            _visit(child, cur_scope_id, qual_prefix)
+
+    _visit(tree, id(tree), "")
+
+
 def _collect_call_form_guarantee_diags(
     tree: ast.Module,
     scope: ModuleScope,
@@ -776,7 +818,7 @@ def _collect_call_form_guarantee_diags(
     decorator_root_ids: set[int] = {
         id(dec)
         for node in ast.walk(tree)
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
         for dec in node.decorator_list
     }
 
@@ -843,7 +885,7 @@ def _collect_call_form_guarantee_diags(
 
         if isinstance(node, ast.Call) and id(node) not in decorator_root_ids:
             resolved = scope.resolve_decorator(node, cur_scope_id)
-            if resolved is not None and (resolved.kind is not None or resolved.is_shadowed):
+            if resolved is not None and resolved.kind is not None:
                 call_label = ast.unparse(node.func)
                 module_diags.append(
                     ParseDiagnostic(

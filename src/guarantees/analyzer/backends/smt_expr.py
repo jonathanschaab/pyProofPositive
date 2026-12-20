@@ -861,6 +861,12 @@ def truthy_bool(sv: SymVal) -> Any | None:
     return None
 
 
+def _bool_to_int_sym(sv: SymVal) -> SymVal:
+    """Coerce a ``BoolType`` ``SymVal`` to its Python integer equivalent (0 or 1)."""
+    z3 = require_z3()
+    return SymVal(typ=INT_T, val=z3.If(sv.val, z3.IntVal(1), z3.IntVal(0)))
+
+
 def as_fp(
     sv: SymVal,
     ctx: EncodeContext,
@@ -1122,6 +1128,8 @@ def _encode_expr_impl(
         if isinstance(node.op, ast.UAdd):
             if isinstance(op_sv.typ, IntType):
                 return op_sv
+            if isinstance(op_sv.typ, BoolType):
+                return _bool_to_int_sym(op_sv)
             if isinstance(op_sv.typ, FloatType):
                 if record_checks:
                     ctx.float_obligations.append(
@@ -1138,6 +1146,8 @@ def _encode_expr_impl(
         if isinstance(node.op, ast.USub):
             if isinstance(op_sv.typ, IntType):
                 return SymVal(typ=INT_T, val=-op_sv.val)
+            if isinstance(op_sv.typ, BoolType):
+                return SymVal(typ=INT_T, val=-_bool_to_int_sym(op_sv).val)
             if isinstance(op_sv.typ, FloatType):
                 res = z3.fpNeg(op_sv.val)
                 if record_checks:
@@ -1152,8 +1162,11 @@ def _encode_expr_impl(
                         )
                     )
                 return SymVal(typ=FLOAT_T, val=res)
-        if isinstance(node.op, ast.Invert) and isinstance(op_sv.typ, IntType):
-            return SymVal(typ=INT_T, val=-(op_sv.val + 1))
+        if isinstance(node.op, ast.Invert):
+            if isinstance(op_sv.typ, IntType):
+                return SymVal(typ=INT_T, val=-(op_sv.val + 1))
+            if isinstance(op_sv.typ, BoolType):
+                return SymVal(typ=INT_T, val=-_bool_to_int_sym(op_sv).val - 1)
         if isinstance(op_sv.typ, (StrType, ListType, DictType, TupleType, EmptyListType, EmptyDictType)):
             if record_checks:
                 ctx.record_obligation(
@@ -1726,6 +1739,41 @@ def encode_binop_vals(
         cat = z3.Concat(l_unw.val, r_unw.val)
         return SymVal(typ=STR_T, val=cat, length=z3.Length(cat))
 
+    # Python `bool` is a subclass of `int` in arithmetic operations (False == 0, True == 1).
+    if (
+        isinstance(
+            op,
+            (
+                ast.Add,
+                ast.Sub,
+                ast.Mult,
+                ast.FloorDiv,
+                ast.Mod,
+                ast.Pow,
+                ast.Div,
+                ast.LShift,
+                ast.RShift,
+            ),
+        )
+        and isinstance(l_unw.typ, (IntType, BoolType))
+        and isinstance(r_unw.typ, (IntType, BoolType))
+        and (isinstance(l_unw.typ, BoolType) or isinstance(r_unw.typ, BoolType))
+    ):
+        r_bool_val = r_unw.val if isinstance(r_unw.typ, BoolType) else None
+        if isinstance(l_unw.typ, BoolType):
+            l_unw = _bool_to_int_sym(l_unw)
+        if isinstance(r_unw.typ, BoolType):
+            r_unw = _bool_to_int_sym(r_unw)
+        if isinstance(op, ast.Pow) and r_bool_val is not None:
+            return SymVal(typ=INT_T, val=z3.If(r_bool_val, l_unw.val, z3.IntVal(1)))
+        if isinstance(op, ast.LShift) and r_bool_val is not None:
+            return SymVal(typ=INT_T, val=z3.If(r_bool_val, l_unw.val * 2, l_unw.val))
+        if isinstance(op, ast.RShift) and r_bool_val is not None:
+            return SymVal(
+                typ=INT_T,
+                val=z3.If(r_bool_val, py_floordiv(l_unw.val, z3.IntVal(2)), l_unw.val),
+            )
+
     # Exact single-rounded Python `int / int` in RealSort (avoids double rounding and
     # avoids spurious overflow on `10**400 / 10**400`).
     if isinstance(op, ast.Div) and isinstance(l_unw.typ, IntType) and isinstance(r_unw.typ, IntType):
@@ -1996,6 +2044,23 @@ def encode_binop_vals(
             return SymVal(typ=BOOL_T, val=z3.Or(l_unw.val, r_unw.val))
         if isinstance(op, ast.BitXor):
             return SymVal(typ=BOOL_T, val=z3.Xor(l_unw.val, r_unw.val))
+
+    # Exact mixed int/bool bitwise operations (bool only affects bit 0).
+    if isinstance(op, (ast.BitAnd, ast.BitOr, ast.BitXor)) and (
+        (isinstance(l_unw.typ, IntType) and isinstance(r_unw.typ, BoolType))
+        or (isinstance(l_unw.typ, BoolType) and isinstance(r_unw.typ, IntType))
+    ):
+        int_sv, bool_sv = (l_unw, r_unw) if isinstance(l_unw.typ, IntType) else (r_unw, l_unw)
+        i_val, b_val = int_sv.val, bool_sv.val
+        is_even = py_mod(i_val, z3.IntVal(2)) == 0
+        if isinstance(op, ast.BitAnd):
+            return SymVal(typ=INT_T, val=z3.If(b_val, py_mod(i_val, z3.IntVal(2)), z3.IntVal(0)))
+        if isinstance(op, ast.BitOr):
+            return SymVal(typ=INT_T, val=z3.If(z3.And(b_val, is_even), i_val + 1, i_val))
+        return SymVal(
+            typ=INT_T,
+            val=z3.If(b_val, z3.If(is_even, i_val + 1, i_val - 1), i_val),
+        )
 
     if _are_known_incompatible_binop_types(op, l_unw.typ, r_unw.typ) and record_checks:
         ctx.record_obligation(

@@ -576,7 +576,7 @@ def _build_wrapper(
         return arg_map, saved_shapes
 
     def _check_exc(exc: BaseException, arg_map: dict[str, Any]) -> GuaranteeViolationError | None:
-        if isinstance(exc, GuaranteeViolationError):
+        if isinstance(exc, (GuaranteeViolationError, KeyboardInterrupt)):
             return None
         for nr in no_raise_specs:
             if not isinstance(exc, nr.allowed):

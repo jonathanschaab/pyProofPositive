@@ -145,6 +145,109 @@ def test_no_raise_async_generator_still_catches_disallowed_exception() -> None:
     asyncio.run(_run())
 
 
+def test_no_raise_sync_passes_through_keyboard_interrupt() -> None:
+    sentinel = KeyboardInterrupt("ctrl-c")
+
+    @no_raise()
+    def interrupted() -> None:
+        raise sentinel
+
+    wrapped = enforce_runtime(interrupted)
+    with pytest.raises(KeyboardInterrupt) as exc_info:
+        wrapped()
+    assert exc_info.value is sentinel
+
+
+def test_no_raise_async_passes_through_keyboard_interrupt() -> None:
+    sentinel = KeyboardInterrupt("ctrl-c")
+
+    @no_raise()
+    async def interrupted() -> None:
+        raise sentinel
+
+    wrapped = enforce_runtime(interrupted)
+    with pytest.raises(KeyboardInterrupt) as exc_info:
+        asyncio.run(wrapped())
+    assert exc_info.value is sentinel
+
+
+def test_no_raise_sync_generator_passes_through_keyboard_interrupt() -> None:
+    sentinel = KeyboardInterrupt("ctrl-c")
+
+    @no_raise()
+    def interrupted_gen():
+        yield 1
+        raise sentinel
+
+    wrapped = enforce_runtime(interrupted_gen)
+    g = wrapped()
+    assert next(g) == 1
+    with pytest.raises(KeyboardInterrupt) as exc_info:
+        next(g)
+    assert exc_info.value is sentinel
+
+
+def test_no_raise_async_generator_passes_through_keyboard_interrupt() -> None:
+    sentinel = KeyboardInterrupt("ctrl-c")
+
+    @no_raise()
+    async def interrupted_agen():
+        yield 1
+        raise sentinel
+
+    wrapped = enforce_runtime(interrupted_agen)
+
+    async def _run() -> None:
+        ag = wrapped()
+        assert await ag.__anext__() == 1
+        with pytest.raises(KeyboardInterrupt) as exc_info:
+            await ag.__anext__()
+        assert exc_info.value is sentinel
+
+    asyncio.run(_run())
+
+
+def test_no_raise_wraps_runtime_error_as_violation() -> None:
+    sentinel = RuntimeError("boom")
+
+    @no_raise()
+    def fails() -> None:
+        raise sentinel
+
+    wrapped = enforce_runtime(fails)
+    with pytest.raises(GuaranteeViolationError) as exc_info:
+        wrapped()
+    assert exc_info.value.guarantee == "no_raise"
+    assert exc_info.value.__cause__ is sentinel
+
+
+def test_no_raise_wraps_system_exit_unless_allowed() -> None:
+    sentinel = SystemExit(2)
+
+    @no_raise()
+    def exits() -> None:
+        raise sentinel
+
+    wrapped = enforce_runtime(exits)
+    with pytest.raises(GuaranteeViolationError) as exc_info:
+        wrapped()
+    assert exc_info.value.guarantee == "no_raise"
+    assert exc_info.value.__cause__ is sentinel
+
+
+def test_no_raise_allows_system_exit_when_listed_in_allowed() -> None:
+    sentinel = SystemExit(3)
+
+    @no_raise(allowed=(SystemExit,))
+    def exits_allowed() -> None:
+        raise sentinel
+
+    wrapped = enforce_runtime(exits_allowed)
+    with pytest.raises(SystemExit) as exc_info:
+        wrapped()
+    assert exc_info.value is sentinel
+
+
 # ---------------------------------------------------------------------------
 # 4. Empty-tuple runtime type checking (tuple[()] and typing.Tuple[()])
 # ---------------------------------------------------------------------------

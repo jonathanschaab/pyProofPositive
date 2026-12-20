@@ -3229,9 +3229,13 @@ def _expr_alloc_bytes(
             return _AllocBound(tu, tl)
 
         if isinstance(node, ast.Dict):
-            has_unpack = any(k is None for k in node.keys)
-            base_b = mem.dict_empty_bytes if (not node.keys and not has_unpack) else mem.dict_header_bytes
-            tu, tl = z3.IntVal(base_b), z3.IntVal(base_b)
+            if not node.keys:
+                empty_b = z3.IntVal(mem.dict_empty_bytes)
+                return _AllocBound(empty_b, empty_b)
+            explicit_count = 0
+            unpack_len_sum = z3.IntVal(0)
+            kv_up = z3.IntVal(0)
+            kv_lo = z3.IntVal(0)
             for k, v in zip(node.keys, node.values):
                 if k is None:
                     vb = _rec(v, st, pc, sid)
@@ -3244,16 +3248,21 @@ def _expr_alloc_bytes(
                             "Unpack only dicts with statically known lengths.",
                         )
                         return None
-                    tu = tu + vb.upper + vl * mem.dict_entry_bytes
-                    tl = tl + vb.lower
+                    unpack_len_sum = unpack_len_sum + vl
+                    kv_up = kv_up + vb.upper
+                    kv_lo = kv_lo + vb.lower
                 else:
+                    explicit_count += 1
                     kb = _rec(k, st, pc, sid)
                     vb = _rec(v, st, pc, sid)
                     if kb is None or vb is None:
                         return None
-                    tu = tu + kb.upper + vb.upper + mem.dict_entry_bytes
-                    tl = tl + kb.lower + vb.lower + mem.dict_entry_bytes
-            return _AllocBound(tu, tl)
+                    kv_up = kv_up + kb.upper + vb.upper
+                    kv_lo = kv_lo + kb.lower + vb.lower
+            total_count = unpack_len_sum + explicit_count
+            tbl_up, _ = _dict_table_z3_bounds(total_count, mem, z3)
+            hdr_lo = z3.IntVal(mem.dict_header_bytes if explicit_count > 0 else mem.dict_empty_bytes)
+            return _AllocBound(tbl_up + kv_up, hdr_lo + kv_lo)
 
         if isinstance(node, ast.Set):
             tu, tl = z3.IntVal(mem.set_header_bytes), z3.IntVal(mem.set_header_bytes)
@@ -3270,7 +3279,7 @@ def _expr_alloc_bytes(
                     if eb is None:
                         return None
                     tu = tu + eb.upper + mem.set_entry_bytes
-                    tl = tl + eb.lower + mem.set_entry_bytes
+                    tl = tl + eb.lower
             return _AllocBound(tu, tl)
 
         if isinstance(node, ast.JoinedStr):
@@ -3431,14 +3440,20 @@ def _expr_alloc_bytes(
             body_up = kb.upper + vb.upper
             body_lo = kb.lower + vb.lower
             hdr = mem.dict_header_bytes
+            hdr_lo = (
+                z3.If(mult <= 0, z3.IntVal(mem.dict_empty_bytes), z3.IntVal(mem.dict_header_bytes))
+                if all_unfiltered
+                else z3.IntVal(mem.dict_empty_bytes)
+            )
             item_up = mem.dict_entry_bytes + mem.int_bytes
-            item_lo = mem.dict_entry_bytes
+            item_lo = 0  # duplicate keys can collapse dict size
         elif isinstance(node, ast.SetComp):
             eb = _rec(node.elt, inner, pc, child_sid)
             if eb is None:
                 return None
             body_up, body_lo = eb.upper, eb.lower
             hdr = mem.set_header_bytes
+            hdr_lo = z3.IntVal(hdr)
             item_up = mem.set_entry_bytes + mem.int_bytes
             item_lo = 0  # duplicates can collapse set size
         else:
@@ -3447,11 +3462,12 @@ def _expr_alloc_bytes(
                 return None
             body_up, body_lo = eb.upper, eb.lower
             hdr = mem.list_header_bytes
+            hdr_lo = z3.IntVal(hdr)
             item_up = mem.list_append_slot_bytes + mem.int_bytes
             item_lo = mem.list_slot_bytes
 
         tu = iter_alloc_up + hdr + mult * (item_up + body_up)
-        tl = iter_alloc_lo + hdr + (mult * (item_lo + body_lo) if all_unfiltered else zero)
+        tl = iter_alloc_lo + hdr_lo + (mult * (item_lo + body_lo) if all_unfiltered else zero)
         return _AllocBound(tu, tl)
 
     def _eval_call_alloc(

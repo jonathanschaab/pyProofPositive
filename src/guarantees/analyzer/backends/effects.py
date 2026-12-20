@@ -471,8 +471,13 @@ def compute_effect_summaries(
     *,
     infer_private_helpers: bool = True,
     cfgs: Mapping[str, SSACFG] | None = None,
+    check_non_blocking: bool | None = None,
 ) -> dict[str, EffectSummary]:
     """Compute bottom-up fixed-point effect summaries across all workspace functions."""
+    if check_non_blocking is None:
+        check_non_blocking = any(
+            fn.get_guarantees(GuaranteeKind.NON_BLOCKING) for fn, _ in callgraph.functions.values()
+        )
     summaries: dict[str, EffectSummary] = {k: EffectSummary() for k in callgraph.functions}
     cfg_cache: dict[str, SSACFG] = dict(cfgs) if cfgs is not None else {}
     term_cache: dict[str, CheckResult | None] = {}
@@ -508,6 +513,7 @@ def compute_effect_summaries(
                     infer_private_helpers=infer_private_helpers,
                     descriptors=descriptors,
                     term_cache=term_cache,
+                    check_non_blocking=check_non_blocking,
                 )
                 summaries[key] = new_sum
                 if new_sum.fingerprint() != prev_fp:
@@ -1181,6 +1187,7 @@ def _analyze_single_function(
     infer_private_helpers: bool,
     descriptors: _DescriptorIndex,
     term_cache: dict[str, CheckResult | None],
+    check_non_blocking: bool,
 ) -> EffectSummary:
     summary = EffectSummary()
     _apply_declared_negative_markers(fn, summary)
@@ -1209,6 +1216,7 @@ def _analyze_single_function(
         infer_private_helpers=infer_private_helpers,
         descriptors=descriptors,
         term_cache=term_cache,
+        check_non_blocking=check_non_blocking,
         summary=summary,
     )
     runner.run()
@@ -1232,6 +1240,7 @@ class _FnEffectAnalyzer:
         infer_private_helpers: bool,
         descriptors: _DescriptorIndex,
         term_cache: dict[str, CheckResult | None],
+        check_non_blocking: bool,
         summary: EffectSummary,
     ) -> None:
         self.fn_key = fn_key
@@ -1247,6 +1256,7 @@ class _FnEffectAnalyzer:
         self.infer_private_helpers = infer_private_helpers
         self.descriptors = descriptors
         self.term_cache = term_cache
+        self.check_non_blocking = check_non_blocking
         self.summary = summary
 
         self.param_names = fn.param_names()
@@ -3672,6 +3682,8 @@ class _FnEffectAnalyzer:
         )
 
     def _check_non_blocking_loops_and_recursion(self) -> None:
+        if not self.check_non_blocking:
+            return
         yield_call_ids = self._yielding_await_call_ids()
         self.summary.always_yields = (
             self.fn.is_async

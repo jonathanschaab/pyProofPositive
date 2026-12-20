@@ -2992,7 +2992,7 @@ def _encode_str_repr_symval(
             )
         uf_key = "__uf_str_int"
         uf = canonical_uf(uf_key, (z3.IntSort(),), z3.StringSort())
-        if uf_key not in ctx.emitted_uf_axioms:
+        if ctx.in_quantifier == 0 and uf_key not in ctx.emitted_uf_axioms:
             ctx.emitted_uf_axioms.add(uf_key)
             ctx.axioms.append(uf(z3.IntVal(0)) == z3.StringVal("0"))
         r = uf(a.val)
@@ -3008,7 +3008,7 @@ def _encode_str_repr_symval(
         fp64 = fp64_sort()
         uf_key = "__uf_str_float"
         uf = canonical_uf(uf_key, (fp64,), z3.StringSort())
-        if uf_key not in ctx.emitted_uf_axioms:
+        if ctx.in_quantifier == 0 and uf_key not in ctx.emitted_uf_axioms:
             ctx.emitted_uf_axioms.add(uf_key)
             ctx.axioms.append(uf(z3.FPVal(0.0, fp64)) == z3.StringVal("0.0"))
             ctx.axioms.append(uf(z3.fpMinusZero(fp64)) == z3.StringVal("-0.0"))
@@ -3846,11 +3846,19 @@ def encode_quantifier(
     filt_conds: list[Any] = []
 
     saved_axioms = len(ctx.axioms)
+    saved_uf_axioms = set(ctx.emitted_uf_axioms)
     saved_obs = len(ctx.obligations)
     saved_fps = len(ctx.float_obligations)
     prev_se = ctx.allow_side_effects
     ctx.in_quantifier += 1
     ctx.allow_side_effects = False
+
+    def _rollback() -> None:
+        del ctx.axioms[saved_axioms:]
+        ctx.emitted_uf_axioms = set(saved_uf_axioms)
+        del ctx.obligations[saved_obs:]
+        del ctx.float_obligations[saved_fps:]
+
     try:
         for filt in comp.ifs:
             fsv = encode_expr(
@@ -3862,15 +3870,11 @@ def encode_quantifier(
                 record_checks=record_checks,
             )
             if fsv is None:
-                del ctx.axioms[saved_axioms:]
-                del ctx.obligations[saved_obs:]
-                del ctx.float_obligations[saved_fps:]
+                _rollback()
                 return None
             fb = truthy_bool(fsv)
             if fb is None:
-                del ctx.axioms[saved_axioms:]
-                del ctx.obligations[saved_obs:]
-                del ctx.float_obligations[saved_fps:]
+                _rollback()
                 ctx.add_unsupported(
                     ReasonCode.UNSUPPORTED_CONSTRUCT,
                     f"Cannot encode quantifier filter `{ast.unparse(filt)}`.",
@@ -3890,15 +3894,11 @@ def encode_quantifier(
             record_checks=record_checks,
         )
         if body_sv is None:
-            del ctx.axioms[saved_axioms:]
-            del ctx.obligations[saved_obs:]
-            del ctx.float_obligations[saved_fps:]
+            _rollback()
             return None
         bb = truthy_bool(body_sv)
         if bb is None:
-            del ctx.axioms[saved_axioms:]
-            del ctx.obligations[saved_obs:]
-            del ctx.float_obligations[saved_fps:]
+            _rollback()
             ctx.add_unsupported(
                 ReasonCode.UNSUPPORTED_CONSTRUCT,
                 f"Cannot encode truthiness of quantifier body `{ast.unparse(gen.elt)}`.",
@@ -3906,15 +3906,16 @@ def encode_quantifier(
                 "Use an explicit boolean predicate.",
             )
             return None
+    except BaseException:
+        _rollback()
+        raise
     finally:
         ctx.in_quantifier -= 1
         ctx.allow_side_effects = prev_se
 
     # Never allow a free bound quantifier variable to leak into global ctx.axioms!
     if len(ctx.axioms) > saved_axioms:
-        del ctx.axioms[saved_axioms:]
-        del ctx.obligations[saved_obs:]
-        del ctx.float_obligations[saved_fps:]
+        _rollback()
         ctx.add_unsupported(
             ReasonCode.UNSUPPORTED_CONSTRUCT,
             f"Quantifier body `{ast.unparse(gen)}` introduced auxiliary axioms depending on `{comp.target.id}`.",
