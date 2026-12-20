@@ -3330,21 +3330,55 @@ def _expr_alloc_bytes(
                     "Annotate operands as numeric scalars (`int`/`float`/`bool`) or sized sequences.",
                 )
                 return None
-            if isinstance(node.op, (ast.BitOr, ast.BitAnd, ast.Sub, ast.BitXor)) and lk in ("set", "frozenset", "dict"):
-                ll = _expr_result_len_z3(node.left, st, pc, ctx, mod, sid)
-                rl = _expr_result_len_z3(node.right, st, pc, ctx, mod, sid)
-                if ll is None or rl is None:
-                    return None
-                if lk == "dict":
-                    base_up, _ = _dict_table_z3_bounds(ll + rl, mem, z3)
-                    if _is_compact_dict_expr(node.left, st, mod, sid):
-                        tu = tu + base_up
-                    else:
-                        retained = z3.Int(ctx.fresh_name(_DICT_RETAINED_CAP_NAME))
-                        ctx.axioms.append(retained >= 0)
-                        tu = tu + z3.If(ll <= 0, base_up, base_up + retained)
+            if isinstance(node.op, (ast.BitOr, ast.BitAnd, ast.Sub, ast.BitXor)):
+                if isinstance(node.op, ast.Sub):
+                    is_scalar_op = lk in _NUMERIC_KINDS and rk in _NUMERIC_KINDS
+                    is_container_op = lk in ("set", "frozenset") and rk in ("set", "frozenset")
+                elif isinstance(node.op, ast.BitOr):
+                    is_scalar_op = lk in ("int", "bool") and rk in ("int", "bool")
+                    is_container_op = (lk == "dict" and rk == "dict") or (
+                        lk in ("set", "frozenset") and rk in ("set", "frozenset")
+                    )
                 else:
-                    tu = tu + mem.set_header_bytes + (ll + rl) * mem.set_entry_bytes
+                    is_scalar_op = lk in ("int", "bool") and rk in ("int", "bool")
+                    is_container_op = lk in ("set", "frozenset") and rk in ("set", "frozenset")
+                if is_scalar_op:
+                    return _AllocBound(tu, tl)
+                if is_container_op:
+                    ll = _expr_result_len_z3(node.left, st, pc, ctx, mod, sid)
+                    rl = _expr_result_len_z3(node.right, st, pc, ctx, mod, sid)
+                    if ll is None or rl is None:
+                        _note(
+                            ReasonCode.MEMORY_UNPROVEN,
+                            f"Cannot bound container operation `{ast.unparse(node)}` on line {node.lineno}.",
+                            node,
+                            "Apply container binary operations only to containers with statically known lengths.",
+                        )
+                        return None
+                    if lk == "dict":
+                        base_up, _ = _dict_table_z3_bounds(ll + rl, mem, z3)
+                        if _is_compact_dict_expr(node.left, st, mod, sid):
+                            tu = tu + base_up
+                        else:
+                            retained = z3.Int(ctx.fresh_name(_DICT_RETAINED_CAP_NAME))
+                            ctx.axioms.append(retained >= 0)
+                            tu = tu + z3.If(ll <= 0, base_up, base_up + retained)
+                    else:
+                        tu = tu + mem.set_header_bytes + (ll + rl) * mem.set_entry_bytes
+                    return _AllocBound(tu, tl)
+                op_sym = (
+                    "-"
+                    if isinstance(node.op, ast.Sub)
+                    else ("|" if isinstance(node.op, ast.BitOr) else ("&" if isinstance(node.op, ast.BitAnd) else "^"))
+                )
+                _note(
+                    ReasonCode.MEMORY_UNPROVEN,
+                    f"Cannot bound `{op_sym}` allocation `{ast.unparse(node)}` on line {node.lineno} "
+                    f"with operand types `{lk or 'unknown'}` and `{rk or 'unknown'}`.",
+                    node,
+                    "Annotate operands as numeric scalars or sized `set`/`frozenset`/`dict` containers.",
+                )
+                return None
             return _AllocBound(tu, tl)
 
         if isinstance(node, ast.List):
@@ -4453,23 +4487,42 @@ def _find_unbounded_bigint_growth(
                 for src, dk, sb, nd in edges.get(dst, ())
                 if src in cyclic_nodes and _can_reach(src, dst)
             ]
-            for _, dk, sb, nd in cyc_preds:
-                if dk == "square":
-                    if not _square_bounded(init_bits, sb):
-                        return _bigint_hint(
-                            fn,
-                            nd,
-                            f"Super-exponential integer squaring/power inside loop (`{ast.unparse(nd)}`)",
-                            mem,
-                        )
-                elif dk == "mul":
-                    if not _mul_bounded(init_bits, sb):
-                        return _bigint_hint(
-                            fn,
-                            nd,
-                            f"Multiplicative/doubling integer growth inside loop (`{ast.unparse(nd)}`)",
-                            mem,
-                        )
+            square_preds = [p for p in cyc_preds if p[1] == "square"]
+            mul_preds = [p for p in cyc_preds if p[1] == "mul"]
+            for _, _, sb, nd in square_preds:
+                if not _square_bounded(init_bits, sb):
+                    return _bigint_hint(
+                        fn,
+                        nd,
+                        f"Super-exponential integer squaring/power inside loop (`{ast.unparse(nd)}`)",
+                        mem,
+                    )
+            if square_preds and (len(square_preds) > 1 or mul_preds) and init_bits != 0:
+                first_sq_nd = square_preds[0][3]
+                return _bigint_hint(
+                    fn,
+                    first_sq_nd,
+                    f"Compounded integer squaring/growth inside loop (`{ast.unparse(first_sq_nd)}`)",
+                    mem,
+                )
+            if mul_preds:
+                unknown_mul = next((nd for _, _, sb, nd in mul_preds if sb is None), None)
+                if unknown_mul is not None:
+                    return _bigint_hint(
+                        fn,
+                        unknown_mul,
+                        f"Multiplicative/doubling integer growth inside loop (`{ast.unparse(unknown_mul)}`)",
+                        mem,
+                    )
+                total_mul_bits = sum(sb for _, _, sb, _ in mul_preds if sb is not None)
+                if not _mul_bounded(init_bits, total_mul_bits):
+                    first_mul_nd = mul_preds[0][3]
+                    return _bigint_hint(
+                        fn,
+                        first_mul_nd,
+                        f"Multiplicative/doubling integer growth inside loop (`{ast.unparse(first_mul_nd)}`)",
+                        mem,
+                    )
             # Multiple distinct cyclic additive predecessors (e.g. Fibonacci `a, b = b, a + b`) grow exponentially!
             distinct_add_srcs = {src for src, _, _, _ in cyc_preds}
             if len(distinct_add_srcs) >= 2:

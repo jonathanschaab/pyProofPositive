@@ -50,6 +50,7 @@ from guarantees.analyzer.cost_model import (
     ElemEqCostKind,
     PrimitiveCostSpec,
     classify_elem_eq_cost,
+    is_scalar_eq_type,
     list_search_max_pos_args,
     lookup_primitive_cost_spec,
     resolve_primitive_arg0,
@@ -73,6 +74,7 @@ from guarantees.analyzer.ir import (
     ListType,
     MappingType,
     NoneType,
+    OptionalType,
     SSACFG,
     SequenceType,
     SetType,
@@ -110,6 +112,9 @@ _NUMERIC_KINDS: frozenset[str] = frozenset({"int", "float", "bool"})
 _IMMUTABLE_SEQ_KINDS: frozenset[str] = frozenset({"str", "bytes", "tuple", "sequence"})
 _SEQ_KINDS: frozenset[str] = _IMMUTABLE_SEQ_KINDS | frozenset({"list", "bytearray"})
 _HASH_KINDS: frozenset[str] = frozenset({"set", "frozenset", "dict", "mapping"})
+_CONTAINER_KINDS: frozenset[str] = frozenset(
+    {"list", "tuple", "str", "bytes", "bytearray", "dict", "set", "frozenset", "sequence", "mapping"}
+)
 _ITERABLE_ARG0_BUILTINS: frozenset[str] = frozenset(
     {
         "builtins.list",
@@ -2260,6 +2265,72 @@ def infer_expr_complexity(
                             )
                             return None
                         up = up.add(msz)
+                elif isinstance(op, (ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE)):
+                    left_expr = node.left if idx == 0 else node.comparators[idx - 1]
+                    lk = _kind_of(left_expr, cur_types, cur_st, cur_sid)
+                    rk = _kind_of(comp, cur_types, cur_st, cur_sid)
+                    if lk in _SCALAR_EQ_KINDS and rk in _SCALAR_EQ_KINDS:
+                        continue
+                    if lk == "none" or rk == "none":
+                        continue
+                    if lk is None or rk is None:
+                        if lk in _SCALAR_EQ_KINDS or rk in _SCALAR_EQ_KINDS:
+                            continue
+                        _note(
+                            ReasonCode.COMPLEXITY_UNPROVEN,
+                            f"Cannot bound comparison `{ast.unparse(left_expr)} ... {ast.unparse(comp)}` on line {node.lineno} "
+                            f"with operand types `{lk or 'unknown'}` and `{rk or 'unknown'}`.",
+                            node,
+                            "Annotate operands as scalar types or flat statically sized containers.",
+                        )
+                        return None
+                    if lk in _SCALAR_EQ_KINDS or rk in _SCALAR_EQ_KINDS:
+                        continue
+                    if lk in _CONTAINER_KINDS and rk in _CONTAINER_KINDS:
+                        if _is_empty_container_literal(left_expr) or _is_empty_container_literal(comp):
+                            continue
+                        l_flat = (
+                            lk in ("str", "bytes", "bytearray")
+                            or _is_flat_compare_expr(
+                                left_expr, cur_types, cur_st, mod, cur_sid, callgraph=callgraph, stubs=stubs
+                            )
+                        )
+                        r_flat = (
+                            rk in ("str", "bytes", "bytearray")
+                            or _is_flat_compare_expr(
+                                comp, cur_types, cur_st, mod, cur_sid, callgraph=callgraph, stubs=stubs
+                            )
+                        )
+                        if not (l_flat and r_flat):
+                            _note(
+                                ReasonCode.COMPLEXITY_UNPROVEN,
+                                f"Cannot bound structural comparison `{ast.unparse(left_expr)} ... {ast.unparse(comp)}` "
+                                f"on line {node.lineno} with potentially non-O(1) elements.",
+                                node,
+                                "Compare only flat scalar-element containers or strings/bytes.",
+                            )
+                            return None
+                        lsz = expr_size_bigo(left_expr, size_map, var_sizes=cur_sizes, mod=mod, scope_id=cur_sid)
+                        rsz = expr_size_bigo(comp, size_map, var_sizes=cur_sizes, mod=mod, scope_id=cur_sid)
+                        if (lsz is not None and lsz == BigO.constant()) or (
+                            rsz is not None and rsz == BigO.constant()
+                        ):
+                            continue
+                        if lsz is None or rsz is None:
+                            _note(
+                                ReasonCode.COMPLEXITY_UNPROVEN,
+                                f"Cannot bound structural comparison `{ast.unparse(left_expr)} ... {ast.unparse(comp)}` "
+                                f"on line {node.lineno} without static container sizes.",
+                                node,
+                                "Ensure compared containers have statically bounded sizes.",
+                            )
+                            return None
+                        if lsz <= rsz:
+                            up = up.add(lsz)
+                        elif rsz <= lsz:
+                            up = up.add(rsz)
+                        else:
+                            up = up.add(lsz.add(rsz))
             return CostBound(up, lo)
 
         if isinstance(node, ast.Subscript):
@@ -2371,6 +2442,81 @@ def infer_expr_complexity(
                         f"Variable left-shift `{ast.unparse(node)}` on line {node.lineno} has unbounded bit-width cost.",
                         node,
                         "Use a constant shift amount.",
+                    )
+                    return None
+            elif isinstance(node.op, ast.Sub):
+                if lk in _NUMERIC_KINDS and rk in _NUMERIC_KINDS:
+                    pass
+                elif lk in ("set", "frozenset") and rk in ("set", "frozenset"):
+                    lsz = expr_size_bigo(node.left, size_map, var_sizes=cur_sizes, mod=mod, scope_id=cur_sid)
+                    rsz = expr_size_bigo(node.right, size_map, var_sizes=cur_sizes, mod=mod, scope_id=cur_sid)
+                    if lsz is None or rsz is None:
+                        _note(
+                            ReasonCode.COMPLEXITY_UNPROVEN,
+                            f"Cannot bound set difference `{ast.unparse(node)}` on line {node.lineno}.",
+                            node,
+                            "Apply `-` only to sets with statically bounded sizes.",
+                        )
+                        return None
+                    up = up.add(lsz.add(rsz))
+                else:
+                    _note(
+                        ReasonCode.COMPLEXITY_UNPROVEN,
+                        f"Cannot bound `-` expression `{ast.unparse(node)}` on line {node.lineno} "
+                        f"with operand types `{lk or 'unknown'}` and `{rk or 'unknown'}`.",
+                        node,
+                        "Annotate operands as numeric scalars (`int`/`float`/`bool`) or sized sets.",
+                    )
+                    return None
+            elif isinstance(node.op, ast.BitOr):
+                if lk in ("int", "bool") and rk in ("int", "bool"):
+                    pass
+                elif (lk == "dict" and rk == "dict") or (
+                    lk in ("set", "frozenset") and rk in ("set", "frozenset")
+                ):
+                    lsz = expr_size_bigo(node.left, size_map, var_sizes=cur_sizes, mod=mod, scope_id=cur_sid)
+                    rsz = expr_size_bigo(node.right, size_map, var_sizes=cur_sizes, mod=mod, scope_id=cur_sid)
+                    if lsz is None or rsz is None:
+                        _note(
+                            ReasonCode.COMPLEXITY_UNPROVEN,
+                            f"Cannot bound `|` expression `{ast.unparse(node)}` on line {node.lineno}.",
+                            node,
+                            "Apply `|` only to dicts/sets with statically bounded sizes.",
+                        )
+                        return None
+                    up = up.add(lsz.add(rsz))
+                else:
+                    _note(
+                        ReasonCode.COMPLEXITY_UNPROVEN,
+                        f"Cannot bound `|` expression `{ast.unparse(node)}` on line {node.lineno} "
+                        f"with operand types `{lk or 'unknown'}` and `{rk or 'unknown'}`.",
+                        node,
+                        "Annotate operands as `int`/`bool` or sized `dict`/`set` containers.",
+                    )
+                    return None
+            elif isinstance(node.op, (ast.BitAnd, ast.BitXor)):
+                op_sym = "&" if isinstance(node.op, ast.BitAnd) else "^"
+                if lk in ("int", "bool") and rk in ("int", "bool"):
+                    pass
+                elif lk in ("set", "frozenset") and rk in ("set", "frozenset"):
+                    lsz = expr_size_bigo(node.left, size_map, var_sizes=cur_sizes, mod=mod, scope_id=cur_sid)
+                    rsz = expr_size_bigo(node.right, size_map, var_sizes=cur_sizes, mod=mod, scope_id=cur_sid)
+                    if lsz is None or rsz is None:
+                        _note(
+                            ReasonCode.COMPLEXITY_UNPROVEN,
+                            f"Cannot bound `{op_sym}` expression `{ast.unparse(node)}` on line {node.lineno}.",
+                            node,
+                            f"Apply `{op_sym}` only to sets with statically bounded sizes.",
+                        )
+                        return None
+                    up = up.add(lsz.add(rsz))
+                else:
+                    _note(
+                        ReasonCode.COMPLEXITY_UNPROVEN,
+                        f"Cannot bound `{op_sym}` expression `{ast.unparse(node)}` on line {node.lineno} "
+                        f"with operand types `{lk or 'unknown'}` and `{rk or 'unknown'}`.",
+                        node,
+                        "Annotate operands as `int`/`bool` or sized sets.",
                     )
                     return None
             return CostBound(up, lo)
@@ -3069,6 +3215,44 @@ def _fn_param_static_types(fn: ParsedFunction, mod: ParsedModule) -> dict[str, S
         if arg.annotation is not None:
             out[arg.arg] = parse_type_annotation(arg.annotation, scope=mod.scope, scope_id=ann_sid)
     return out
+
+
+def _is_empty_container_literal(expr: ast.expr) -> bool:
+    if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+        return not expr.elts
+    if isinstance(expr, ast.Dict):
+        return not expr.keys
+    return False
+
+
+def _is_flat_compare_static_type(st: StaticType) -> bool:
+    if isinstance(st, OptionalType):
+        return _is_flat_compare_static_type(st.inner)
+    if isinstance(st, (EmptyListType, EmptyDictType, StrType, BytesType)):
+        return True
+    if isinstance(st, (ListType, SequenceType, SetType, FrozenSetType)):
+        return is_scalar_eq_type(st.elem)
+    if isinstance(st, (DictType, MappingType)):
+        return is_scalar_eq_type(st.key) and is_scalar_eq_type(st.val)
+    if isinstance(st, TupleType):
+        return all(is_scalar_eq_type(e) for e in st.elems)
+    return False
+
+
+def _is_flat_compare_expr(
+    expr: ast.expr,
+    cur_types: Mapping[str, str],
+    cur_st: Mapping[str, StaticType],
+    mod: ParsedModule,
+    cur_sid: int,
+    *,
+    callgraph: CallGraph | None = None,
+    stubs: StubRegistry | None = None,
+) -> bool:
+    st = _infer_expr_static_type(
+        expr, cur_types, cur_st, mod, cur_sid, callgraph=callgraph, stubs=stubs
+    )
+    return st is not None and _is_flat_compare_static_type(st)
 
 
 def _elem_eq_search_bigo(
@@ -4286,12 +4470,101 @@ def _infer_stmts_impl(
                             )
                         )
                         return None
-                elif isinstance(stmt.op, ast.BitOr) and lk in ("set", "dict"):
-                    if rhs_sz is None:
+                elif isinstance(stmt.op, ast.BitOr):
+                    if lk in ("int", "bool") and rk in ("int", "bool"):
+                        synth = ast.BinOp(
+                            left=ast.Name(id=nm, ctx=ast.Load()), op=stmt.op, right=stmt.value
+                        )
+                        sizes[nm] = expr_size_bigo(
+                            synth, size_map, var_sizes=sizes, mod=mod, scope_id=fn_sid
+                        )
+                        types[nm] = "int"
+                        static_types[nm] = INT_T
+                    elif (lk == "dict" and rk == "dict") or (
+                        lk == "set" and rk in ("set", "frozenset")
+                    ):
+                        if old_sz is None or rhs_sz is None:
+                            hints.append(
+                                Hint(
+                                    code=ReasonCode.COMPLEXITY_UNPROVEN,
+                                    message=f"Cannot bound `{nm} |= ...` on line {stmt.lineno}.",
+                                    location=SourceLocation.from_node(fn.filename, stmt),
+                                    suggestion="Ensure both `dict`/`set` operands have statically bounded sizes.",
+                                )
+                            )
+                            return None
+                        new_sz = old_sz.add(rhs_sz)
+                        upper = upper.add(new_sz)
+                        sizes[nm] = new_sz
+                        _invalidate_aliases(nm)
+                    else:
+                        hints.append(
+                            Hint(
+                                code=ReasonCode.COMPLEXITY_UNPROVEN,
+                                message=(
+                                    f"Cannot bound `{nm} |= ...` on line {stmt.lineno} "
+                                    f"with operand types `{lk or 'unknown'}` and `{rk or 'unknown'}`."
+                                ),
+                                location=SourceLocation.from_node(fn.filename, stmt),
+                                suggestion="Annotate operands as `int`/`bool` or sized `dict`/`set` containers.",
+                            )
+                        )
                         return None
-                    upper = upper.add(rhs_sz)
-                    sizes[nm] = old_sz.add(rhs_sz) if old_sz is not None else None
-                    _invalidate_aliases(nm)
+                elif isinstance(stmt.op, (ast.Sub, ast.BitAnd, ast.BitXor)):
+                    op_sym = (
+                        "-="
+                        if isinstance(stmt.op, ast.Sub)
+                        else ("&=" if isinstance(stmt.op, ast.BitAnd) else "^=")
+                    )
+                    is_scalar = (
+                        lk in _NUMERIC_KINDS and rk in _NUMERIC_KINDS
+                        if isinstance(stmt.op, ast.Sub)
+                        else lk in ("int", "bool") and rk in ("int", "bool")
+                    )
+                    if is_scalar:
+                        synth = ast.BinOp(
+                            left=ast.Name(id=nm, ctx=ast.Load()), op=stmt.op, right=stmt.value
+                        )
+                        sizes[nm] = expr_size_bigo(
+                            synth, size_map, var_sizes=sizes, mod=mod, scope_id=fn_sid
+                        )
+                        if isinstance(stmt.op, ast.Sub) and (lk == "float" or rk == "float"):
+                            types[nm] = "float"
+                            static_types[nm] = FLOAT_T
+                        else:
+                            types[nm] = "int"
+                            static_types[nm] = INT_T
+                    elif lk == "set" and rk in ("set", "frozenset"):
+                        if old_sz is None or rhs_sz is None:
+                            hints.append(
+                                Hint(
+                                    code=ReasonCode.COMPLEXITY_UNPROVEN,
+                                    message=f"Cannot bound `{nm} {op_sym} ...` on line {stmt.lineno}.",
+                                    location=SourceLocation.from_node(fn.filename, stmt),
+                                    suggestion="Ensure both set operands have statically bounded sizes.",
+                                )
+                            )
+                            return None
+                        upper = upper.add(old_sz.add(rhs_sz))
+                        sizes[nm] = old_sz.add(rhs_sz) if isinstance(stmt.op, ast.BitXor) else old_sz
+                        _invalidate_aliases(nm)
+                    else:
+                        hints.append(
+                            Hint(
+                                code=ReasonCode.COMPLEXITY_UNPROVEN,
+                                message=(
+                                    f"Cannot bound `{nm} {op_sym} ...` on line {stmt.lineno} "
+                                    f"with operand types `{lk or 'unknown'}` and `{rk or 'unknown'}`."
+                                ),
+                                location=SourceLocation.from_node(fn.filename, stmt),
+                                suggestion=(
+                                    "Annotate operands as numeric scalars or sized sets."
+                                    if isinstance(stmt.op, ast.Sub)
+                                    else "Annotate operands as `int`/`bool` or sized sets."
+                                ),
+                            )
+                        )
+                        return None
                 else:
                     synth = ast.BinOp(
                         left=ast.Name(id=nm, ctx=ast.Load()), op=stmt.op, right=stmt.value

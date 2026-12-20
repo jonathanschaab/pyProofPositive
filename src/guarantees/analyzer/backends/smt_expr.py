@@ -1961,6 +1961,10 @@ def encode_binop_vals(
                         acc = acc * a
                     return SymVal(typ=INT_T, val=acc)
                 if -8 <= exp <= -1:
+                    ovf = z3.And(
+                        a != 0,
+                        z3.Or(a >= FLOAT_OVERFLOW_INT, a <= -FLOAT_OVERFLOW_INT),
+                    )
                     if record_checks:
                         ctx.record_obligation(
                             exc_type="ZeroDivisionError",
@@ -1972,6 +1976,16 @@ def encode_binop_vals(
                             branch_path=branch_path,
                             env=env,
                         )
+                        ctx.record_obligation(
+                            exc_type="OverflowError",
+                            reason_code=ReasonCode.OVERFLOW_ERROR,
+                            path_cond=op_path,
+                            trigger_cond=ovf,
+                            location=loc,
+                            message=f"OverflowError: base too large to convert to float in power {exp} on line {loc.line}",
+                            branch_path=branch_path,
+                            env=env,
+                        )
                     denom = a
                     for _ in range((-exp) - 1):
                         denom = denom * a
@@ -1979,7 +1993,10 @@ def encode_binop_vals(
                     if record_checks:
                         ctx.float_obligations.append(
                             FloatObligation(
-                                conjoin(op_path, a != 0),
+                                conjoin(
+                                    conjoin(op_path, a != 0),
+                                    z3.And(a > -FLOAT_OVERFLOW_INT, a < FLOAT_OVERFLOW_INT),
+                                ),
                                 res,
                                 loc,
                                 ast.unparse(node),

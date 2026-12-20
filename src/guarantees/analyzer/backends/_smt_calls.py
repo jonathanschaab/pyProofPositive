@@ -3474,6 +3474,58 @@ def bind_sym_args(
             mat = materialize_empty_dict(sv, expected_t.key, expected_t.val)
             if mat is not None:
                 sv = mat
+        elif isinstance(expected_t, OptionalType):
+            exp_inner = expected_t.inner
+            if isinstance(actual_t, EmptyListType) and isinstance(exp_inner, ListType):
+                mat = materialize_empty_list(sv, exp_inner.elem)
+                if mat is not None:
+                    sv = SymVal(
+                        typ=make_optional(exp_inner),
+                        val=mat.val,
+                        length=mat.length,
+                        is_none=z3.BoolVal(False),
+                        alias_origins=mat.alias_origins,
+                    )
+            elif (
+                isinstance(actual_t, OptionalType)
+                and isinstance(actual_t.inner, EmptyListType)
+                and isinstance(exp_inner, ListType)
+            ):
+                mat = materialize_empty_list(unwrap_opt(sv), exp_inner.elem)
+                if mat is not None:
+                    sv = SymVal(
+                        typ=make_optional(exp_inner),
+                        val=mat.val,
+                        length=mat.length,
+                        is_none=sv.is_none,
+                        alias_origins=mat.alias_origins,
+                    )
+            elif isinstance(actual_t, EmptyDictType) and isinstance(exp_inner, DictType):
+                mat = materialize_empty_dict(sv, exp_inner.key, exp_inner.val)
+                if mat is not None:
+                    sv = SymVal(
+                        typ=make_optional(exp_inner),
+                        val=mat.val,
+                        has_key=mat.has_key,
+                        length=mat.length,
+                        is_none=z3.BoolVal(False),
+                        alias_origins=mat.alias_origins,
+                    )
+            elif (
+                isinstance(actual_t, OptionalType)
+                and isinstance(actual_t.inner, EmptyDictType)
+                and isinstance(exp_inner, DictType)
+            ):
+                mat = materialize_empty_dict(unwrap_opt(sv), exp_inner.key, exp_inner.val)
+                if mat is not None:
+                    sv = SymVal(
+                        typ=make_optional(exp_inner),
+                        val=mat.val,
+                        has_key=mat.has_key,
+                        length=mat.length,
+                        is_none=sv.is_none,
+                        alias_origins=mat.alias_origins,
+                    )
         typed_bound[pname] = sv
 
     return (typed_bound, arg_node_map, cur_path)
@@ -3959,6 +4011,8 @@ def encode_quantifier(
     saved_uf_axioms = set(ctx.emitted_uf_axioms)
     saved_obs = len(ctx.obligations)
     saved_fps = len(ctx.float_obligations)
+    saved_may_raise = len(ctx.may_raise_flags)
+    saved_abs = len(ctx.abstract_sources)
     prev_se = ctx.allow_side_effects
     ctx.in_quantifier += 1
     ctx.allow_side_effects = False
@@ -3968,6 +4022,8 @@ def encode_quantifier(
         ctx.emitted_uf_axioms = set(saved_uf_axioms)
         del ctx.obligations[saved_obs:]
         del ctx.float_obligations[saved_fps:]
+        del ctx.may_raise_flags[saved_may_raise:]
+        del ctx.abstract_sources[saved_abs:]
 
     try:
         for filt in comp.ifs:

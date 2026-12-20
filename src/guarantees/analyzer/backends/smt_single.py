@@ -57,6 +57,7 @@ from guarantees.analyzer.backends.smt_expr import (
 )
 from guarantees.analyzer.exceptions_hierarchy import exception_is_covered
 from guarantees.analyzer.ir import (
+    INT_T,
     NONE_T,
     AssertInstr,
     AssignInstr,
@@ -3764,6 +3765,8 @@ class _SymRunner:
                         self.hints.append(ah)
                         return _PathState(cur_pc, work_env, st.branch_path, status="unsupported")
                     ct = flatten_optional_type(cur.typ)
+                    if isinstance(ct, (ListType, EmptyListType)) and isinstance(idx_sv.typ, BoolType):
+                        idx_sv = SymVal(typ=INT_T, val=z3.If(idx_sv.val, z3.IntVal(1), z3.IntVal(0)))
                     if isinstance(ct, (StrType, TupleType, IntType, FloatType, BoolType, NoneType)):
                         self.ctx.record_obligation(
                             exc_type="TypeError",
@@ -4101,6 +4104,9 @@ class _SymRunner:
             was_optional = True
         else:
             cur_inner = cur
+
+        if isinstance(ct, (ListType, EmptyListType)) and isinstance(idx_sv.typ, BoolType):
+            idx_sv = SymVal(typ=INT_T, val=z3.If(idx_sv.val, z3.IntVal(1), z3.IntVal(0)))
 
         if isinstance(ct, (StrType, TupleType, IntType, FloatType, BoolType)):
             self.ctx.record_obligation(

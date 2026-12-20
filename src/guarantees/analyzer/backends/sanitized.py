@@ -1352,7 +1352,11 @@ def _run_san_cfg(
 
         if ref.canonical in _NON_STRING_INSPECTORS:
             return _SanVal(_SanState.CLEAN)
-        if ref.canonical == "builtins.str":
+        if ref.canonical == "builtins.str" and (
+            len(call.args) <= 1
+            and not call.keywords
+            and not any(isinstance(a, ast.Starred) for a in call.args)
+        ):
             return _SanVal(combined, is_text=True)
         if ref.canonical in ("str.join", "builtins.str.join"):
             return _SanVal(combined, is_text=True)

@@ -2446,6 +2446,13 @@ class _SSABuilder:
                 phi_v = self._fresh_var(vname, pre_env[vname].typ)
                 hdr_env[vname] = phi_v
                 phi_placeholders[vname] = phi_v
+        if is_for:
+            for ne in collect_walrus_targets(stmt.iter):
+                vname = ne.target.id
+                if vname in mod_vars and vname not in phi_placeholders:
+                    phi_v = self._fresh_var(vname, self._infer_expr_type(ne.value, hdr_env))
+                    hdr_env[vname] = phi_v
+                    phi_placeholders[vname] = phi_v
 
         head_expr = stmt.test if isinstance(stmt, ast.While) else stmt.iter
         if isinstance(stmt, ast.While):
@@ -2532,7 +2539,7 @@ class _SSABuilder:
             phis: list[IRInstr] = []
             for vname, phi_v in phi_placeholders.items():
                 incoming = [
-                    (pre_bb.id, pre_env[vname]),
+                    *((pre_bb.id, pre_env[vname]) for _ in (0,) if vname in pre_env),
                     *((bid, benv.get(vname, phi_v)) for bid, benv in back_edges),
                 ]
                 phis.append(
@@ -2549,7 +2556,7 @@ class _SSABuilder:
             remap = {
                 phi_v: pre_env[vname]
                 for vname, phi_v in phi_placeholders.items()
-                if phi_v not in for_iter_phi_walrus
+                if phi_v not in for_iter_phi_walrus and vname in pre_env
             }
             if remap:
                 for bid in (hdr_bb.id, *body_ids):
