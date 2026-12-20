@@ -26,6 +26,7 @@ from guarantees.analyzer.backends.smt_expr import (
     FloatObligation,
     SafetyObligation,
     SymVal,
+    _param_container_kinds_of_symval,
     canon_dict_key,
     check_mutation_aliasing,
     collect_symval_origins,
@@ -106,7 +107,11 @@ from guarantees.analyzer.ir import (
     parse_type_annotation,
     strict_types_compatible,
 )
-from guarantees.analyzer.lowering import lower_to_ssa
+from guarantees.analyzer.lowering import (
+    MUTATING_CONTAINER_METHODS,
+    is_unbound_container_call,
+    lower_to_ssa,
+)
 from guarantees.analyzer.parser import ParsedFunction, ParsedGuarantee, ParsedModule
 from guarantees.analyzer.results import (
     CheckResult,
@@ -2245,6 +2250,172 @@ def check_no_nan_or_inf(
 # ---------------------------------------------------------------------------
 
 
+_READ_ONLY_BUILTINS = frozenset(
+    {
+        "builtins.len",
+        "builtins.sum",
+        "builtins.min",
+        "builtins.max",
+        "builtins.all",
+        "builtins.any",
+        "builtins.abs",
+        "builtins.bool",
+        "builtins.int",
+        "builtins.float",
+        "builtins.str",
+        "builtins.bytes",
+        "builtins.list",
+        "builtins.dict",
+        "builtins.tuple",
+        "builtins.set",
+        "builtins.frozenset",
+        "builtins.sorted",
+        "builtins.reversed",
+        "builtins.enumerate",
+        "builtins.zip",
+        "builtins.range",
+        "builtins.isinstance",
+        "builtins.type",
+        "builtins.repr",
+        "builtins.id",
+        "builtins.hash",
+    }
+)
+
+
+def _root_expr_name(expr: ast.expr) -> str | None:
+    cur: ast.expr = expr
+    while isinstance(cur, (ast.Subscript, ast.Attribute)):
+        cur = cur.value
+    return cur.id if isinstance(cur, ast.Name) else None
+
+
+def _collect_mutated_target_roots(target: ast.expr, out: set[str]) -> None:
+    if isinstance(target, (ast.Subscript, ast.Attribute)):
+        root = _root_expr_name(target)
+        if root is not None:
+            out.add(root)
+    elif isinstance(target, (ast.Tuple, ast.List)):
+        for elt in target.elts:
+            _collect_mutated_target_roots(elt, out)
+    elif isinstance(target, ast.Starred):
+        _collect_mutated_target_roots(target.value, out)
+
+
+def _callee_mutated_params(
+    callee: ParsedFunction,
+    callee_mod: ParsedModule,
+    param_names: frozenset[str],
+    stubs: StubRegistry,
+) -> set[str]:
+    """Return parameters in ``param_names`` that may be mutated inside ``callee.node.body``."""
+    mutated: set[str] = set()
+    alias_edges: dict[str, set[str]] = {}
+    scope_id = id(callee.node)
+
+    def _link_alias(dst: str, src: str) -> None:
+        if dst == src:
+            return
+        alias_edges.setdefault(dst, set()).add(src)
+        alias_edges.setdefault(src, set()).add(dst)
+
+    stack: list[ast.AST] = list(callee.node.body)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            stack.extend(node.decorator_list)
+            stack.extend(node.args.defaults)
+            stack.extend(d for d in node.args.kw_defaults if d is not None)
+            continue
+        if isinstance(node, ast.ClassDef):
+            stack.extend(node.decorator_list)
+            stack.extend(node.bases)
+            stack.extend(node.keywords)
+            continue
+        if isinstance(node, ast.Lambda):
+            stack.extend(node.args.defaults)
+            stack.extend(d for d in node.args.kw_defaults if d is not None)
+            continue
+        if isinstance(node, ast.Assign):
+            rhs_root = (
+                _root_expr_name(node.value)
+                if isinstance(node.value, (ast.Name, ast.Subscript, ast.Attribute))
+                else None
+            )
+            for tgt in node.targets:
+                _collect_mutated_target_roots(tgt, mutated)
+                if isinstance(tgt, ast.Name) and rhs_root is not None:
+                    _link_alias(tgt.id, rhs_root)
+        elif isinstance(node, ast.AugAssign):
+            _collect_mutated_target_roots(node.target, mutated)
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            _collect_mutated_target_roots(node.target, mutated)
+            if isinstance(node.target, ast.Name):
+                rhs_root = _root_expr_name(node.value)
+                if rhs_root is not None:
+                    _link_alias(node.target.id, rhs_root)
+        elif isinstance(node, ast.NamedExpr):
+            rhs_root = _root_expr_name(node.value)
+            if rhs_root is not None:
+                _link_alias(node.target.id, rhs_root)
+        elif isinstance(node, (ast.For, ast.AsyncFor)):
+            _collect_mutated_target_roots(node.target, mutated)
+        elif isinstance(node, ast.Delete):
+            for tgt in node.targets:
+                _collect_mutated_target_roots(tgt, mutated)
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                if item.optional_vars is not None:
+                    _collect_mutated_target_roots(item.optional_vars, mutated)
+                    if isinstance(item.optional_vars, ast.Name):
+                        ctx_root = _root_expr_name(item.context_expr)
+                        if ctx_root is not None:
+                            _link_alias(item.optional_vars.id, ctx_root)
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Attribute) and node.func.attr in MUTATING_CONTAINER_METHODS:
+                if is_unbound_container_call(node, callee_mod, scope_id):
+                    if node.args:
+                        r = _root_expr_name(node.args[0])
+                        if r is not None:
+                            mutated.add(r)
+                else:
+                    r = _root_expr_name(node.func.value)
+                    if r is not None:
+                        mutated.add(r)
+            elif not isinstance(node.func, ast.Attribute):
+                is_ro = False
+                if callee_mod.scope is not None:
+                    ref = callee_mod.scope.resolve_call(node.func, scope_id)
+                    if ref.canonical in _READ_ONLY_BUILTINS:
+                        is_ro = True
+                    elif ref.canonical is not None:
+                        stub = stubs.lookup(ref.canonical)
+                        if stub is not None and (
+                            stub.has(GuaranteeKind.PURE) or stub.has(GuaranteeKind.READ_ONLY)
+                        ):
+                            is_ro = True
+                if not is_ro:
+                    for arg in node.args:
+                        r = _root_expr_name(arg.value if isinstance(arg, ast.Starred) else arg)
+                        if r is not None:
+                            mutated.add(r)
+                    for kw in node.keywords:
+                        r = _root_expr_name(kw.value)
+                        if r is not None:
+                            mutated.add(r)
+        stack.extend(ast.iter_child_nodes(node))
+
+    if mutated and alias_edges:
+        work = list(mutated)
+        while work:
+            cur = work.pop()
+            for nbr in alias_edges.get(cur, ()):
+                if nbr not in mutated:
+                    mutated.add(nbr)
+                    work.append(nbr)
+    return mutated & param_names
+
+
 class _SymRunner:
     def __init__(
         self,
@@ -2360,8 +2531,33 @@ class _SymRunner:
             return None
 
         callee_cfg = _lookup_cfg(callee, callee_mod, self.cfgs)
-        # Check for two callee parameters receiving aliased mutable containers.
+        # Check for two callee parameters receiving aliased mutable containers when either is mutated.
         mut_params = [p for p, sv in bound.items() if is_mutable_container_type(sv.typ)]
+        if len(mut_params) >= 2:
+            mutated_params = _callee_mutated_params(
+                callee, callee_mod, frozenset(mut_params), self.stubs
+            )
+            if mutated_params:
+                for i, p1 in enumerate(mut_params):
+                    o1 = collect_symval_origins(bound[p1])
+                    k1 = _param_container_kinds_of_symval(bound[p1])
+                    for p2 in mut_params[i + 1 :]:
+                        if p1 not in mutated_params and p2 not in mutated_params:
+                            continue
+                        o2 = collect_symval_origins(bound[p2])
+                        k2 = _param_container_kinds_of_symval(bound[p2])
+                        if (o1 and o2 and (o1 & o2)) or (k1 and k2 and (k1 & k2)):
+                            self.ctx.add_unsupported(
+                                ReasonCode.ALIASING_UNSUPPORTED,
+                                (
+                                    f"Calling `{callee.qualname}` with potentially aliased mutable "
+                                    f"parameters `{p1}` and `{p2}` while mutating container state "
+                                    "is not supported in SMT."
+                                ),
+                                call_node,
+                                "Pass disjoint container copies when calling a mutating helper.",
+                            )
+                            return None
 
         prev_caller = self.ctx.caller
         prev_mod = self.ctx.module

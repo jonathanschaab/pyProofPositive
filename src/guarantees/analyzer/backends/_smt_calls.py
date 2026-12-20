@@ -3333,8 +3333,12 @@ def bind_sym_args(
             continue
         actual_t = flatten_optional_type(sv.typ)
         # Allow narrowing `Optional[T]` -> `T` while emitting a NONE_DEREFERENCE obligation.
-        if isinstance(actual_t, OptionalType) and not isinstance(expected_t, OptionalType):
-            inner_compat = strict_types_compatible(actual_t.inner, expected_t)
+        actual_is_opt = isinstance(actual_t, OptionalType)
+        expected_is_opt = isinstance(expected_t, OptionalType)
+        actual_inner = actual_t.inner if actual_is_opt else actual_t
+        target_inner = expected_t.inner if expected_is_opt else expected_t
+        if actual_is_opt and not expected_is_opt:
+            inner_compat = strict_types_compatible(actual_inner, expected_t)
             if inner_compat is True:
                 if record_checks:
                     _record_type_error(
@@ -3352,6 +3356,78 @@ def bind_sym_args(
                 continue
         compat = strict_types_compatible(actual_t, expected_t)
         if compat is False:
+            # Support Python numeric widening (bool -> int -> float) while preserving optionality.
+            widening = (
+                (isinstance(actual_inner, BoolType) and isinstance(target_inner, IntType))
+                or (isinstance(actual_inner, BoolType) and isinstance(target_inner, FloatType))
+                or (isinstance(actual_inner, IntType) and isinstance(target_inner, FloatType))
+            )
+            if widening:
+                inner_sv = unwrap_opt(sv) if actual_is_opt else sv
+                conv_path = cur_path
+                if actual_is_opt and not expected_is_opt:
+                    if record_checks:
+                        _record_type_error(
+                            ctx,
+                            cur_path,
+                            loc,
+                            f"TypeError: argument `{pname}` to `{fn.qualname}` may be None",
+                            branch_path,
+                            env,
+                            reason_code=ReasonCode.NONE_DEREFERENCE,
+                            trigger=sv.is_none,
+                        )
+                    cur_path = conjoin(cur_path, z3.Not(sv.is_none))
+                    conv_path = cur_path
+                elif actual_is_opt:
+                    conv_path = conjoin(cur_path, z3.Not(sv.is_none))
+                arg_node = arg_node_map.get(pname, call_node)
+                widened_sv: SymVal | None = None
+                if isinstance(actual_inner, BoolType) and isinstance(target_inner, IntType):
+                    widened_sv = SymVal(
+                        typ=INT_T,
+                        val=z3.If(inner_sv.val, z3.IntVal(1), z3.IntVal(0)),
+                    )
+                elif isinstance(actual_inner, BoolType) and isinstance(target_inner, FloatType):
+                    widened_sv = SymVal(
+                        typ=FLOAT_T,
+                        val=z3.If(
+                            inner_sv.val,
+                            z3.FPVal(1.0, fp64_sort()),
+                            z3.FPVal(0.0, fp64_sort()),
+                        ),
+                    )
+                elif isinstance(actual_inner, IntType) and isinstance(target_inner, FloatType):
+                    fp_val = as_fp(
+                        inner_sv,
+                        ctx,
+                        conv_path,
+                        arg_node,
+                        branch_path,
+                        record_checks,
+                        env=env,
+                    )
+                    if fp_val is not None:
+                        widened_sv = SymVal(typ=FLOAT_T, val=fp_val)
+                if widened_sv is not None:
+                    if expected_is_opt:
+                        typed_bound[pname] = SymVal(
+                            typ=make_optional(widened_sv.typ),
+                            val=widened_sv.val,
+                            is_none=sv.is_none if actual_is_opt else z3.BoolVal(False),
+                        )
+                    else:
+                        typed_bound[pname] = widened_sv
+                    continue
+            if arity_mismatch is ArityMismatchPolicy.UNSUPPORTED:
+                ctx.add_unsupported(
+                    ReasonCode.UNSUPPORTED_CONSTRUCT,
+                    f"Call `{ast.unparse(call_node)}` argument `{pname}` does not match the "
+                    f"declared stub signature of `{fn.qualname}`.",
+                    call_node,
+                    f"Extend the `{fn.qualname}` stub signature to cover this argument type.",
+                )
+                return None
             if record_checks:
                 _record_type_error(
                     ctx,

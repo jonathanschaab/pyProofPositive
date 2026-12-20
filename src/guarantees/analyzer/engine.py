@@ -196,28 +196,9 @@ _CALLEE_CONTRACT_DEPS: Mapping[GuaranteeKind, frozenset[GuaranteeKind]] = {
             GuaranteeKind.READ_ONLY,
         }
     ),
-    GuaranteeKind.PURE: frozenset(
-        {
-            GuaranteeKind.PURE,
-            GuaranteeKind.READ_ONLY,
-            GuaranteeKind.NO_IO,
-            GuaranteeKind.DETERMINISTIC,
-        }
-    ),
-    GuaranteeKind.READ_ONLY: frozenset(
-        {
-            GuaranteeKind.PURE,
-            GuaranteeKind.READ_ONLY,
-            GuaranteeKind.NO_IO,
-        }
-    ),
-    GuaranteeKind.NO_IO: frozenset(
-        {
-            GuaranteeKind.PURE,
-            GuaranteeKind.READ_ONLY,
-            GuaranteeKind.NO_IO,
-        }
-    ),
+    GuaranteeKind.PURE: frozenset({GuaranteeKind.PURE}),
+    GuaranteeKind.READ_ONLY: frozenset({GuaranteeKind.READ_ONLY}),
+    GuaranteeKind.NO_IO: frozenset({GuaranteeKind.NO_IO}),
     GuaranteeKind.NON_BLOCKING: frozenset(
         {
             GuaranteeKind.NON_BLOCKING,
@@ -225,13 +206,7 @@ _CALLEE_CONTRACT_DEPS: Mapping[GuaranteeKind, frozenset[GuaranteeKind]] = {
             GuaranteeKind.REQUIRES,
         }
     ),
-    GuaranteeKind.DETERMINISTIC: frozenset(
-        {
-            GuaranteeKind.PURE,
-            GuaranteeKind.DETERMINISTIC,
-            GuaranteeKind.NO_IO,
-        }
-    ),
+    GuaranteeKind.DETERMINISTIC: frozenset({GuaranteeKind.DETERMINISTIC}),
     GuaranteeKind.THREAD_SAFE: frozenset(
         {
             GuaranteeKind.THREAD_SAFE,
@@ -882,9 +857,17 @@ def _plan_analysis_targets(
         inc_rt = caller_kind is GuaranteeKind.ROUNDTRIP
         callees = _get_relied(caller_key, inc_rt=inc_rt)
         dep_kinds = _relied_upon_callee_kinds(caller_kind, conservative_smt=True)
+        rt_inv_keys: frozenset[str] = frozenset()
+        if inc_rt:
+            caller_fn, caller_mod = callgraph.functions[caller_key]
+            rt_inv_keys = frozenset(
+                k
+                for k in _resolve_roundtrip_inverse_keys(caller_fn, caller_mod, callgraph)
+                if k in callgraph.functions
+            )
         for callee_key in callees:
             callee_fn, _ = callgraph.functions[callee_key]
-            if callee_fn.has_guarantees or callee_fn.diagnostics:
+            if callee_fn.has_guarantees or callee_fn.diagnostics or callee_key in rt_inv_keys:
                 gatekeeper_check_keys.add(callee_key)
                 if callee_key not in expanded_gk_keys:
                     # Expand transitively across relied-upon callees, even through
@@ -1189,12 +1172,12 @@ def _analyze_modules(
 
     for mod in valid_modules:
         for fn in mod.functions:
-            if not fn.has_guarantees and not fn.diagnostics:
-                continue
             key = callgraph.key_for_function(fn)
+            needs_gk_only = key in plan.gatekeeper_check_keys
+            if not fn.has_guarantees and not fn.diagnostics and not needs_gk_only:
+                continue
             fn_is_requested = key in plan.requested_keys
             needed = plan.needed_kinds.get(key, frozenset())
-            needs_gk_only = key in plan.gatekeeper_check_keys
             if not fn_is_requested and not needed and not needs_gk_only:
                 continue
 
@@ -1321,14 +1304,58 @@ def _analyze_modules(
             fn_cfg = cfgs[key]
 
             # Stage 2: Verifiable Subset Gatekeeper
-            gate = check_verifiable_subset(
-                fn,
-                mod,
-                stubs,
-                workspace_funcs,
-                workspace_modules=workspace_modules,
-                infer_private_helpers=cfg.infer_private_helpers,
-            )
+            if fn.has_guarantees:
+                gate = check_verifiable_subset(
+                    fn,
+                    mod,
+                    stubs,
+                    workspace_funcs,
+                    workspace_modules=workspace_modules,
+                    infer_private_helpers=cfg.infer_private_helpers,
+                )
+            else:
+                from guarantees.analyzer.gatekeeper import GatekeeperResult, _check_fn_recursive
+
+                if mod.scope is None:
+                    gate = GatekeeperResult(
+                        accepted=False,
+                        hints=(
+                            Hint(
+                                code=ReasonCode.SYNTAX_ERROR,
+                                message=f"Missing scope table for module `{mod.module_name}`.",
+                                location=fn.location,
+                                suggestion="Fix module parse errors before analyzing.",
+                            ),
+                        ),
+                    )
+                else:
+                    gk_hints: list[Hint] = []
+                    gk_missing: list[str] = []
+                    _check_fn_recursive(
+                        fn=fn,
+                        module=mod,
+                        scope=mod.scope,
+                        stubs=stubs,
+                        workspace_funcs=workspace_funcs,
+                        workspace_modules=workspace_modules,
+                        infer_private_helpers=cfg.infer_private_helpers,
+                        is_root=False,
+                        visited=set(),
+                        hints=gk_hints,
+                        missing_callees=gk_missing,
+                    )
+                    deduped_hints: list[Hint] = []
+                    seen_h: set[tuple[ReasonCode, str, int, int, str]] = set()
+                    for h in gk_hints:
+                        hk = (h.code, h.location.file, h.location.line, h.location.col, h.message)
+                        if hk not in seen_h:
+                            seen_h.add(hk)
+                            deduped_hints.append(h)
+                    gate = GatekeeperResult(
+                        accepted=len(deduped_hints) == 0,
+                        hints=tuple(deduped_hints),
+                        missing_callees=tuple(dict.fromkeys(gk_missing)),
+                    )
 
             all_shape_ok, allowlisted_shape_labels = (False, set())
             if not gate.accepted and any(g.kind in _SHAPE_KINDS for g in verifiable_specs):

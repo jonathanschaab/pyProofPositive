@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import ast
-from collections.abc import Mapping, Sequence, Set as AbstractSet
+from collections.abc import Callable, Mapping, Sequence, Set as AbstractSet
 from dataclasses import dataclass
 from fractions import Fraction
 from typing import Any
@@ -23,6 +23,7 @@ from guarantees.analyzer.backends.smt_single import _PathState
 from guarantees.analyzer.backends.termination import (
     bind_call_arg_exprs,
     bind_call_args_smt,
+    build_alias_map,
     build_param_pre,
     check_loop_type_stability,
     check_single_decreases,
@@ -35,6 +36,7 @@ from guarantees.analyzer.backends.termination import (
     is_unbound_container_call,
     load_names,
     lookup_cfg,
+    make_callee_mutates_fn,
     make_encode_context,
     root_name,
     run_loop_body_checked,
@@ -82,7 +84,7 @@ from guarantees.analyzer.ir import (
     annotation_scope_id,
     parse_type_annotation,
 )
-from guarantees.analyzer.lowering import collect_modified_vars
+from guarantees.analyzer.lowering import MUTATING_CONTAINER_METHODS, collect_modified_vars
 from guarantees.analyzer.parser import ParsedFunction, ParsedGuarantee, ParsedModule
 from guarantees.analyzer.results import (
     CheckResult,
@@ -3362,6 +3364,73 @@ def _substitute_stub_bound(
 # ---------------------------------------------------------------------------
 
 
+def _alias_peers(
+    name: str,
+    alias_map: Mapping[str, AbstractSet[str]],
+    *,
+    include_self: bool = True,
+) -> set[str]:
+    """Return variables transitively sharing an alias origin with ``name``."""
+    origins = alias_map.get(name)
+    if not origins:
+        return {name} if include_self else set()
+    peers: set[str] = {name} if include_self else set()
+    dirty: set[str] = set(origins) | {name}
+    changed = True
+    while changed:
+        changed = False
+        for var, var_origins in alias_map.items():
+            if var != name and var not in peers and (var_origins & dirty):
+                peers.add(var)
+                dirty.update(var_origins)
+                dirty.add(var)
+                changed = True
+    return peers
+
+
+def _is_known_container_mut_call(
+    expr: ast.Call,
+    mod: ParsedModule,
+    scope_id: int,
+    var_types: Mapping[str, str],
+) -> bool:
+    """Return True when ``expr`` is a builtin mutating method on a known mutable container."""
+    if not isinstance(expr.func, ast.Attribute) or expr.func.attr not in MUTATING_CONTAINER_METHODS:
+        return False
+    if is_unbound_container_call(expr, mod, scope_id):
+        return True
+    return (
+        isinstance(expr.func.value, ast.Name)
+        and var_types.get(expr.func.value.id) in ("list", "dict", "set", "bytearray")
+    )
+
+
+def _callee_mutated_arg_roots(
+    call: ast.Call,
+    callee_mut: Callable[[ast.Call], frozenset[int] | None],
+) -> list[str]:
+    """Return root variable names of arguments that ``call`` may mutate per ``callee_mut``."""
+    mut_idxs = callee_mut(call)
+    roots: list[str] = []
+    if mut_idxs is None:
+        for arg in call.args:
+            r = root_name(arg.value if isinstance(arg, ast.Starred) else arg)
+            if r is not None:
+                roots.append(r)
+        for kw in call.keywords:
+            r = root_name(kw.value)
+            if r is not None:
+                roots.append(r)
+    else:
+        for idx in mut_idxs:
+            if 0 <= idx < len(call.args):
+                arg = call.args[idx]
+                r = root_name(arg.value if isinstance(arg, ast.Starred) else arg)
+                if r is not None:
+                    roots.append(r)
+    return roots
+
+
 def _apply_loop_growth(
     body: Sequence[ast.stmt],
     iter_upper: BigO,
@@ -3371,6 +3440,7 @@ def _apply_loop_growth(
     mod: ParsedModule,
     scope_id: int,
     *,
+    fn: ParsedFunction | None = None,
     base_static_types: Mapping[str, StaticType] | None = None,
     outer_target_sizes: Mapping[str, BigO | None] | None = None,
     callgraph: CallGraph | None = None,
@@ -3385,7 +3455,21 @@ def _apply_loop_growth(
     """
     grown_sizes = dict(base_sizes)
     grown_types = dict(base_types)
-    mod_vars = collect_modified_vars(body)
+    alias_map: dict[str, set[str]] = (
+        build_alias_map({}, fn.node.body, include_syntactic=True) if fn is not None else {}
+    )
+    callee_mut = (
+        make_callee_mutates_fn(fn, mod, callgraph, stubs)
+        if (fn is not None and callgraph is not None and stubs is not None)
+        else None
+    )
+    mod_vars = collect_modified_vars(
+        body,
+        alias_map=alias_map,
+        callee_mutates_arg=callee_mut,
+        mod=mod,
+        scope_id=scope_id,
+    )
     handled_seq: set[str] = set()
     exponential_vars: set[str] = set()
     reassigned_vars: set[str] = set()
@@ -3443,31 +3527,40 @@ def _apply_loop_growth(
             else:
                 _walk_expr(expr.elt, comp_mult, inner_inv)
             return
-        if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute):
-            attr = expr.func.attr
-            unbound = is_unbound_container_call(expr, mod, scope_id)
-            recv = (expr.args[0] if expr.args else None) if unbound else expr.func.value
-            args = expr.args[1:] if unbound else expr.args
-            rn = root_name(recv) if recv is not None else None
-            if rn is not None:
-                if attr in ("append", "insert", "add", "setdefault"):
-                    _record_growth(rn, BigO.constant(), mult)
-                    handled_seq.add(rn)
-                elif attr in ("extend", "update", "symmetric_difference_update"):
-                    if any(rn in load_names(a) for a in args):
-                        exponential_vars.add(rn)
-                    elif args:
-                        total_csz: BigO | None = BigO.constant()
-                        for a in args:
-                            csz = iter_size_bigo(
-                                a, size_map, var_sizes=cur_inv, mod=mod, scope_id=scope_id
-                            )
-                            if csz is None:
-                                total_csz = None
-                                break
-                            total_csz = total_csz.add(csz)
-                        _record_growth(rn, total_csz, mult)
-                    handled_seq.add(rn)
+        if isinstance(expr, ast.Call):
+            if isinstance(expr.func, ast.Attribute):
+                attr = expr.func.attr
+                unbound = is_unbound_container_call(expr, mod, scope_id)
+                recv = (expr.args[0] if expr.args else None) if unbound else expr.func.value
+                args = expr.args[1:] if unbound else expr.args
+                rn = root_name(recv) if recv is not None else None
+                if rn is not None:
+                    aliases = _alias_peers(rn, alias_map, include_self=True)
+                    if attr in ("append", "insert", "add", "setdefault"):
+                        for al in aliases:
+                            _record_growth(al, BigO.constant(), mult)
+                            handled_seq.add(al)
+                    elif attr in ("extend", "update", "symmetric_difference_update"):
+                        if any(load_names(a) & aliases for a in args):
+                            exponential_vars.update(aliases)
+                        elif args:
+                            total_csz: BigO | None = BigO.constant()
+                            for a in args:
+                                csz = iter_size_bigo(
+                                    a, size_map, var_sizes=cur_inv, mod=mod, scope_id=scope_id
+                                )
+                                if csz is None:
+                                    total_csz = None
+                                    break
+                                total_csz = total_csz.add(csz)
+                            for al in aliases:
+                                _record_growth(al, total_csz, mult)
+                        handled_seq.update(aliases)
+            if callee_mut is not None and not _is_known_container_mut_call(
+                expr, mod, scope_id, grown_types
+            ):
+                for an in _callee_mutated_arg_roots(expr, callee_mut):
+                    exponential_vars.update(_alias_peers(an, alias_map, include_self=True))
         for ch in ast.iter_child_nodes(expr):
             _walk_expr(ch, mult, cur_inv)
 
@@ -3486,7 +3579,13 @@ def _apply_loop_growth(
                 )
                 nested_mult = _mul_bigo(mult, inner_iters)
                 inner_inv = dict(cur_inv)
-                inner_mod = collect_modified_vars(stmt.body)
+                inner_mod = collect_modified_vars(
+                    stmt.body,
+                    alias_map=alias_map,
+                    callee_mutates_arg=callee_mut,
+                    mod=mod,
+                    scope_id=scope_id,
+                )
                 is_rng = _is_range_call(stmt.iter, mod, scope_id)
                 for tnm, _ in collect_target_names(stmt.target):
                     if is_rng and isinstance(stmt.target, ast.Name) and tnm not in inner_mod:
@@ -3636,9 +3735,9 @@ def _apply_loop_growth(
 
     for nm in reassigned_vars:
         if nm in handled_seq:
-            exponential_vars.add(nm)
+            exponential_vars.update(_alias_peers(nm, alias_map, include_self=True))
 
-    for nm in mod_vars:
+    for nm in mod_vars | exponential_vars:
         if nm in exponential_vars:
             grown_sizes[nm] = None
         elif nm in chunk_add:
@@ -3772,11 +3871,29 @@ def _infer_stmts_impl(
     pre: Any,
 ) -> _StmtFlowResult | None:
     fn_sid = id(fn.node)
+    alias_map = build_alias_map({}, fn.node.body, include_syntactic=True)
+    callee_mut = make_callee_mutates_fn(fn, mod, callgraph, stubs)
     upper = BigO.constant()
     lower = BigO.constant()
     sizes = dict(cur_sizes)
     types = dict(cur_types)
     static_types = dict(cur_static_types)
+
+    def _invalidate_aliases(rn: str) -> None:
+        for al in _alias_peers(rn, alias_map, include_self=False):
+            sizes[al] = None
+
+    def _apply_mutations(e: ast.expr) -> None:
+        _update_expr_mutation_sizes(
+            e,
+            sizes,
+            size_map,
+            mod,
+            fn_sid,
+            alias_map=alias_map,
+            callee_mut=callee_mut,
+            var_types=types,
+        )
 
     def _ec(e: ast.AST) -> CostBound | None:
         return infer_expr_complexity(
@@ -3906,6 +4023,7 @@ def _infer_stmts_impl(
                     sizes[rn] = cur_s.add(rsz) if (cur_s is not None and rsz is not None) else None
                 elif cur_s is not None:
                     sizes[rn] = cur_s.add(BigO.constant())
+                _invalidate_aliases(rn)
             return
         for nm, _ in collect_target_names(tgt):
             sizes[nm] = None
@@ -3968,7 +4086,7 @@ def _infer_stmts_impl(
             if cb is None:
                 return None
             upper, lower = upper.add(cb.upper), lower.add(cb.lower)
-            _update_expr_mutation_sizes(stmt.value, sizes, size_map, mod, fn_sid)
+            _apply_mutations(stmt.value)
         elif isinstance(stmt, ast.Assign):
             cb = _ec(stmt.value)
             if cb is None:
@@ -3979,7 +4097,11 @@ def _infer_stmts_impl(
                 if tc is None:
                     return None
                 upper, lower = upper.add(tc.upper), lower.add(tc.lower)
+            _apply_mutations(stmt.value)
             for tgt in stmt.targets:
+                if isinstance(tgt, ast.Subscript):
+                    _apply_mutations(tgt.value)
+                    _apply_mutations(tgt.slice)
                 _update_assign_target(tgt, stmt.value)
         elif isinstance(stmt, ast.AnnAssign):
             tc = _target_cost(stmt.target, stmt.value)
@@ -3991,6 +4113,10 @@ def _infer_stmts_impl(
                 if cb is None:
                     return None
                 upper, lower = upper.add(cb.upper), lower.add(cb.lower)
+                _apply_mutations(stmt.value)
+                if isinstance(stmt.target, ast.Subscript):
+                    _apply_mutations(stmt.target.value)
+                    _apply_mutations(stmt.target.slice)
                 _update_assign_target(stmt.target, stmt.value)
             if isinstance(stmt.target, ast.Name):
                 ann_st = parse_type_annotation(stmt.annotation, scope=mod.scope, scope_id=fn_sid)
@@ -4006,6 +4132,10 @@ def _infer_stmts_impl(
                 return None
             upper = upper.add(tc.upper).add(cb.upper)
             lower = lower.add(tc.lower).add(cb.lower)
+            _apply_mutations(stmt.value)
+            if isinstance(stmt.target, ast.Subscript):
+                _apply_mutations(stmt.target.value)
+                _apply_mutations(stmt.target.slice)
             if isinstance(stmt.target, ast.Name):
                 nm = stmt.target.id
                 lk = types.get(nm)
@@ -4064,6 +4194,7 @@ def _infer_stmts_impl(
                             return None
                         upper = upper.add(rhs_iter_sz)
                         sizes[nm] = old_sz.add(rhs_iter_sz) if old_sz is not None else None
+                        _invalidate_aliases(nm)
                     else:
                         hints.append(
                             Hint(
@@ -4126,6 +4257,7 @@ def _infer_stmts_impl(
                         return None
                     upper = upper.add(rhs_sz)
                     sizes[nm] = old_sz.add(rhs_sz) if old_sz is not None else None
+                    _invalidate_aliases(nm)
                 else:
                     synth = ast.BinOp(
                         left=ast.Name(id=nm, ctx=ast.Load()), op=stmt.op, right=stmt.value
@@ -4168,12 +4300,14 @@ def _infer_stmts_impl(
                 rn = root_name(stmt.target)
                 if rn is not None:
                     sizes[rn] = None
+                    _invalidate_aliases(rn)
         elif isinstance(stmt, ast.Return):
             if stmt.value is not None:
                 cb = _ec(stmt.value)
                 if cb is None:
                     return None
                 upper, lower = upper.add(cb.upper), lower.add(cb.lower)
+                _apply_mutations(stmt.value)
             return _StmtFlowResult(CostBound(upper, lower), sizes, types, static_types, True)
         elif isinstance(stmt, ast.Raise):
             if stmt.exc is not None:
@@ -4229,6 +4363,9 @@ def _infer_stmts_impl(
                                 )
                                 return None
                             upper = upper.add(vsz)
+                    rn = root_name(tgt.value)
+                    if rn is not None:
+                        _invalidate_aliases(rn)
                 elif isinstance(tgt, ast.Name):
                     sizes.pop(tgt.id, None)
                     types.pop(tgt.id, None)
@@ -4242,6 +4379,7 @@ def _infer_stmts_impl(
             tc = _ec(stmt.test)
             if tc is None:
                 return None
+            _apply_mutations(stmt.test)
             br = _sub(stmt.body, dict(sizes), dict(types), dict(static_types))
             er = _sub(stmt.orelse, dict(sizes), dict(types), dict(static_types))
             if br is None or er is None:
@@ -4303,6 +4441,7 @@ def _infer_stmts_impl(
                 size_map,
                 mod,
                 fn_sid,
+                fn=fn,
                 base_static_types=static_types,
                 outer_target_sizes=outer_tgt_sizes,
                 callgraph=callgraph,
@@ -4404,6 +4543,7 @@ def _infer_stmts_impl(
                 size_map,
                 mod,
                 fn_sid,
+                fn=fn,
                 base_static_types=static_types,
                 callgraph=callgraph,
                 stubs=stubs,
@@ -4624,37 +4764,68 @@ def _infer_stmts_impl(
 
 
 def _update_expr_mutation_sizes(
-    expr: ast.expr,
+    expr: ast.AST | None,
     sizes: dict[str, BigO | None],
     size_map: Mapping[str, str],
     mod: ParsedModule,
     scope_id: int,
+    *,
+    alias_map: Mapping[str, AbstractSet[str]] | None = None,
+    callee_mut: Callable[[ast.Call], frozenset[int] | None] | None = None,
+    var_types: Mapping[str, str] | None = None,
 ) -> None:
-    if not isinstance(expr, ast.Call) or not isinstance(expr.func, ast.Attribute):
+    if expr is None or isinstance(
+        expr, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
+    ):
         return
-    attr = expr.func.attr
-    unbound = is_unbound_container_call(expr, mod, scope_id)
-    recv = (expr.args[0] if expr.args else None) if unbound else expr.func.value
-    args = expr.args[1:] if unbound else expr.args
-    rn = root_name(recv) if recv is not None else None
-    if rn is None:
+    for ch in ast.iter_child_nodes(expr):
+        _update_expr_mutation_sizes(
+            ch,
+            sizes,
+            size_map,
+            mod,
+            scope_id,
+            alias_map=alias_map,
+            callee_mut=callee_mut,
+            var_types=var_types,
+        )
+    if not isinstance(expr, ast.Call):
         return
-    if attr in ("append", "insert", "add", "setdefault"):
-        cur = sizes.get(rn)
-        if cur is not None:
-            sizes[rn] = cur.add(BigO.constant())
-    elif attr in ("extend", "update", "symmetric_difference_update"):
-        cur = sizes.get(rn)
-        total_asz: BigO | None = BigO.constant()
-        for a in args:
-            asz = iter_size_bigo(a, size_map, var_sizes=sizes, mod=mod, scope_id=scope_id)
-            if asz is None:
-                total_asz = None
-                break
-            total_asz = total_asz.add(asz)
-        sizes[rn] = cur.add(total_asz) if (cur is not None and total_asz is not None) else None
-    elif attr == "clear":
-        sizes[rn] = BigO.constant()
+    amap = alias_map or {}
+    vtypes = var_types or {}
+    if isinstance(expr.func, ast.Attribute) and expr.func.attr in MUTATING_CONTAINER_METHODS:
+        attr = expr.func.attr
+        unbound = is_unbound_container_call(expr, mod, scope_id)
+        recv = (expr.args[0] if expr.args else None) if unbound else expr.func.value
+        args = expr.args[1:] if unbound else expr.args
+        rn = root_name(recv) if recv is not None else None
+        if rn is not None:
+            for al in _alias_peers(rn, amap, include_self=False):
+                sizes[al] = None
+            aliases = _alias_peers(rn, amap, include_self=True)
+            if attr in ("append", "insert", "add", "setdefault"):
+                cur = sizes.get(rn)
+                if cur is not None:
+                    sizes[rn] = cur.add(BigO.constant())
+            elif attr in ("extend", "update", "symmetric_difference_update"):
+                if any(load_names(a) & aliases for a in args):
+                    sizes[rn] = None
+                else:
+                    cur = sizes.get(rn)
+                    total_asz: BigO | None = BigO.constant()
+                    for a in args:
+                        asz = iter_size_bigo(a, size_map, var_sizes=sizes, mod=mod, scope_id=scope_id)
+                        if asz is None:
+                            total_asz = None
+                            break
+                        total_asz = total_asz.add(asz)
+                    sizes[rn] = cur.add(total_asz) if (cur is not None and total_asz is not None) else None
+            elif attr == "clear":
+                sizes[rn] = BigO.constant()
+    if callee_mut is not None and not _is_known_container_mut_call(expr, mod, scope_id, vtypes):
+        for an in _callee_mutated_arg_roots(expr, callee_mut):
+            for al in _alias_peers(an, amap, include_self=True):
+                sizes[al] = None
 
 
 # ---------------------------------------------------------------------------

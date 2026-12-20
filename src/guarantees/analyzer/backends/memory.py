@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import ast
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence, Set as AbstractSet
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple
 
@@ -12,11 +12,14 @@ from guarantees.analyzer.backends.complexity import (
     _IMMUTABLE_SEQ_KINDS,
     _NUMERIC_KINDS,
     _SEQ_KINDS,
+    _alias_peers,
     _bind_target_static_types,
+    _callee_mutated_arg_roots,
     _infer_expr_kind,
     _infer_expr_static_type,
     _initial_var_static_types,
     _is_concrete_static_type,
+    _is_known_container_mut_call,
     _iterable_elem_static_type,
     _kind_from_raw_str,
     _kind_from_type,
@@ -94,7 +97,10 @@ from guarantees.analyzer.ir import (
     TupleType,
     parse_type_annotation,
 )
-from guarantees.analyzer.lowering import collect_modified_vars
+from guarantees.analyzer.lowering import (
+    MUTATING_CONTAINER_METHODS,
+    collect_modified_vars,
+)
 from guarantees.analyzer.parser import ParsedFunction, ParsedGuarantee, ParsedModule
 from guarantees.analyzer.results import (
     CheckResult,
@@ -1362,6 +1368,22 @@ def _stmts_alloc_impl(
                 tu, tl = tu + pb.upper, tl + pb.lower
         return _AllocBound(tu, tl)
 
+    def _alias_map(st: _MemState | None = None) -> dict[str, set[str]]:
+        env = cur.env if st is None else st.env
+        return build_alias_map(env, fn.node.body, include_syntactic=True)
+
+    def _apply_mutations(e: ast.expr) -> None:
+        _apply_expr_length_mutation(
+            e,
+            cur,
+            cur_pc,
+            ctx,
+            mod,
+            fn_sid,
+            alias_map=_alias_map(cur),
+            callee_mut=callee_mut,
+        )
+
     def _havoc_mem_state(st: _MemState, names: set[str] | frozenset[str]) -> None:
         for nm in sorted(names):
             if nm in st.env:
@@ -1507,7 +1529,7 @@ def _stmts_alloc_impl(
             if eb is None:
                 return None
             up, lo = up + eb.upper, lo + eb.lower
-            _apply_expr_length_mutation(stmt.value, cur, cur_pc, ctx, mod, fn_sid)
+            _apply_mutations(stmt.value)
         elif isinstance(stmt, ast.Assign):
             eb = _ea(stmt.value)
             if eb is None:
@@ -1518,7 +1540,14 @@ def _stmts_alloc_impl(
                 if tb is None:
                     return None
                 up, lo = up + tb.upper, lo + tb.lower
+            _apply_mutations(stmt.value)
             for tgt in stmt.targets:
+                if isinstance(tgt, ast.Subscript):
+                    _apply_mutations(tgt.value)
+                    _apply_mutations(tgt.slice)
+                    rn = root_name(tgt.value)
+                    if rn is not None:
+                        _invalidate_mem_aliases(cur, rn, _alias_map(cur), include_self=False)
                 _update_binding(tgt, stmt.value)
         elif isinstance(stmt, ast.AnnAssign):
             tb = _target_alloc(stmt.target, stmt.value)
@@ -1530,6 +1559,13 @@ def _stmts_alloc_impl(
                 if eb is None:
                     return None
                 up, lo = up + eb.upper, lo + eb.lower
+                _apply_mutations(stmt.value)
+                if isinstance(stmt.target, ast.Subscript):
+                    _apply_mutations(stmt.target.value)
+                    _apply_mutations(stmt.target.slice)
+                    rn = root_name(stmt.target.value)
+                    if rn is not None:
+                        _invalidate_mem_aliases(cur, rn, _alias_map(cur), include_self=False)
                 _update_binding(stmt.target, stmt.value)
             if isinstance(stmt.target, ast.Name):
                 ann_st = parse_type_annotation(stmt.annotation, scope=mod.scope, scope_id=fn_sid)
@@ -1544,6 +1580,10 @@ def _stmts_alloc_impl(
             if tb is None or eb is None:
                 return None
             up, lo = up + tb.upper + eb.upper, lo + tb.lower + eb.lower
+            _apply_mutations(stmt.value)
+            if isinstance(stmt.target, ast.Subscript):
+                _apply_mutations(stmt.target.value)
+                _apply_mutations(stmt.target.slice)
             if isinstance(stmt.target, ast.Name):
                 nm = stmt.target.id
                 lk = cur.types.get(nm) or (
@@ -1607,6 +1647,7 @@ def _stmts_alloc_impl(
                         else:
                             cur.lengths.pop(nm, None)
                         cur.env.pop(nm, None)
+                        _invalidate_mem_aliases(cur, nm, _alias_map(cur), include_self=False)
                     else:
                         hints.append(
                             Hint(
@@ -1675,6 +1716,7 @@ def _stmts_alloc_impl(
                     if ll is not None:
                         cur.lengths[nm] = ll + rl
                     cur.env.pop(nm, None)
+                    _invalidate_mem_aliases(cur, nm, _alias_map(cur), include_self=False)
                 else:
                     synth = ast.BinOp(
                         left=ast.Name(id=nm, ctx=ast.Load()), op=stmt.op, right=stmt.value
@@ -1701,12 +1743,14 @@ def _stmts_alloc_impl(
                 rn = root_name(stmt.target)
                 if rn is not None:
                     _havoc_mem_state(cur, {rn})
+                    _invalidate_mem_aliases(cur, rn, _alias_map(cur), include_self=False)
         elif isinstance(stmt, ast.Return):
             if stmt.value is not None:
                 eb = _ea(stmt.value)
                 if eb is None:
                     return None
                 up, lo = up + eb.upper, lo + eb.lower
+                _apply_mutations(stmt.value)
             return (_AllocBound(up, lo), cur, cur_pc, True)
         elif isinstance(stmt, ast.Raise):
             if stmt.exc is not None:
@@ -1757,6 +1801,7 @@ def _stmts_alloc_impl(
                     rn = root_name(tgt.value)
                     if rn is not None:
                         _havoc_mem_state(cur, {rn})
+                        _invalidate_mem_aliases(cur, rn, _alias_map(cur), include_self=False)
                 elif isinstance(tgt, ast.Attribute):
                     vb = _ea(tgt.value)
                     if vb is None:
@@ -2321,10 +2366,13 @@ def _prepare_loop_mem_state(
     fn_sid = id(fn.node)
     out = base.copy()
     callee_mut = make_callee_mutates_fn(fn, mod, callgraph, stubs)
+    alias_map = build_alias_map(base.env, fn.node.body, include_syntactic=True)
     mv = collect_modified_vars(
         body,
-        alias_map=build_alias_map(base.env, fn.node.body, include_syntactic=True),
+        alias_map=alias_map,
         callee_mutates_arg=callee_mut,
+        mod=mod,
+        scope_id=fn_sid,
     )
     invariant_st = base.copy()
     for nm in mv:
@@ -2373,27 +2421,34 @@ def _prepare_loop_mem_state(
             else:
                 _walk_expr(expr.elt, comp_mult, inner_inv)
             return
-        if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute):
-            attr = expr.func.attr
-            unbound = is_unbound_container_call(expr, mod, fn_sid)
-            recv = (expr.args[0] if expr.args else None) if unbound else expr.func.value
-            args = expr.args[1:] if unbound else expr.args
-            rn = root_name(recv) if recv is not None else None
-            if rn is not None:
-                if attr in ("append", "insert", "add", "setdefault"):
-                    _add_chunk(rn, z3.IntVal(1), mult)
-                elif attr in ("extend", "update", "symmetric_difference_update"):
-                    if any(rn in load_names(a) for a in args):
-                        bad_vars.add(rn)
-                    elif args:
-                        total_al: Any = z3.IntVal(0)
-                        for a in args:
-                            al = _iter_len_z3(a, cur_inv, path_cond, ctx, mod, fn_sid)
-                            if al is None:
-                                total_al = None
-                                break
-                            total_al = total_al + al
-                        _add_chunk(rn, total_al, mult)
+        if isinstance(expr, ast.Call):
+            if isinstance(expr.func, ast.Attribute):
+                attr = expr.func.attr
+                unbound = is_unbound_container_call(expr, mod, fn_sid)
+                recv = (expr.args[0] if expr.args else None) if unbound else expr.func.value
+                args = expr.args[1:] if unbound else expr.args
+                rn = root_name(recv) if recv is not None else None
+                if rn is not None:
+                    aliases = _alias_peers(rn, alias_map, include_self=True)
+                    if attr in ("append", "insert", "add", "setdefault"):
+                        for al in aliases:
+                            _add_chunk(al, z3.IntVal(1), mult)
+                    elif attr in ("extend", "update", "symmetric_difference_update"):
+                        if any(load_names(a) & aliases for a in args):
+                            bad_vars.update(aliases)
+                        elif args:
+                            total_al: Any = z3.IntVal(0)
+                            for a in args:
+                                al = _iter_len_z3(a, cur_inv, path_cond, ctx, mod, fn_sid)
+                                if al is None:
+                                    total_al = None
+                                    break
+                                total_al = total_al + al
+                            for al_name in aliases:
+                                _add_chunk(al_name, total_al, mult)
+            if not _is_known_container_mut_call(expr, mod, fn_sid, base.types):
+                for an in _callee_mutated_arg_roots(expr, callee_mut):
+                    bad_vars.update(_alias_peers(an, alias_map, include_self=True))
         for ch in ast.iter_child_nodes(expr):
             _walk_expr(ch, mult, cur_inv)
 
@@ -2565,52 +2620,93 @@ def _prepare_loop_mem_state(
     return (out, z3.IntVal(0))
 
 
+def _invalidate_mem_aliases(
+    state: _MemState,
+    rn: str,
+    alias_map: Mapping[str, AbstractSet[str]],
+    *,
+    include_self: bool = False,
+) -> None:
+    for nm in _alias_peers(rn, alias_map, include_self=include_self):
+        state.lengths.pop(nm, None)
+        state.env.pop(nm, None)
+        state.compact_dicts.discard(nm)
+
+
 def _apply_expr_length_mutation(
-    expr: ast.expr,
+    expr: ast.AST | None,
     state: _MemState,
     path_cond: Any,
     ctx: EncodeContext,
     mod: ParsedModule,
     scope_id: int,
+    *,
+    alias_map: Mapping[str, AbstractSet[str]] | None = None,
+    callee_mut: Callable[[ast.Call], frozenset[int] | None] | None = None,
 ) -> None:
-    if not isinstance(expr, ast.Call) or not isinstance(expr.func, ast.Attribute):
+    if expr is None or isinstance(
+        expr, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
+    ):
         return
+    for ch in ast.iter_child_nodes(expr):
+        _apply_expr_length_mutation(
+            ch,
+            state,
+            path_cond,
+            ctx,
+            mod,
+            scope_id,
+            alias_map=alias_map,
+            callee_mut=callee_mut,
+        )
+    if not isinstance(expr, ast.Call):
+        return
+    amap = alias_map or {}
     z3 = require_z3()
-    attr = expr.func.attr
-    unbound = is_unbound_container_call(expr, mod, scope_id)
-    recv = (expr.args[0] if expr.args else None) if unbound else expr.func.value
-    args = expr.args[1:] if unbound else expr.args
-    rn = root_name(recv) if recv is not None else None
-    if rn is None:
-        return
-    if attr in ("append", "insert", "add", "setdefault"):
-        cur_l = _var_len_z3(rn, state)
-        if cur_l is not None:
-            state.lengths[rn] = cur_l + 1
-        state.env.pop(rn, None)
-    elif attr in ("extend", "update", "symmetric_difference_update"):
-        cur_l = _var_len_z3(rn, state)
-        total_al: Any = z3.IntVal(len(expr.keywords)) if attr == "update" else z3.IntVal(0)
-        for a in args:
-            al = _iter_len_z3(a, state, path_cond, ctx, mod, scope_id)
-            if al is None:
-                total_al = None
-                break
-            total_al = total_al + al
-        if cur_l is not None and total_al is not None:
-            state.lengths[rn] = cur_l + total_al
-        else:
-            state.lengths.pop(rn, None)
-        state.env.pop(rn, None)
-    elif attr == "clear":
-        state.lengths[rn] = z3.IntVal(0)
-        state.env.pop(rn, None)
-    elif attr in ("pop", "popitem", "remove", "discard"):
-        state.compact_dicts.discard(rn)
-        cur_l = _var_len_z3(rn, state)
-        if cur_l is not None:
-            state.lengths[rn] = _nonneg(cur_l - 1)
-        state.env.pop(rn, None)
+    if isinstance(expr.func, ast.Attribute) and expr.func.attr in MUTATING_CONTAINER_METHODS:
+        attr = expr.func.attr
+        unbound = is_unbound_container_call(expr, mod, scope_id)
+        recv = (expr.args[0] if expr.args else None) if unbound else expr.func.value
+        args = expr.args[1:] if unbound else expr.args
+        rn = root_name(recv) if recv is not None else None
+        if rn is not None:
+            _invalidate_mem_aliases(state, rn, amap, include_self=False)
+            aliases = _alias_peers(rn, amap, include_self=True)
+            if attr in ("append", "insert", "add", "setdefault"):
+                cur_l = _var_len_z3(rn, state)
+                if cur_l is not None:
+                    state.lengths[rn] = cur_l + 1
+                state.env.pop(rn, None)
+            elif attr in ("extend", "update", "symmetric_difference_update"):
+                if any(load_names(a) & aliases for a in args):
+                    state.lengths.pop(rn, None)
+                    state.env.pop(rn, None)
+                else:
+                    cur_l = _var_len_z3(rn, state)
+                    total_al: Any = z3.IntVal(len(expr.keywords)) if attr == "update" else z3.IntVal(0)
+                    for a in args:
+                        al = _iter_len_z3(a, state, path_cond, ctx, mod, scope_id)
+                        if al is None:
+                            total_al = None
+                            break
+                        total_al = total_al + al
+                    if cur_l is not None and total_al is not None:
+                        state.lengths[rn] = cur_l + total_al
+                    else:
+                        state.lengths.pop(rn, None)
+                    state.env.pop(rn, None)
+            elif attr == "clear":
+                state.lengths[rn] = z3.IntVal(0)
+                state.env.pop(rn, None)
+            elif attr in ("pop", "popitem", "remove", "discard"):
+                state.compact_dicts.discard(rn)
+                cur_l = _var_len_z3(rn, state)
+                if cur_l is not None:
+                    state.lengths[rn] = _nonneg(cur_l - 1)
+                state.env.pop(rn, None)
+    if callee_mut is not None and not _is_known_container_mut_call(expr, mod, scope_id, state.types):
+        for an in _callee_mutated_arg_roots(expr, callee_mut):
+            _invalidate_mem_aliases(state, an, amap, include_self=True)
 
 
 # ---------------------------------------------------------------------------

@@ -590,6 +590,11 @@ class EncodeContext:
             self.axioms.append(
                 z3.ForAll([k_ax], z3.Implies(z3.Select(has_key, k_ax), length >= 1))
             )
+            self.record_abstract_source(
+                f"dict({name})",
+                self.caller.location,
+                "symbolic dict cardinality is over-approximated",
+            )
             eff_origins = origins or (
                 frozenset({origin_prefix}) if origin_prefix else frozenset()
             )

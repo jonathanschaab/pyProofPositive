@@ -2774,6 +2774,41 @@ def check_roundtrip(
         return inv_err
     inv_fn, inv_mod = inv_pair
 
+    eff_ws: _WorkspaceMap = workspace_funcs if workspace_funcs is not None else callgraph.functions
+    from guarantees.analyzer.gatekeeper import _check_fn_recursive
+
+    if inv_mod.scope is None:
+        return _rel_inconclusive(
+            fn,
+            "roundtrip",
+            spec.location,
+            [
+                Hint(
+                    code=ReasonCode.SYNTAX_ERROR,
+                    message=f"Missing scope table for module `{inv_mod.module_name}`.",
+                    location=inv_fn.location,
+                    suggestion="Fix module parse errors before analyzing.",
+                )
+            ],
+        )
+    inv_gk_hints: list[Hint] = []
+    inv_gk_missing: list[str] = []
+    _check_fn_recursive(
+        fn=inv_fn,
+        module=inv_mod,
+        scope=inv_mod.scope,
+        stubs=stubs,
+        workspace_funcs={k: pair[0] for k, pair in eff_ws.items()},
+        workspace_modules={k: pair[1] for k, pair in eff_ws.items()},
+        infer_private_helpers=True,
+        is_root=False,
+        visited=set(),
+        hints=inv_gk_hints,
+        missing_callees=inv_gk_missing,
+    )
+    if inv_gk_hints:
+        return _rel_inconclusive(fn, "roundtrip", spec.location, inv_gk_hints)
+
     base_inv_cfg, inv_cfg_err = _prepare_cfg(
         fn, inv_fn, inv_mod, "roundtrip", spec.location, None, cfgs
     )
@@ -2846,7 +2881,6 @@ def check_roundtrip(
                 ],
             )
 
-    eff_ws: _WorkspaceMap = workspace_funcs if workspace_funcs is not None else callgraph.functions
     cfg_1 = base_cfg.clone_renamed("_1")
     inv_cfg_2 = base_inv_cfg.clone_renamed("_2")
     res = _run_with_bmc_fallback(

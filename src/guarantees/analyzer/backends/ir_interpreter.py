@@ -3452,6 +3452,78 @@ class _SSAInterpreter:
         if canon in _SIZED_ITERABLE_BUILTINS:
             # Multi-arg min(a, b, ...) / max(a, b, ...) is O(len(args)).
             if canon in ("builtins.min", "builtins.max") and len(args) >= 2:
+                if "key" in kwargs:
+                    raise InterpreterUnsupportedError(
+                        f"`{canon}(..., key=...)` is not supported in safe interpreter."
+                    )
+                cmp_containers = (list, tuple, str, bytes, bytearray, dict, set, frozenset)
+                if any(isinstance(a, cmp_containers) for a in args):
+                    if self.track_bigo:
+                        for a in args:
+                            if isinstance(a, (list, tuple)) and any(
+                                _flat_eq_cost_len(elem) != 0 for elem in a
+                            ):
+                                raise InterpreterUnsupportedError(
+                                    "Cannot bound nested sequence comparison in min/max."
+                                )
+                    total_cmp_steps = 0
+                    best_len = 0
+                    seen_container = False
+                    for a in args:
+                        if isinstance(a, cmp_containers):
+                            al = len(a)
+                            if seen_container:
+                                total_cmp_steps += min(best_len, al)
+                            else:
+                                seen_container = True
+                            if al > best_len:
+                                best_len = al
+                    if total_cmp_steps > 0:
+                        self._step(total_cmp_steps)
+                    if self.track_bigo:
+                        live_sizes = self._sync_sizes(env, sizes)
+                        best_sz: BigO | None = None
+                        total_sz = BigO.constant()
+                        for i, a in enumerate(args):
+                            if not isinstance(a, cmp_containers):
+                                continue
+                            a_node = arg_nodes[i] if i < len(arg_nodes) else None
+                            raw_sz = (
+                                expr_size_bigo(
+                                    a_node,
+                                    self.size_map,
+                                    var_sizes=live_sizes,
+                                    mod=self.mod,
+                                    scope_id=sid,
+                                )
+                                if a_node is not None
+                                else None
+                            )
+                            asz = self._effective_size(a, raw_sz)
+                            if asz is None:
+                                raise InterpreterUnsupportedError(
+                                    f"Cannot bound `{canon}` container comparison."
+                                )
+                            if best_sz is None:
+                                best_sz = asz
+                            else:
+                                if best_sz == BigO.constant() or asz == BigO.constant():
+                                    pair_sz = BigO.constant()
+                                elif best_sz <= asz:
+                                    pair_sz = best_sz
+                                elif asz <= best_sz:
+                                    pair_sz = asz
+                                else:
+                                    pair_sz = best_sz.add(asz)
+                                total_sz = total_sz.add(pair_sz)
+                                if asz <= best_sz:
+                                    pass
+                                elif best_sz <= asz:
+                                    best_sz = asz
+                                else:
+                                    best_sz = best_sz.add(asz)
+                        if total_cmp_steps > 0 and total_sz != BigO.constant():
+                            self._record_bigo(total_sz)
                 bfn = min if canon == "builtins.min" else max
                 res = bfn(*args, **kwargs)
                 return (True, res, args_c and _is_const_value(res))
@@ -3530,9 +3602,13 @@ class _SSAInterpreter:
                         for item in items:
                             if not isinstance(item, type(acc_seq)):
                                 acc_seq = acc_seq + item
-                            running_len += len(item)
-                            self._step(max(1, running_len))
-                            acc_seq = acc_seq + item
+                                if isinstance(acc_seq, (list, tuple, str, bytes, bytearray)):
+                                    running_len = len(acc_seq)
+                                self._step(max(1, running_len))
+                            else:
+                                running_len += len(item)
+                                self._step(max(1, running_len))
+                                acc_seq = acc_seq + item
                         return (True, acc_seq, args_c and _is_const_value(acc_seq))
                 res = sum(items, start_val)
                 if isinstance(res, int):

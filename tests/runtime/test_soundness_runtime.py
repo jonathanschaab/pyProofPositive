@@ -7,7 +7,20 @@ import collections.abc
 import gc
 import types
 import typing
-from typing import AbstractSet, Mapping, MutableMapping, MutableSequence, MutableSet, Sequence, Tuple
+from typing import (
+    AbstractSet,
+    Annotated,
+    Any,
+    Callable,
+    Literal,
+    Mapping,
+    MutableMapping,
+    MutableSequence,
+    MutableSet,
+    Sequence,
+    Tuple,
+    Union,
+)
 
 import pytest
 
@@ -16,8 +29,10 @@ from guarantees import (
     DiscreteUniform,
     GuaranteeKind,
     GuaranteeViolationError,
+    InvalidSpecError,
     ListDist,
     enforce_runtime,
+    ensures,
     get_guarantees,
     no_raise,
     pure,
@@ -497,3 +512,98 @@ def test_list_dist_enumerate_pmf_deep_copies_nested_mutable_in_tuple() -> None:
     values[0][0].append(20)
     assert values[1][0] == [10]
     assert inner == [10]
+
+
+# ---------------------------------------------------------------------------
+# 9. Predicate dispatch with *args and keyword-only parameters
+# ---------------------------------------------------------------------------
+
+
+def test_ensures_var_positional_with_keyword_only_result_binds_once() -> None:
+    @ensures(lambda *args, result: result == sum(args))
+    def sum_three(a: int, b: int, c: int) -> int:
+        return a + b + c
+
+    wrapped = enforce_runtime(sum_three)
+    assert wrapped(1, 2, 3) == 6
+
+
+def test_ensures_var_positional_with_keyword_only_result_reports_violation() -> None:
+    @ensures(lambda *args, result: result == sum(args))
+    def bad_sum_three(a: int, b: int, c: int) -> int:
+        return a + b + c + 1
+
+    wrapped = enforce_runtime(bad_sum_three)
+    with pytest.raises(GuaranteeViolationError) as exc_info:
+        wrapped(1, 2, 3)
+    assert exc_info.value.guarantee == "ensures"
+    assert "multiple values" not in exc_info.value.detail
+
+
+def test_requires_var_positional_with_keyword_only_flag_binds_once() -> None:
+    @requires(lambda *args, flag: flag and all(x >= 0 for x in args))
+    def gated_sum(a: int, b: int, flag: bool = True) -> int:
+        return a + b
+
+    wrapped = enforce_runtime(gated_sum)
+    assert wrapped(2, 3, flag=True) == 5
+    with pytest.raises(GuaranteeViolationError) as exc_info:
+        wrapped(2, 3, flag=False)
+    assert exc_info.value.guarantee == "requires"
+    assert "multiple values" not in exc_info.value.detail
+
+
+# ---------------------------------------------------------------------------
+# 10. Eager recursive generic-argument validation in @returns(type=...)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "bad_annotation",
+    [
+        list[123],
+        dict[str, 42],
+        tuple[int, "bad"],
+        Sequence[object()],
+        Callable[[123], str],
+        Callable[[int], 42],
+        list[((),)],
+        list[[]],
+        list[...],
+        Annotated[list[123], "meta"],
+        list[dict[str, 42]],
+    ],
+)
+def test_returns_rejects_malformed_generic_type_args_eagerly(bad_annotation: object) -> None:
+    with pytest.raises(InvalidSpecError):
+        returns(type=bad_annotation)
+
+
+@pytest.mark.parametrize(
+    "valid_annotation",
+    [
+        None,
+        type(None),
+        Any,
+        Union[int, str, None],
+        tuple[()],
+        Tuple[()],
+        tuple[int, ...],
+        list[int],
+        list[dict[str, int]],
+        dict[str, list[int]],
+        Sequence[int],
+        Mapping[str, int],
+        Callable[[int], str],
+        Callable[..., str],
+        Callable[[], None],
+        Literal["a", 1],
+        list[Literal["a", 1]],
+        Annotated[list[int], "meta"],
+    ],
+)
+def test_returns_accepts_valid_generic_and_special_type_annotations(
+    valid_annotation: object,
+) -> None:
+    decorator = returns(type=valid_annotation)
+    assert callable(decorator)

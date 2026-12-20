@@ -277,6 +277,17 @@ def validate_runtime_type_spec(expected: Any) -> None:
             raise InvalidSpecError(
                 f"@returns type {expected!r} has unsupported non-class origin {origin!r}."
             )
+        targs = get_args(expected)
+        if origin is tuple and _is_empty_tuple_args(targs):
+            return
+        for arg in targs:
+            if arg is Ellipsis and origin in (tuple, collections.abc.Callable):
+                continue
+            if origin is collections.abc.Callable and isinstance(arg, list):
+                for item in arg:
+                    validate_runtime_type_spec(item)
+            else:
+                validate_runtime_type_spec(arg)
         return
     if not isinstance(expected, type):
         raise InvalidSpecError(
@@ -444,6 +455,7 @@ def _call_predicate(
     used: set[str] = set()
     has_var_kw = False
     has_var_pos = any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in params)
+    kw_only_names = {p.name for p in params if p.kind is inspect.Parameter.KEYWORD_ONLY}
     seen_var_pos = False
     for p in params:
         if p.kind is inspect.Parameter.POSITIONAL_ONLY or (
@@ -479,7 +491,7 @@ def _call_predicate(
         elif p.kind is inspect.Parameter.VAR_POSITIONAL:
             seen_var_pos = True
             for k, v in pool.items():
-                if k not in used:
+                if k not in used and k not in kw_only_names:
                     pos_args.append(v)
                     used.add(k)
         elif p.kind is inspect.Parameter.VAR_KEYWORD:
