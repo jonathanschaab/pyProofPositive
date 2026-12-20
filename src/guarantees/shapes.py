@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import ast
 import operator
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from guarantees.exceptions import InvalidSpecError
@@ -81,6 +81,164 @@ def _is_allowed_dim_expr(node: ast.AST) -> bool:
     ):
         return _is_allowed_dim_expr(node.left) and _is_allowed_dim_expr(node.right)
     return False
+
+
+def _parse_dim_expr_body(dim: str) -> ast.expr | None:
+    text = dim.strip()
+    if not text:
+        return None
+    try:
+        tree = ast.parse(text, mode="eval")
+    except (SyntaxError, ValueError):
+        return None
+    if not _is_allowed_dim_expr(tree.body):
+        return None
+    return tree.body
+
+
+def extract_dim_expr_names(dim: int | str) -> frozenset[str]:
+    """Return all identifier names referenced in a shape dimension expression."""
+    if not isinstance(dim, str):
+        return frozenset()
+    body = _parse_dim_expr_body(dim)
+    if body is None:
+        return frozenset()
+    return frozenset(node.id for node in ast.walk(body) if isinstance(node, ast.Name))
+
+
+def _eval_dim_node(node: ast.AST, dim_env: Mapping[str, int]) -> int | None:
+    if (
+        isinstance(node, ast.Constant)
+        and isinstance(node.value, int)
+        and not isinstance(node.value, bool)
+    ):
+        return node.value
+    if isinstance(node, ast.Name):
+        return dim_env.get(node.id)
+    if isinstance(node, ast.UnaryOp):
+        inner = _eval_dim_node(node.operand, dim_env)
+        if inner is None:
+            return None
+        if isinstance(node.op, ast.UAdd):
+            return +inner
+        if isinstance(node.op, ast.USub):
+            return -inner
+    if isinstance(node, ast.BinOp):
+        lv = _eval_dim_node(node.left, dim_env)
+        rv = _eval_dim_node(node.right, dim_env)
+        if lv is None or rv is None:
+            return None
+        if isinstance(node.op, ast.Add):
+            return lv + rv
+        if isinstance(node.op, ast.Sub):
+            return lv - rv
+        if isinstance(node.op, ast.Mult):
+            return lv * rv
+        if isinstance(node.op, ast.FloorDiv):
+            if rv == 0:
+                return None
+            return lv // rv
+    return None
+
+
+def eval_dim_expr(dim: int | str, dim_env: Mapping[str, int]) -> int | None:
+    """Evaluate ``dim`` under ``dim_env``, returning ``None`` if unbound or dividing by zero."""
+    if isinstance(dim, bool):
+        return None
+    if isinstance(dim, int):
+        return dim
+    if isinstance(dim, str):
+        body = _parse_dim_expr_body(dim)
+        if body is None:
+            return None
+        return _eval_dim_node(body, dim_env)
+    return None
+
+
+def _affine_dim_node(
+    node: ast.AST, var: str, dim_env: Mapping[str, int]
+) -> tuple[int, int] | None:
+    """Return ``(a, b)`` representing ``a * var + b``, or ``None`` if non-linear/unsupported."""
+    if (
+        isinstance(node, ast.Constant)
+        and isinstance(node.value, int)
+        and not isinstance(node.value, bool)
+    ):
+        return (0, node.value)
+    if isinstance(node, ast.Name):
+        if node.id == var:
+            return (1, 0)
+        val = dim_env.get(node.id)
+        if val is None:
+            return None
+        return (0, val)
+    if isinstance(node, ast.UnaryOp):
+        inner = _affine_dim_node(node.operand, var, dim_env)
+        if inner is None:
+            return None
+        a, b = inner
+        if isinstance(node.op, ast.UAdd):
+            return (a, b)
+        if isinstance(node.op, ast.USub):
+            return (-a, -b)
+        return None
+    if isinstance(node, ast.BinOp):
+        left = _affine_dim_node(node.left, var, dim_env)
+        right = _affine_dim_node(node.right, var, dim_env)
+        if left is None or right is None:
+            return None
+        la, lb = left
+        ra, rb = right
+        if isinstance(node.op, ast.Add):
+            return (la + ra, lb + rb)
+        if isinstance(node.op, ast.Sub):
+            return (la - ra, lb - rb)
+        if isinstance(node.op, ast.Mult):
+            if la == 0:
+                return (lb * ra, lb * rb)
+            if ra == 0:
+                return (rb * la, rb * lb)
+            return None
+        if isinstance(node.op, ast.FloorDiv):
+            if la == 0 and ra == 0 and rb != 0:
+                return (0, lb // rb)
+            return None
+    return None
+
+
+def solve_single_unknown_linear_dim(
+    dim: str, target_val: int, dim_env: Mapping[str, int]
+) -> tuple[str, int] | None:
+    """Solve ``dim == target_val`` for a single unbound variable when linear in that variable.
+
+    Returns ``(var, value)`` when ``var`` has a unique non-negative integer solution,
+    ``None`` when the expression does not have exactly one unbound variable or is
+    non-linear / uses floor division on the unknown, and raises ``ValueError`` when
+    the linear equation has no non-negative integer solution.
+    """
+    body = _parse_dim_expr_body(dim)
+    if body is None:
+        return None
+    unknowns = {
+        node.id
+        for node in ast.walk(body)
+        if isinstance(node, ast.Name) and node.id not in dim_env
+    }
+    if len(unknowns) != 1:
+        return None
+    (var,) = unknowns
+    affine = _affine_dim_node(body, var, dim_env)
+    if affine is None:
+        return None
+    a, b = affine
+    if a == 0:
+        return None
+    rhs = target_val - b
+    if rhs % a == 0 and rhs // a >= 0:
+        return (var, rhs // a)
+    raise ValueError(
+        f"Runtime size {target_val} cannot satisfy integer shape expression {dim!r}."
+    )
 
 
 class Shape:

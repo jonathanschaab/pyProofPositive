@@ -892,7 +892,7 @@ def _always_raises(stmts: list[ast.stmt]) -> bool:
             if _contains_early_exit(stmt):
                 return False
         elif isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
-            if _contains_return(stmt.body) or _contains_return(stmt.orelse):
+            if _contains_return(stmt.body) or _contains_early_exit(stmt.orelse):
                 return False
         elif isinstance(stmt, (ast.With, ast.AsyncWith)):
             # A context manager's __exit__/__aexit__ can suppress exceptions raised inside the body.
@@ -923,7 +923,7 @@ def _contains_early_exit(root: ast.AST | list[ast.stmt]) -> bool:
         if isinstance(cur, (ast.Return, ast.Break, ast.Continue)):
             return True
         if isinstance(cur, (ast.For, ast.AsyncFor, ast.While)):
-            if _contains_return(cur.body) or _contains_return(cur.orelse):
+            if _contains_return(cur.body) or _contains_early_exit(cur.orelse):
                 return True
             continue
         stack.extend(ast.iter_child_nodes(cur))

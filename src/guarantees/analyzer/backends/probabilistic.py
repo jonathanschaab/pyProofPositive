@@ -483,51 +483,12 @@ _SIZED_TYPES = (
 )
 _ITERABLE_TYPES = _SIZED_TYPES
 _DICT_LIKE_TYPES = (DictType, EmptyDictType, MappingType)
-_SCOPE_TYPE_NAME_MAP: Mapping[str, StaticType] = {
-    "int": INT_T,
-    "float": FLOAT_T,
-    "bool": BOOL_T,
-    "str": STR_T,
-    "bytes": BYTES_T,
-    "None": NONE_T,
-    "NoneType": NONE_T,
-    "list": ListType(UnknownType("unknown")),
-    "tuple": TupleType((UnknownType("unknown"),), homogeneous=True),
-    "set": SetType(UnknownType("unknown")),
-    "frozenset": FrozenSetType(UnknownType("unknown")),
-    "dict": DictType(UnknownType("unknown"), UnknownType("unknown")),
-}
-
-
-def _base_type_name(typ: StaticType) -> str | None:
-    if isinstance(typ, BoolType):
-        return "bool"
-    if isinstance(typ, IntType):
-        return "int"
-    if isinstance(typ, FloatType):
-        return "float"
-    if isinstance(typ, StrType):
-        return "str"
-    if isinstance(typ, BytesType):
-        return "bytes"
-    if isinstance(typ, (ListType, EmptyListType)):
-        return "list"
-    if isinstance(typ, TupleType):
-        return "tuple"
-    if isinstance(typ, SetType):
-        return "set"
-    if isinstance(typ, FrozenSetType):
-        return "frozenset"
-    if isinstance(typ, (DictType, EmptyDictType)):
-        return "dict"
-    return None
-
-
 def _is_total_range_call(
     call: ast.Call,
     mod: ParsedModule,
     fn_sid: int,
     cfg: SSACFG,
+    local_types: Mapping[str, StaticType],
 ) -> bool:
     if mod.scope is None or fn_sid not in mod.scope.scopes:
         return False
@@ -543,114 +504,9 @@ def _is_total_range_call(
         if type(step) is not int or step == 0:
             return False
     return all(
-        isinstance(_infer_expr_static_type_simple(a, mod, fn_sid, cfg), _INT_LIKE_TYPES)
+        isinstance(_infer_expr_type_flow(a, mod, fn_sid, cfg, local_types), _INT_LIKE_TYPES)
         for a in call.args
     )
-
-
-def _infer_expr_static_type_simple(
-    expr: ast.expr,
-    mod: ParsedModule,
-    fn_sid: int,
-    cfg: SSACFG,
-) -> StaticType | None:
-    """Infer a sound static type for simple expressions; return ``None`` if unknown or optional."""
-    if isinstance(expr, ast.Constant):
-        val = expr.value
-        if type(val) is bool:
-            return BOOL_T
-        if type(val) is int:
-            return INT_T
-        if type(val) is float:
-            return FLOAT_T
-        if type(val) is str:
-            return STR_T
-        if type(val) is bytes:
-            return BYTES_T
-        if val is None:
-            return NONE_T
-        return None
-    if isinstance(expr, ast.UnaryOp):
-        if isinstance(expr.op, ast.Not):
-            return BOOL_T
-        if isinstance(expr.op, (ast.UAdd, ast.USub)):
-            inner = _infer_expr_static_type_simple(expr.operand, mod, fn_sid, cfg)
-            if isinstance(inner, FloatType):
-                return FLOAT_T
-            if isinstance(inner, _INT_LIKE_TYPES):
-                return INT_T
-            return None
-        return None
-    if isinstance(expr, ast.Name):
-        if mod.scope is None or fn_sid not in mod.scope.scopes:
-            return None
-        scope = mod.scope.scopes[fn_sid]
-        if expr.id in scope.var_types:
-            vt = scope.var_types[expr.id]
-            if vt == "<ambiguous>":
-                return None
-            pt = cfg.param_types.get(expr.id)
-            if pt is not None:
-                if isinstance(pt, OptionalType):
-                    return None
-                if _base_type_name(pt) == vt:
-                    return pt
-            return _SCOPE_TYPE_NAME_MAP.get(vt)
-        pt = cfg.param_types.get(expr.id)
-        if pt is None or isinstance(pt, OptionalType):
-            return None
-        return pt
-    if isinstance(expr, ast.List):
-        if not expr.elts:
-            return EMPTY_LIST_T
-        if any(isinstance(e, ast.Starred) for e in expr.elts):
-            return ListType(UnknownType("unknown"))
-        elem_types = [_infer_expr_static_type_simple(e, mod, fn_sid, cfg) for e in expr.elts]
-        if all(t is not None and t == elem_types[0] for t in elem_types):
-            assert elem_types[0] is not None
-            return ListType(elem_types[0])
-        return ListType(UnknownType("unknown"))
-    if isinstance(expr, ast.Tuple):
-        if not expr.elts:
-            return TupleType((), homogeneous=False)
-        if any(isinstance(e, ast.Starred) for e in expr.elts):
-            return TupleType((UnknownType("unknown"),), homogeneous=True)
-        elem_types = [_infer_expr_static_type_simple(e, mod, fn_sid, cfg) for e in expr.elts]
-        if all(t is not None for t in elem_types):
-            return TupleType(tuple(t for t in elem_types if t is not None), homogeneous=False)
-        return TupleType((UnknownType("unknown"),), homogeneous=True)
-    if isinstance(expr, ast.Set):
-        if any(isinstance(e, ast.Starred) for e in expr.elts):
-            return SetType(UnknownType("unknown"))
-        if not expr.elts:
-            return SetType(UnknownType("unknown"))
-        elem_types = [_infer_expr_static_type_simple(e, mod, fn_sid, cfg) for e in expr.elts]
-        if all(t is not None and t == elem_types[0] for t in elem_types):
-            assert elem_types[0] is not None
-            return SetType(elem_types[0])
-        return SetType(UnknownType("unknown"))
-    if isinstance(expr, ast.Dict):
-        if not expr.keys:
-            return EMPTY_DICT_T
-        if any(k is None for k in expr.keys):
-            return DictType(UnknownType("unknown"), UnknownType("unknown"))
-        key_types = [
-            _infer_expr_static_type_simple(k, mod, fn_sid, cfg)
-            for k in expr.keys
-            if k is not None
-        ]
-        val_types = [_infer_expr_static_type_simple(v, mod, fn_sid, cfg) for v in expr.values]
-        if (
-            all(t is not None and t == key_types[0] for t in key_types)
-            and all(t is not None and t == val_types[0] for t in val_types)
-        ):
-            assert key_types[0] is not None and val_types[0] is not None
-            return DictType(key_types[0], val_types[0])
-        return DictType(UnknownType("unknown"), UnknownType("unknown"))
-    if isinstance(expr, ast.Call):
-        if _is_total_range_call(expr, mod, fn_sid, cfg):
-            return SequenceType(INT_T)
-    return None
 
 
 def _is_total_numeric_iterable(
@@ -658,17 +514,18 @@ def _is_total_numeric_iterable(
     mod: ParsedModule,
     fn_sid: int,
     cfg: SSACFG,
+    local_types: Mapping[str, StaticType],
 ) -> bool:
     if isinstance(expr, ast.Call):
-        return _is_total_range_call(expr, mod, fn_sid, cfg)
+        return _is_total_range_call(expr, mod, fn_sid, cfg, local_types)
     if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
         if any(isinstance(e, ast.Starred) for e in expr.elts):
             return False
         return all(
-            isinstance(_infer_expr_static_type_simple(e, mod, fn_sid, cfg), _NUMERIC_TYPES)
+            isinstance(_infer_expr_type_flow(e, mod, fn_sid, cfg, local_types), _NUMERIC_TYPES)
             for e in expr.elts
         )
-    typ = _infer_expr_static_type_simple(expr, mod, fn_sid, cfg)
+    typ = _infer_expr_type_flow(expr, mod, fn_sid, cfg, local_types)
     if isinstance(typ, EmptyListType):
         return True
     if isinstance(typ, TupleType):
@@ -699,15 +556,16 @@ def _is_total_comparable_iterable(
     mod: ParsedModule,
     fn_sid: int,
     cfg: SSACFG,
+    local_types: Mapping[str, StaticType],
 ) -> bool:
     if isinstance(expr, ast.Call):
-        return _is_total_range_call(expr, mod, fn_sid, cfg)
+        return _is_total_range_call(expr, mod, fn_sid, cfg, local_types)
     if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
         if any(isinstance(e, ast.Starred) for e in expr.elts):
             return False
-        elem_types = [_infer_expr_static_type_simple(e, mod, fn_sid, cfg) for e in expr.elts]
+        elem_types = [_infer_expr_type_flow(e, mod, fn_sid, cfg, local_types) for e in expr.elts]
         return _is_comparable_elem_group(elem_types)
-    typ = _infer_expr_static_type_simple(expr, mod, fn_sid, cfg)
+    typ = _infer_expr_type_flow(expr, mod, fn_sid, cfg, local_types)
     if isinstance(typ, EmptyListType):
         return True
     if isinstance(typ, TupleType):
@@ -736,6 +594,7 @@ def _is_total_call(
     callgraph: CallGraph,
     stubs: StubRegistry,
     cfg: SSACFG,
+    local_types: Mapping[str, StaticType],
 ) -> bool:
     if mod.scope is None or fn_sid not in mod.scope.scopes:
         return False
@@ -749,33 +608,35 @@ def _is_total_call(
             if len(call.args) != 1 or call.keywords or has_starred:
                 return False
             return isinstance(
-                _infer_expr_static_type_simple(call.args[0], mod, fn_sid, cfg),
+                _infer_expr_type_flow(call.args[0], mod, fn_sid, cfg, local_types),
                 _NUMERIC_TYPES,
             )
         if short == "range":
-            return _is_total_range_call(call, mod, fn_sid, cfg)
+            return _is_total_range_call(call, mod, fn_sid, cfg, local_types)
         if short == "len":
             if len(call.args) != 1 or call.keywords or has_starred:
                 return False
             return isinstance(
-                _infer_expr_static_type_simple(call.args[0], mod, fn_sid, cfg),
+                _infer_expr_type_flow(call.args[0], mod, fn_sid, cfg, local_types),
                 _SIZED_TYPES,
             )
         if short in ("min", "max"):
             if call.keywords or has_starred or len(call.args) < 2:
                 return False
             return all(
-                isinstance(_infer_expr_static_type_simple(a, mod, fn_sid, cfg), _NUMERIC_TYPES)
+                isinstance(_infer_expr_type_flow(a, mod, fn_sid, cfg, local_types), _NUMERIC_TYPES)
                 for a in call.args
             )
         if short == "sum":
             if has_starred or call.keywords:
                 return False
             if len(call.args) == 1:
-                return _is_total_numeric_iterable(call.args[0], mod, fn_sid, cfg)
+                return _is_total_numeric_iterable(call.args[0], mod, fn_sid, cfg, local_types)
             if len(call.args) == 2:
-                return _is_total_numeric_iterable(call.args[0], mod, fn_sid, cfg) and isinstance(
-                    _infer_expr_static_type_simple(call.args[1], mod, fn_sid, cfg),
+                return _is_total_numeric_iterable(
+                    call.args[0], mod, fn_sid, cfg, local_types
+                ) and isinstance(
+                    _infer_expr_type_flow(call.args[1], mod, fn_sid, cfg, local_types),
                     _NUMERIC_TYPES,
                 )
             return False
@@ -787,9 +648,9 @@ def _is_total_call(
             if len(call.args) == 1:
                 arg0 = call.args[0]
                 if isinstance(arg0, ast.Call):
-                    return _is_total_range_call(arg0, mod, fn_sid, cfg)
+                    return _is_total_range_call(arg0, mod, fn_sid, cfg, local_types)
                 return isinstance(
-                    _infer_expr_static_type_simple(arg0, mod, fn_sid, cfg),
+                    _infer_expr_type_flow(arg0, mod, fn_sid, cfg, local_types),
                     _ITERABLE_TYPES,
                 )
             return False
@@ -800,7 +661,7 @@ def _is_total_call(
                 return True
             if len(call.args) == 1:
                 return isinstance(
-                    _infer_expr_static_type_simple(call.args[0], mod, fn_sid, cfg),
+                    _infer_expr_type_flow(call.args[0], mod, fn_sid, cfg, local_types),
                     _DICT_LIKE_TYPES,
                 )
             return False
@@ -811,7 +672,7 @@ def _is_total_call(
                 return False
             if any(
                 not isinstance(
-                    _infer_expr_static_type_simple(kw.value, mod, fn_sid, cfg),
+                    _infer_expr_type_flow(kw.value, mod, fn_sid, cfg, local_types),
                     _INT_LIKE_TYPES,
                 )
                 for kw in call.keywords
@@ -819,7 +680,7 @@ def _is_total_call(
                 return False
             if len(call.args) != 1:
                 return False
-            return _is_total_comparable_iterable(call.args[0], mod, fn_sid, cfg)
+            return _is_total_comparable_iterable(call.args[0], mod, fn_sid, cfg, local_types)
         return False
 
     # Workspace callee or stub with unconditional @no_raise.
@@ -855,7 +716,20 @@ def _infer_expr_type_flow(
     if isinstance(expr, ast.Name):
         return local_types.get(expr.id)
     if isinstance(expr, ast.Constant):
-        return _infer_expr_static_type_simple(expr, mod, fn_sid, cfg)
+        val = expr.value
+        if type(val) is bool:
+            return BOOL_T
+        if type(val) is int:
+            return INT_T
+        if type(val) is float:
+            return FLOAT_T
+        if type(val) is str:
+            return STR_T
+        if type(val) is bytes:
+            return BYTES_T
+        if val is None:
+            return NONE_T
+        return None
     if isinstance(expr, ast.UnaryOp):
         inner = _infer_expr_type_flow(expr.operand, mod, fn_sid, cfg, local_types)
         if isinstance(expr.op, ast.Not):
@@ -893,6 +767,16 @@ def _infer_expr_type_flow(
                 return INT_T
             return None
         return None
+    if isinstance(expr, ast.List):
+        if not expr.elts:
+            return EMPTY_LIST_T
+        if any(isinstance(e, ast.Starred) for e in expr.elts):
+            return ListType(UnknownType("unknown"))
+        elem_types = [_infer_expr_type_flow(e, mod, fn_sid, cfg, local_types) for e in expr.elts]
+        if all(t is not None and t == elem_types[0] for t in elem_types):
+            assert elem_types[0] is not None
+            return ListType(elem_types[0])
+        return ListType(UnknownType("unknown"))
     if isinstance(expr, ast.Tuple):
         if not expr.elts:
             return TupleType((), homogeneous=False)
@@ -902,7 +786,38 @@ def _infer_expr_type_flow(
         if all(t is not None for t in elem_types):
             return TupleType(tuple(t for t in elem_types if t is not None), homogeneous=False)
         return TupleType((UnknownType("unknown"),), homogeneous=True)
-    return _infer_expr_static_type_simple(expr, mod, fn_sid, cfg)
+    if isinstance(expr, ast.Set):
+        if any(isinstance(e, ast.Starred) for e in expr.elts):
+            return SetType(UnknownType("unknown"))
+        if not expr.elts:
+            return SetType(UnknownType("unknown"))
+        elem_types = [_infer_expr_type_flow(e, mod, fn_sid, cfg, local_types) for e in expr.elts]
+        if all(t is not None and t == elem_types[0] for t in elem_types):
+            assert elem_types[0] is not None
+            return SetType(elem_types[0])
+        return SetType(UnknownType("unknown"))
+    if isinstance(expr, ast.Dict):
+        if not expr.keys:
+            return EMPTY_DICT_T
+        if any(k is None for k in expr.keys):
+            return DictType(UnknownType("unknown"), UnknownType("unknown"))
+        key_types = [
+            _infer_expr_type_flow(k, mod, fn_sid, cfg, local_types)
+            for k in expr.keys
+            if k is not None
+        ]
+        val_types = [_infer_expr_type_flow(v, mod, fn_sid, cfg, local_types) for v in expr.values]
+        if (
+            all(t is not None and t == key_types[0] for t in key_types)
+            and all(t is not None and t == val_types[0] for t in val_types)
+        ):
+            assert key_types[0] is not None and val_types[0] is not None
+            return DictType(key_types[0], val_types[0])
+        return DictType(UnknownType("unknown"), UnknownType("unknown"))
+    if isinstance(expr, ast.Call):
+        if _is_total_range_call(expr, mod, fn_sid, cfg, local_types):
+            return SequenceType(INT_T)
+    return None
 
 
 def _is_provably_hashable_type(t: StaticType | None) -> bool:
@@ -1096,7 +1011,7 @@ def _stmts_may_raise_at_runtime(
                     return True
             return False
         if isinstance(node, ast.Call):
-            if not _is_total_call(node, mod, fn_sid, callgraph, stubs, cfg):
+            if not _is_total_call(node, mod, fn_sid, callgraph, stubs, cfg, ltypes):
                 return True
             if not isinstance(node.func, ast.Name):
                 return True
@@ -1125,7 +1040,7 @@ def _stmts_may_raise_at_runtime(
                     return True
                 is_range_gen = (
                     isinstance(gen.iter, ast.Call)
-                    and _is_total_range_call(gen.iter, mod, fn_sid, cfg)
+                    and _is_total_range_call(gen.iter, mod, fn_sid, cfg, comp_ltypes)
                     and isinstance(gen.target, ast.Name)
                 )
                 if is_range_gen and isinstance(gen.target, ast.Name):
@@ -1250,7 +1165,7 @@ def _stmts_may_raise_at_runtime(
                     return True
                 is_range_loop = (
                     isinstance(stmt.iter, ast.Call)
-                    and _is_total_range_call(stmt.iter, mod, fn_sid, cfg)
+                    and _is_total_range_call(stmt.iter, mod, fn_sid, cfg, ltypes)
                     and isinstance(stmt.target, ast.Name)
                 )
                 if not is_range_loop:

@@ -77,6 +77,9 @@ from guarantees.analyzer.results import ReasonCode, SourceLocation
 from guarantees.specs import GuaranteeKind
 
 _DOMAIN_GUARDED_MATH_STUBS = frozenset({"math.sqrt", "math.log", "math.log2", "math.isqrt"})
+# CPython's minimum legal non-zero sys.set_int_max_str_digits threshold is 640
+# decimal digits, so integers with |x| < 10**639 cannot trigger ValueError.
+_INT_STR_DIGITS_MIN_OVERFLOW = 10**639
 _BUILTIN_TYPE_CANONICALS = {
     "builtins.bool": "bool",
     "builtins.int": "int",
@@ -2991,11 +2994,15 @@ def _encode_str_repr_symval(
         if record_checks:
             may_v = z3.Bool(ctx.fresh_name("may_str_int_ve"))
             ctx.may_raise_flags.append(may_v)
+            digit_overflow = z3.Or(
+                a.val >= z3.IntVal(_INT_STR_DIGITS_MIN_OVERFLOW),
+                a.val <= z3.IntVal(-_INT_STR_DIGITS_MIN_OVERFLOW),
+            )
             ctx.record_obligation(
                 exc_type="ValueError",
                 reason_code=ReasonCode.UNHANDLED_RAISE,
                 path_cond=cur_path,
-                trigger_cond=may_v,
+                trigger_cond=z3.And(may_v, digit_overflow),
                 location=loc,
                 message=(
                     f"callee `{canon}` may raise `ValueError` on line {loc.line} "

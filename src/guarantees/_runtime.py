@@ -18,7 +18,13 @@ from weakref import WeakKeyDictionary, WeakSet
 
 from guarantees._config import is_runtime_check_enabled
 from guarantees.exceptions import GuaranteeViolationError, InvalidSpecError, safe_repr
-from guarantees.shapes import Shape, get_runtime_shape
+from guarantees.shapes import (
+    Shape,
+    eval_dim_expr,
+    extract_dim_expr_names,
+    get_runtime_shape,
+    solve_single_unknown_linear_dim,
+)
 from guarantees.specs import (
     UNSET,
     GuaranteeKind,
@@ -674,8 +680,7 @@ def _build_wrapper(
             if isinstance(meta, Shape):
                 param_shape_specs.append((pname, meta))
                 for d in meta.dims:
-                    if isinstance(d, str) and d.isidentifier():
-                        sym_dims.add(d)
+                    sym_dims.update(extract_dim_expr_names(d))
 
     fn_param_names = set(sig.parameters.keys())
     val_requires: list[tuple[Callable[..., Any], tuple[inspect.Parameter, ...]]] = []
@@ -718,6 +723,7 @@ def _build_wrapper(
                 )
         if dim_requires:
             dim_pool: dict[str, int] = {}
+            pending_compound: list[tuple[str, int, str, int]] = []
             for pname, shape_spec in param_shape_specs:
                 if pname not in arg_map:
                     continue
@@ -752,6 +758,8 @@ def _build_wrapper(
                                 redacted_keys=redacted,
                             )
                         dim_pool[dim_spec] = dim_val
+                    elif isinstance(dim_spec, str):
+                        pending_compound.append((pname, axis, dim_spec, dim_val))
                     elif isinstance(dim_spec, int) and dim_val != dim_spec:
                         raise GuaranteeViolationError(
                             function=qualname,
@@ -763,7 +771,70 @@ def _build_wrapper(
                             inputs=arg_map,
                             redacted_keys=redacted,
                         )
+            progress = True
+            while progress:
+                progress = False
+                for pname, axis, dim_spec, dim_val in pending_compound:
+                    try:
+                        solved = solve_single_unknown_linear_dim(dim_spec, dim_val, dim_pool)
+                    except ValueError as exc:
+                        raise GuaranteeViolationError(
+                            function=qualname,
+                            guarantee="requires",
+                            detail=f"Argument {pname!r} axis {axis}: {exc}",
+                            inputs=arg_map,
+                            redacted_keys=redacted,
+                        ) from exc
+                    if solved is None:
+                        continue
+                    sym_name, sym_val = solved
+                    prev = dim_pool.get(sym_name)
+                    if prev is not None and prev != sym_val:
+                        raise GuaranteeViolationError(
+                            function=qualname,
+                            guarantee="requires",
+                            detail=(
+                                f"Conflicting runtime sizes for symbolic dimension "
+                                f"{sym_name!r}: {prev} vs {sym_val} "
+                                f"(argument {pname!r}, axis {axis})."
+                            ),
+                            inputs=arg_map,
+                            redacted_keys=redacted,
+                        )
+                    if prev is None:
+                        dim_pool[sym_name] = sym_val
+                        progress = True
+            for pname, axis, dim_spec, dim_val in pending_compound:
+                names = extract_dim_expr_names(dim_spec)
+                if not names.issubset(dim_pool):
+                    continue
+                expected = eval_dim_expr(dim_spec, dim_pool)
+                if expected is None or expected != dim_val:
+                    raise GuaranteeViolationError(
+                        function=qualname,
+                        guarantee="requires",
+                        detail=(
+                            f"Argument {pname!r} axis {axis} has runtime size {dim_val}, "
+                            f"expected {dim_spec!r} ({expected!r})."
+                        ),
+                        inputs=arg_map,
+                        redacted_keys=redacted,
+                    )
             for compiled in dim_requires:
+                _, params = compiled
+                missing = [p.name for p in params if p.name not in dim_pool]
+                if missing:
+                    missing_str = ", ".join(repr(name) for name in missing)
+                    raise GuaranteeViolationError(
+                        function=qualname,
+                        guarantee="requires",
+                        detail=(
+                            f"Could not determine symbolic dimension(s) {missing_str} "
+                            "from runtime shapes."
+                        ),
+                        inputs=arg_map,
+                        redacted_keys=redacted,
+                    )
                 if not _call_predicate(
                     compiled, dim_pool, qualname=qualname, guarantee="requires", redacted=redacted
                 ):

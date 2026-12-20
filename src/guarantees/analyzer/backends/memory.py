@@ -1958,20 +1958,96 @@ def _stmts_alloc_impl(
                             )
                         )
                         return None
-                else:
+                elif isinstance(stmt.op, (ast.Div, ast.FloorDiv, ast.Mod, ast.Pow)):
+                    if not (lk in _NUMERIC_KINDS and rk in _NUMERIC_KINDS):
+                        op_sym = {
+                            ast.Div: "/=",
+                            ast.FloorDiv: "//=",
+                            ast.Mod: "%=",
+                            ast.Pow: "**=",
+                        }[type(stmt.op)]
+                        hints.append(
+                            Hint(
+                                code=ReasonCode.MEMORY_UNPROVEN,
+                                message=(
+                                    f"Cannot bound `{nm} {op_sym} ...` allocation on line {stmt.lineno} "
+                                    f"with operand types `{lk or 'unknown'}` and `{rk or 'unknown'}`."
+                                ),
+                                location=SourceLocation.from_node(fn.filename, stmt),
+                                suggestion="Annotate operands as numeric scalars (`int`/`float`/`bool`).",
+                            )
+                        )
+                        return None
                     synth = ast.BinOp(
                         left=ast.Name(id=nm, ctx=ast.Load()), op=stmt.op, right=stmt.value
                     )
                     _update_binding(stmt.target, synth)
+                    if isinstance(stmt.op, ast.Div) or lk == "float" or rk == "float":
+                        cur.types[nm] = "float"
+                        cur.static_types[nm] = FLOAT_T
+                    elif isinstance(stmt.op, (ast.FloorDiv, ast.Mod)):
+                        cur.types[nm] = "int"
+                        cur.static_types[nm] = INT_T
+                elif isinstance(stmt.op, (ast.LShift, ast.RShift)):
+                    if not (lk in ("int", "bool") and rk in ("int", "bool")):
+                        op_sym = "<<=" if isinstance(stmt.op, ast.LShift) else ">>="
+                        hints.append(
+                            Hint(
+                                code=ReasonCode.MEMORY_UNPROVEN,
+                                message=(
+                                    f"Cannot bound `{nm} {op_sym} ...` allocation on line {stmt.lineno} "
+                                    f"with operand types `{lk or 'unknown'}` and `{rk or 'unknown'}`."
+                                ),
+                                location=SourceLocation.from_node(fn.filename, stmt),
+                                suggestion="Annotate operands as `int` or `bool`.",
+                            )
+                        )
+                        return None
+                    synth = ast.BinOp(
+                        left=ast.Name(id=nm, ctx=ast.Load()), op=stmt.op, right=stmt.value
+                    )
+                    _update_binding(stmt.target, synth)
+                    cur.types[nm] = "int"
+                    cur.static_types[nm] = INT_T
+                else:
+                    hints.append(
+                        Hint(
+                            code=ReasonCode.MEMORY_UNPROVEN,
+                            message=(
+                                f"Cannot bound augmented operator `{type(stmt.op).__name__}` "
+                                f"allocation in `{ast.unparse(stmt)}` on line {stmt.lineno}."
+                            ),
+                            location=SourceLocation.from_node(fn.filename, stmt),
+                            suggestion="Use only supported numeric, bitwise, or sized container operators.",
+                        )
+                    )
+                    return None
             else:
                 if isinstance(
-                    stmt.op, (ast.Add, ast.Mult, ast.BitOr, ast.Sub, ast.BitAnd, ast.BitXor)
+                    stmt.op,
+                    (
+                        ast.Add,
+                        ast.Mult,
+                        ast.BitOr,
+                        ast.Sub,
+                        ast.BitAnd,
+                        ast.BitXor,
+                        ast.Div,
+                        ast.FloorDiv,
+                        ast.Mod,
+                        ast.Pow,
+                        ast.LShift,
+                        ast.RShift,
+                    ),
                 ):
                     lk = _infer_kind(stmt.target, cur, mod, fn_sid, callgraph=callgraph, stubs=stubs)
                     rk = _infer_kind(stmt.value, cur, mod, fn_sid, callgraph=callgraph, stubs=stubs)
                     scalar_ok = (
                         lk in _NUMERIC_KINDS and rk in _NUMERIC_KINDS
-                        if isinstance(stmt.op, (ast.Add, ast.Mult, ast.Sub))
+                        if isinstance(
+                            stmt.op,
+                            (ast.Add, ast.Mult, ast.Sub, ast.Div, ast.FloorDiv, ast.Mod, ast.Pow),
+                        )
                         else lk in ("int", "bool") and rk in ("int", "bool")
                     )
                     if not scalar_ok:
@@ -1982,6 +2058,12 @@ def _stmts_alloc_impl(
                             ast.Sub: "-=",
                             ast.BitAnd: "&=",
                             ast.BitXor: "^=",
+                            ast.Div: "/=",
+                            ast.FloorDiv: "//=",
+                            ast.Mod: "%=",
+                            ast.Pow: "**=",
+                            ast.LShift: "<<=",
+                            ast.RShift: ">>=",
                         }[type(stmt.op)]
                         hints.append(
                             Hint(
@@ -1995,6 +2077,19 @@ def _stmts_alloc_impl(
                             )
                         )
                         return None
+                else:
+                    hints.append(
+                        Hint(
+                            code=ReasonCode.MEMORY_UNPROVEN,
+                            message=(
+                                f"Cannot bound augmented operator `{type(stmt.op).__name__}` "
+                                f"allocation in `{ast.unparse(stmt)}` on line {stmt.lineno}."
+                            ),
+                            location=SourceLocation.from_node(fn.filename, stmt),
+                            suggestion="Restrict non-name augmented assignments to supported numeric scalar operators.",
+                        )
+                    )
+                    return None
                 rn = root_name(stmt.target)
                 if rn is not None:
                     _havoc_mem_state(cur, {rn})
@@ -3697,7 +3792,42 @@ def _expr_alloc_bytes(
                     "Annotate operands as numeric scalars or sized `set`/`frozenset`/`dict` containers.",
                 )
                 return None
-            return _AllocBound(tu, tl)
+            if isinstance(node.op, (ast.Div, ast.FloorDiv, ast.Mod, ast.Pow)):
+                if lk in _NUMERIC_KINDS and rk in _NUMERIC_KINDS:
+                    return _AllocBound(tu, tl)
+                op_sym = {
+                    ast.Div: "/",
+                    ast.FloorDiv: "//",
+                    ast.Mod: "%",
+                    ast.Pow: "**",
+                }[type(node.op)]
+                _note(
+                    ReasonCode.MEMORY_UNPROVEN,
+                    f"Cannot bound `{op_sym}` allocation `{ast.unparse(node)}` on line {node.lineno} "
+                    f"with operand types `{lk or 'unknown'}` and `{rk or 'unknown'}`.",
+                    node,
+                    "Annotate operands as numeric scalars (`int`/`float`/`bool`).",
+                )
+                return None
+            if isinstance(node.op, (ast.LShift, ast.RShift)):
+                if lk in ("int", "bool") and rk in ("int", "bool"):
+                    return _AllocBound(tu, tl)
+                op_sym = "<<" if isinstance(node.op, ast.LShift) else ">>"
+                _note(
+                    ReasonCode.MEMORY_UNPROVEN,
+                    f"Cannot bound `{op_sym}` allocation `{ast.unparse(node)}` on line {node.lineno} "
+                    f"with operand types `{lk or 'unknown'}` and `{rk or 'unknown'}`.",
+                    node,
+                    "Annotate operands as `int` or `bool`.",
+                )
+                return None
+            _note(
+                ReasonCode.MEMORY_UNPROVEN,
+                f"Cannot bound binary operator `{type(node.op).__name__}` allocation in `{ast.unparse(node)}` on line {node.lineno}.",
+                node,
+                "Use only supported numeric, bitwise, or sized container operators.",
+            )
+            return None
 
         if isinstance(node, ast.List):
             tu, tl = z3.IntVal(mem.list_header_bytes), z3.IntVal(mem.list_header_bytes)

@@ -2111,7 +2111,7 @@ def _is_small_nonneg_int_const(expr: ast.expr, *, limit: int = 60) -> bool:
     return val is not None and 0 <= val <= limit
 
 
-def _expr_possible_exceptions(
+def _node_own_exceptions(
     expr: ast.AST | None,
     fn: ParsedFunction,
     cfg: SSACFG,
@@ -2121,8 +2121,27 @@ def _expr_possible_exceptions(
     lock_aliases: Mapping[str, frozenset[str]],
     min_depth: Mapping[str, int],
 ) -> frozenset[str] | None:
-    """Return known raiseable exception names, empty set if provably non-raising, or None if unknown."""
-    if expr is None or isinstance(expr, ast.Constant):
+    """Return exceptions raised by ``expr`` itself after its children evaluate, or None if unknown."""
+    if expr is None or isinstance(
+        expr,
+        (
+            ast.Constant,
+            ast.UnaryOp,
+            ast.Compare,
+            ast.BoolOp,
+            ast.Tuple,
+            ast.List,
+            ast.Set,
+            ast.Dict,
+            ast.IfExp,
+            ast.NamedExpr,
+            ast.ListComp,
+            ast.SetComp,
+            ast.DictComp,
+            ast.GeneratorExp,
+            ast.Lambda,
+        ),
+    ):
         return frozenset()
     if isinstance(expr, ast.Name):
         # Local parameters and bound module globals/locks are assumed defined; NameError possible if unknown.
@@ -2131,15 +2150,7 @@ def _expr_possible_exceptions(
             return frozenset()
         return frozenset({"NameError"})
     if isinstance(expr, ast.BinOp):
-        l_exc = _expr_possible_exceptions(
-            expr.left, fn, cfg, scope, scope_id, mutex_index, lock_aliases, min_depth
-        )
-        r_exc = _expr_possible_exceptions(
-            expr.right, fn, cfg, scope, scope_id, mutex_index, lock_aliases, min_depth
-        )
-        if l_exc is None or r_exc is None:
-            return None
-        out = set(l_exc) | set(r_exc)
+        out: set[str] = set()
         if isinstance(expr.op, (ast.Div, ast.FloorDiv, ast.Mod)):
             if not (isinstance(expr.right, ast.Constant) and expr.right.value not in (0, 0.0, False)):
                 out.add("ZeroDivisionError")
@@ -2166,40 +2177,6 @@ def _expr_possible_exceptions(
             ):
                 out.add("TypeError")
         return frozenset(out)
-    if isinstance(expr, ast.UnaryOp):
-        return _expr_possible_exceptions(
-            expr.operand, fn, cfg, scope, scope_id, mutex_index, lock_aliases, min_depth
-        )
-    if isinstance(expr, ast.Compare):
-        acc: set[str] = set()
-        for sub in (expr.left, *expr.comparators):
-            se = _expr_possible_exceptions(
-                sub, fn, cfg, scope, scope_id, mutex_index, lock_aliases, min_depth
-            )
-            if se is None:
-                return None
-            acc.update(se)
-        return frozenset(acc)
-    if isinstance(expr, ast.BoolOp):
-        acc_b: set[str] = set()
-        for v in expr.values:
-            ve = _expr_possible_exceptions(
-                v, fn, cfg, scope, scope_id, mutex_index, lock_aliases, min_depth
-            )
-            if ve is None:
-                return None
-            acc_b.update(ve)
-        return frozenset(acc_b)
-    if isinstance(expr, (ast.Tuple, ast.List, ast.Set)):
-        acc_c: set[str] = set()
-        for e in expr.elts:
-            ee = _expr_possible_exceptions(
-                e, fn, cfg, scope, scope_id, mutex_index, lock_aliases, min_depth
-            )
-            if ee is None:
-                return None
-            acc_c.update(ee)
-        return frozenset(acc_c)
     if isinstance(expr, ast.Subscript):
         return frozenset({"IndexError", "KeyError", "TypeError"})
     if isinstance(expr, ast.Attribute):
@@ -3081,6 +3058,36 @@ def _analyze_fn_concurrency(
         ]
     ] = []
 
+    def _merge_branch_maps(
+        out_min: dict[str, int],
+        out_max: dict[str, int],
+        out_la: dict[str, frozenset[str]],
+        out_sa: dict[str, frozenset[str]],
+        b_min: dict[str, int],
+        b_max: dict[str, int],
+        b_la: dict[str, frozenset[str]],
+        b_sa: dict[str, frozenset[str]],
+    ) -> None:
+        all_k = set(out_min) | set(b_min) | set(out_max) | set(b_max)
+        new_min = {
+            k: min(out_min.get(k, 0), b_min.get(k, 0))
+            for k in all_k
+            if min(out_min.get(k, 0), b_min.get(k, 0)) > 0
+        }
+        new_max = {
+            k: max(out_max.get(k, 0), b_max.get(k, 0))
+            for k in all_k
+            if max(out_max.get(k, 0), b_max.get(k, 0)) > 0
+        }
+        out_min.clear()
+        out_min.update(new_min)
+        out_max.clear()
+        out_max.update(new_max)
+        for k, v in b_la.items():
+            out_la[k] = out_la.get(k, frozenset()) | v
+        for k, v in b_sa.items():
+            out_sa[k] = out_sa.get(k, frozenset()) | v
+
     def _scan_expr(
         expr: ast.AST,
         min_d: dict[str, int],
@@ -3092,10 +3099,41 @@ def _analyze_fn_concurrency(
         *,
         is_call_target: bool = False,
         skip_acquire_call_id: int | None = None,
+        route_exc: Callable[
+            [
+                frozenset[str] | None,
+                SourceLocation,
+                dict[str, int],
+                dict[str, int],
+                dict[str, frozenset[str]],
+                dict[str, frozenset[str]],
+                bool,
+            ],
+            None,
+        ]
+        | None = None,
     ) -> bool:
         """Scan ``expr`` in evaluation order; returns True if an unresolvable lock was acquired."""
         dyn_acquired = False
         must = frozenset(k for k, v in min_d.items() if v > 0)
+
+        def _emit_own(
+            node: ast.AST,
+            dyn_now: bool,
+            c_min: dict[str, int] | None = None,
+            c_max: dict[str, int] | None = None,
+            c_la: dict[str, frozenset[str]] | None = None,
+            c_sa: dict[str, frozenset[str]] | None = None,
+        ) -> None:
+            if route_exc is None:
+                return
+            use_min = min_d if c_min is None else c_min
+            use_max = max_d if c_max is None else c_max
+            use_la = lock_al if c_la is None else c_la
+            use_sa = shared_al if c_sa is None else c_sa
+            own = _node_own_exceptions(node, fn, cfg, scope, scope_id, mutex_index, use_la, use_min)
+            if own is None or own:
+                route_exc(own, _loc(node), use_min, use_max, use_la, use_sa, under_dyn or dyn_now)
 
         if isinstance(expr, ast.Constant):
             return False
@@ -3108,7 +3146,82 @@ def _analyze_fn_concurrency(
                 else:
                     for sh in sorted(_shared_targets_of_name(expr.id, {}, scope_id)):
                         _record_access(sh, must, _loc(expr), is_write=False, under_dyn=under_dyn)
+                _emit_own(expr, dyn_acquired)
             return False
+        if isinstance(expr, ast.BinOp):
+            dyn_acquired |= _scan_expr(
+                expr.left, min_d, max_d, lock_al, shared_al, under_dyn, scope_id, route_exc=route_exc
+            )
+            dyn_acquired |= _scan_expr(
+                expr.right, min_d, max_d, lock_al, shared_al, under_dyn or dyn_acquired, scope_id, route_exc=route_exc
+            )
+            _emit_own(expr, dyn_acquired)
+            return dyn_acquired
+        if isinstance(expr, ast.BoolOp):
+            # Each operand sees locks acquired by earlier operands on the non-short-circuiting path;
+            # post-expression state joins all short-circuit exits with the full path.
+            cur_min, cur_max = dict(min_d), dict(max_d)
+            cur_la, cur_sa = dict(lock_al), dict(shared_al)
+            cur_dyn = False
+            out_min: dict[str, int] = {}
+            out_max: dict[str, int] = {}
+            out_la: dict[str, frozenset[str]] = {}
+            out_sa: dict[str, frozenset[str]] = {}
+            out_dyn = False
+            for i, v in enumerate(expr.values):
+                cur_dyn |= _scan_expr(
+                    v, cur_min, cur_max, cur_la, cur_sa, under_dyn or cur_dyn, scope_id, route_exc=route_exc
+                )
+                if i == 0:
+                    out_min, out_max = dict(cur_min), dict(cur_max)
+                    out_la, out_sa = dict(cur_la), dict(cur_sa)
+                    out_dyn = cur_dyn
+                else:
+                    _merge_branch_maps(out_min, out_max, out_la, out_sa, cur_min, cur_max, cur_la, cur_sa)
+                    out_dyn = out_dyn or cur_dyn
+            min_d.clear()
+            min_d.update(out_min)
+            max_d.clear()
+            max_d.update(out_max)
+            lock_al.clear()
+            lock_al.update(out_la)
+            shared_al.clear()
+            shared_al.update(out_sa)
+            return out_dyn
+        if isinstance(expr, ast.IfExp):
+            dyn_acquired |= _scan_expr(
+                expr.test, min_d, max_d, lock_al, shared_al, under_dyn, scope_id, route_exc=route_exc
+            )
+            b_min, b_max = dict(min_d), dict(max_d)
+            b_la, b_sa = dict(lock_al), dict(shared_al)
+            b_dyn = dyn_acquired | _scan_expr(
+                expr.body, b_min, b_max, b_la, b_sa, under_dyn or dyn_acquired, scope_id, route_exc=route_exc
+            )
+            e_min, e_max = dict(min_d), dict(max_d)
+            e_la, e_sa = dict(lock_al), dict(shared_al)
+            e_dyn = dyn_acquired | _scan_expr(
+                expr.orelse, e_min, e_max, e_la, e_sa, under_dyn or dyn_acquired, scope_id, route_exc=route_exc
+            )
+            _merge_branch_maps(b_min, b_max, b_la, b_sa, e_min, e_max, e_la, e_sa)
+            min_d.clear()
+            min_d.update(b_min)
+            max_d.clear()
+            max_d.update(b_max)
+            lock_al.clear()
+            lock_al.update(b_la)
+            shared_al.clear()
+            shared_al.update(b_sa)
+            return b_dyn or e_dyn
+        if isinstance(expr, ast.Dict):
+            for k, v in zip(expr.keys, expr.values):
+                if k is not None:
+                    dyn_acquired |= _scan_expr(
+                        k, min_d, max_d, lock_al, shared_al, under_dyn or dyn_acquired, scope_id, route_exc=route_exc
+                    )
+                dyn_acquired |= _scan_expr(
+                    v, min_d, max_d, lock_al, shared_al, under_dyn or dyn_acquired, scope_id, route_exc=route_exc
+                )
+            return dyn_acquired
         if isinstance(expr, ast.Subscript):
             # Dereferencing a local alias to a shared container reads the underlying shared state.
             if isinstance(expr.ctx, ast.Load):
@@ -3116,17 +3229,19 @@ def _analyze_fn_concurrency(
                     if isinstance(expr.value, ast.Name) and expr.value.id in shared_al:
                         _record_access(sh, must, _loc(expr), is_write=False, under_dyn=under_dyn)
             dyn_acquired |= _scan_expr(
-                expr.value, min_d, max_d, lock_al, shared_al, under_dyn, scope_id
+                expr.value, min_d, max_d, lock_al, shared_al, under_dyn, scope_id, route_exc=route_exc
             )
             dyn_acquired |= _scan_expr(
-                expr.slice, min_d, max_d, lock_al, shared_al, under_dyn or dyn_acquired, scope_id
+                expr.slice, min_d, max_d, lock_al, shared_al, under_dyn or dyn_acquired, scope_id, route_exc=route_exc
             )
+            _emit_own(expr, dyn_acquired)
             return dyn_acquired
         if isinstance(expr, ast.Attribute):
             if isinstance(expr.ctx, ast.Load) and not is_call_target:
                 if isinstance(expr.value, ast.Name) and expr.value.id in shared_al:
                     for sh in sorted(shared_al[expr.value.id]):
                         _record_access(sh, must, _loc(expr), is_write=False, under_dyn=under_dyn)
+                    _emit_own(expr, dyn_acquired)
                     return False
                 inst = _instance_field_of_attr(expr, scope_id)
                 if inst is not None:
@@ -3138,6 +3253,7 @@ def _analyze_fn_concurrency(
                         under_dyn=under_dyn,
                         expected_recv=inst[1],
                     )
+                    _emit_own(expr, dyn_acquired)
                     return False
                 chain = extract_attr_chain(expr)
                 if chain is not None:
@@ -3151,6 +3267,7 @@ def _analyze_fn_concurrency(
                                 is_write=False,
                                 under_dyn=under_dyn,
                             )
+                        _emit_own(expr, dyn_acquired)
                         return False
                     if rref.kind == "import" and rref.canonical is not None:
                         full = ".".join([rref.canonical, *chain[1:]])
@@ -3158,8 +3275,9 @@ def _analyze_fn_concurrency(
                             full, mutex_index, callgraph
                         ):
                             _record_access(full, must, _loc(expr), is_write=False, under_dyn=under_dyn)
+                        _emit_own(expr, dyn_acquired)
                         return False
-            return _scan_expr(
+            dyn_acquired |= _scan_expr(
                 expr.value,
                 min_d,
                 max_d,
@@ -3169,10 +3287,14 @@ def _analyze_fn_concurrency(
                 scope_id,
                 is_call_target=is_call_target,
                 skip_acquire_call_id=skip_acquire_call_id,
+                route_exc=route_exc,
             )
+            if not is_call_target:
+                _emit_own(expr, dyn_acquired)
+            return dyn_acquired
         if isinstance(expr, ast.NamedExpr):
             dyn_acquired |= _scan_expr(
-                expr.value, min_d, max_d, lock_al, shared_al, under_dyn, scope_id
+                expr.value, min_d, max_d, lock_al, shared_al, under_dyn, scope_id, route_exc=route_exc
             )
             _record_write_ast(
                 expr.target,
@@ -3194,6 +3316,7 @@ def _analyze_fn_concurrency(
                 dyn_acquired |= _scan_expr(
                     gen.iter, min_d, max_d, lock_al if gi == 0 else comp_la,
                     shared_al if gi == 0 else comp_sa, under_dyn or dyn_acquired, iter_sid,
+                    route_exc=route_exc,
                 )
                 sh_elem = _expr_shared_origins(gen.iter, comp_sa, iter_sid)
                 for tname, _ in collect_target_names(gen.target):
@@ -3204,43 +3327,60 @@ def _analyze_fn_concurrency(
                         comp_sa.pop(tname, None)
                 for cond in gen.ifs:
                     dyn_acquired |= _scan_expr(
-                        cond, min_d, max_d, comp_la, comp_sa, under_dyn or dyn_acquired, child_sid
+                        cond, min_d, max_d, comp_la, comp_sa, under_dyn or dyn_acquired, child_sid,
+                        route_exc=route_exc,
                     )
             if isinstance(expr, ast.DictComp):
                 dyn_acquired |= _scan_expr(
-                    expr.key, min_d, max_d, comp_la, comp_sa, under_dyn or dyn_acquired, child_sid
+                    expr.key, min_d, max_d, comp_la, comp_sa, under_dyn or dyn_acquired, child_sid,
+                    route_exc=route_exc,
                 )
                 dyn_acquired |= _scan_expr(
-                    expr.value, min_d, max_d, comp_la, comp_sa, under_dyn or dyn_acquired, child_sid
+                    expr.value, min_d, max_d, comp_la, comp_sa, under_dyn or dyn_acquired, child_sid,
+                    route_exc=route_exc,
                 )
             else:
                 dyn_acquired |= _scan_expr(
-                    expr.elt, min_d, max_d, comp_la, comp_sa, under_dyn or dyn_acquired, child_sid
+                    expr.elt, min_d, max_d, comp_la, comp_sa, under_dyn or dyn_acquired, child_sid,
+                    route_exc=route_exc,
                 )
             return dyn_acquired
         if isinstance(expr, ast.Lambda):
             for d in expr.args.defaults:
-                dyn_acquired |= _scan_expr(d, min_d, max_d, lock_al, shared_al, under_dyn, scope_id)
+                dyn_acquired |= _scan_expr(
+                    d, min_d, max_d, lock_al, shared_al, under_dyn, scope_id, route_exc=route_exc
+                )
             for d in expr.args.kw_defaults:
                 if d is not None:
-                    dyn_acquired |= _scan_expr(d, min_d, max_d, lock_al, shared_al, under_dyn, scope_id)
+                    dyn_acquired |= _scan_expr(
+                        d, min_d, max_d, lock_al, shared_al, under_dyn, scope_id, route_exc=route_exc
+                    )
             return dyn_acquired
         if isinstance(expr, ast.Call):
             loc = _loc(expr)
             # Check explicit lock.acquire() / lock.release() calls inside ANY expression.
             if isinstance(expr.func, ast.Attribute) and expr.func.attr in ("acquire", "release"):
                 for a in expr.args:
-                    dyn_acquired |= _scan_expr(a, min_d, max_d, lock_al, shared_al, under_dyn, scope_id)
+                    dyn_acquired |= _scan_expr(
+                        a, min_d, max_d, lock_al, shared_al, under_dyn or dyn_acquired, scope_id,
+                        route_exc=route_exc,
+                    )
                 for kw in expr.keywords:
-                    dyn_acquired |= _scan_expr(kw.value, min_d, max_d, lock_al, shared_al, under_dyn, scope_id)
+                    dyn_acquired |= _scan_expr(
+                        kw.value, min_d, max_d, lock_al, shared_al, under_dyn or dyn_acquired, scope_id,
+                        route_exc=route_exc,
+                    )
                 if id(expr) == skip_acquire_call_id:
+                    _emit_own(expr, dyn_acquired)
                     return dyn_acquired
                 lks = _resolve_lock_expr(expr.func.value, lock_al, fn, mod, scope, scope_id, mutex_index)
                 recv_txt = ast.unparse(expr.func.value)
                 if expr.func.attr == "acquire":
                     if not lks or _DYNAMIC_SENTINEL in lks:
+                        _emit_own(expr, True)
                         _record_dyn(recv_txt, loc)
                         return True
+                    _emit_own(expr, dyn_acquired)
                     non_blk = _is_nonblocking_or_timed_acquire(expr)
                     _do_acquire(
                         lks,
@@ -3254,8 +3394,10 @@ def _analyze_fn_concurrency(
                     return dyn_acquired
                 else:
                     if not lks or _DYNAMIC_SENTINEL in lks:
+                        _emit_own(expr, dyn_acquired)
                         _record_dyn(recv_txt, loc)
                         return dyn_acquired
+                    _emit_own(expr, dyn_acquired)
                     _do_release(lks, loc, recv_txt, min_d, max_d)
                     return dyn_acquired
 
@@ -3277,16 +3419,19 @@ def _analyze_fn_concurrency(
                         )
                     else:
                         dyn_acquired |= _scan_expr(
-                            a, min_d, max_d, lock_al, shared_al, under_dyn, scope_id
+                            a, min_d, max_d, lock_al, shared_al, under_dyn or dyn_acquired, scope_id,
+                            route_exc=route_exc,
                         )
                 for kw in expr.keywords:
                     dyn_acquired |= _scan_expr(
-                        kw.value, min_d, max_d, lock_al, shared_al, under_dyn, scope_id
+                        kw.value, min_d, max_d, lock_al, shared_al, under_dyn or dyn_acquired, scope_id,
+                        route_exc=route_exc,
                     )
                 if not is_unbound_builtin:
                     _scan_write_base(
                         expr.func.value, loc, must, min_d, max_d, lock_al, shared_al, under_dyn, scope_id
                     )
+                _emit_own(expr, dyn_acquired)
                 return dyn_acquired
 
             # Evaluate call receiver & arguments first.
@@ -3300,18 +3445,19 @@ def _analyze_fn_concurrency(
                     under_dyn,
                     scope_id,
                     is_call_target=True,
+                    route_exc=route_exc,
                 )
             elif not isinstance(expr.func, ast.Name):
                 dyn_acquired |= _scan_expr(
-                    expr.func, min_d, max_d, lock_al, shared_al, under_dyn, scope_id
+                    expr.func, min_d, max_d, lock_al, shared_al, under_dyn, scope_id, route_exc=route_exc
                 )
             for a in expr.args:
                 dyn_acquired |= _scan_expr(
-                    a, min_d, max_d, lock_al, shared_al, under_dyn or dyn_acquired, scope_id
+                    a, min_d, max_d, lock_al, shared_al, under_dyn or dyn_acquired, scope_id, route_exc=route_exc
                 )
             for kw in expr.keywords:
                 dyn_acquired |= _scan_expr(
-                    kw.value, min_d, max_d, lock_al, shared_al, under_dyn or dyn_acquired, scope_id
+                    kw.value, min_d, max_d, lock_al, shared_al, under_dyn or dyn_acquired, scope_id, route_exc=route_exc
                 )
 
             # Resolve workspace callee (intra-module AND cross-module!).
@@ -3320,6 +3466,7 @@ def _analyze_fn_concurrency(
             if ckey is not None and ckey in callgraph.functions:
                 callee_fn, callee_mod = callgraph.functions[ckey]
                 if callee_mod.scope is None:
+                    _emit_own(expr, dyn_acquired)
                     data.unsupported.append(
                         (
                             ReasonCode.UNSUPPORTED_CONSTRUCT,
@@ -3436,6 +3583,7 @@ def _analyze_fn_concurrency(
 
                 if ckey in active:
                     # Recursive edge: check SCC locks_may_acquire + passed lock aliases using remapped locks.
+                    _emit_own(expr, dyn_acquired)
                     may_acq = set(locks_may_acquire.get(ckey, ()))
                     for passed_lks in remapped_c_lock_al.values():
                         may_acq.update(lk for lk in passed_lks if lk != _DYNAMIC_SENTINEL)
@@ -3588,12 +3736,14 @@ def _analyze_fn_concurrency(
                         _scan_write_base(
                             base, loc, must, min_d, max_d, lock_al, shared_al, under_dyn, scope_id
                         )
+            _emit_own(expr, dyn_acquired)
             return dyn_acquired
 
         for child in ast.iter_child_nodes(expr):
             if isinstance(child, ast.expr):
                 dyn_acquired |= _scan_expr(
-                    child, min_d, max_d, lock_al, shared_al, under_dyn or dyn_acquired, scope_id
+                    child, min_d, max_d, lock_al, shared_al, under_dyn or dyn_acquired, scope_id,
+                    route_exc=route_exc,
                 )
         return dyn_acquired
 
@@ -3699,78 +3849,54 @@ def _analyze_fn_concurrency(
                 )
                 _route_exception(exc_names, exc_loc, exc_snap)
 
-        def _check_may_raise(ins: object) -> None:
-            sid = getattr(ins, "scope_id", 0) or fn_sid
-            if isinstance(ins, (PhiInstr, JumpInstr, ScopeDeclInstr, TryPushInstr, TryPopInstr, ExceptMatchInstr, WithExitInstr)):
-                return
-            if isinstance(ins, RaiseInstr):
-                return  # Handled explicitly when executing RaiseInstr.
-            if isinstance(ins, ReturnInstr):
-                if ins.value is None:
-                    return
-                excs = _expr_possible_exceptions(
-                    ins.value, fn, cfg, scope, sid, mutex_index, lock_al, min_d
-                )
-            elif isinstance(ins, AssignInstr):
-                if ins.is_ann_only or ins.expr is None:
-                    return
-                excs = _expr_possible_exceptions(
-                    ins.expr, fn, cfg, scope, sid, mutex_index, lock_al, min_d
-                )
-            elif isinstance(ins, ExprInstr):
-                excs = _expr_possible_exceptions(
-                    ins.expr, fn, cfg, scope, sid, mutex_index, lock_al, min_d
-                )
-            elif isinstance(ins, BranchInstr):
-                excs = _expr_possible_exceptions(
-                    ins.cond, fn, cfg, scope, sid, mutex_index, lock_al, min_d
-                )
-            elif isinstance(ins, AssertInstr):
-                excs = frozenset({"AssertionError"})
-            elif isinstance(ins, WithEnterInstr):
-                lks = _resolve_lock_expr(ins.context_expr, lock_al, fn, mod, scope, sid, mutex_index)
-                if lks and _DYNAMIC_SENTINEL not in lks and ins.optional_var is None:
-                    return
-                excs = None
-            elif isinstance(ins, AugAssignInstr):
-                excs = _expr_possible_exceptions(
-                    ins.value, fn, cfg, scope, sid, mutex_index, lock_al, min_d
-                )
-                aug_excs: set[str] = set()
-                if isinstance(ins.op, (ast.Div, ast.FloorDiv, ast.Mod)):
-                    if not (
-                        isinstance(ins.value, ast.Constant)
-                        and ins.value.value not in (0, 0.0, False)
-                        and (
-                            type(ins.value.value) is int
-                            or (type(ins.value.value) is float and math.isfinite(ins.value.value))
-                        )
-                    ):
-                        aug_excs.add("ZeroDivisionError")
-                elif isinstance(ins.op, ast.LShift):
-                    if not _is_small_nonneg_int_const(ins.value):
-                        aug_excs.update(("ValueError", "OverflowError"))
-                elif isinstance(ins.op, ast.RShift):
-                    if not _is_nonneg_int_const(ins.value):
-                        aug_excs.add("ValueError")
-                elif isinstance(ins.op, ast.Pow):
-                    if not _is_small_nonneg_int_const(ins.value):
-                        aug_excs.update(("ZeroDivisionError", "OverflowError", "ValueError"))
-                if isinstance(ins.target_ast, ast.Subscript):
-                    aug_excs.update(("IndexError", "KeyError"))
-                if aug_excs:
-                    excs = None if excs is None else (excs | frozenset(aug_excs))
-            elif isinstance(ins, (IndexSetInstr, AttrSetInstr, UnpackAssignInstr, DeleteInstr, ForIterStepInstr, MatchCaseInstr, ImportInstr, FuncOrClassDefInstr)):
-                excs = None
-            else:
-                return
-            if excs is None or excs:
-                _route_exception(excs, getattr(ins, "location", fn.location), _snapshot())
+        def _route_expr_exc(
+            excs: frozenset[str] | None,
+            eloc: SourceLocation,
+            c_min: dict[str, int],
+            c_max: dict[str, int],
+            c_la: dict[str, frozenset[str]],
+            c_sa: dict[str, frozenset[str]],
+            c_dyn: bool,
+        ) -> None:
+            snap = _LockState(
+                min_depth=_pack_depths(c_min),
+                max_depth=_pack_depths(c_max),
+                lock_aliases=_pack_aliases(c_la),
+                shared_aliases=_pack_aliases(c_sa),
+                with_locks=tuple(sorted(with_locks.items())),
+                with_dyn=frozenset(with_dyn),
+                dyn_acq=c_dyn,
+            )
+            _route_exception(excs, eloc, snap)
+
+        def _aug_assign_own_exceptions(ins: AugAssignInstr) -> frozenset[str]:
+            aug_excs: set[str] = set()
+            if isinstance(ins.op, (ast.Div, ast.FloorDiv, ast.Mod)):
+                if not (
+                    isinstance(ins.value, ast.Constant)
+                    and ins.value.value not in (0, 0.0, False)
+                    and (
+                        type(ins.value.value) is int
+                        or (type(ins.value.value) is float and math.isfinite(ins.value.value))
+                    )
+                ):
+                    aug_excs.add("ZeroDivisionError")
+            elif isinstance(ins.op, ast.LShift):
+                if not _is_small_nonneg_int_const(ins.value):
+                    aug_excs.update(("ValueError", "OverflowError"))
+            elif isinstance(ins.op, ast.RShift):
+                if not _is_nonneg_int_const(ins.value):
+                    aug_excs.add("ValueError")
+            elif isinstance(ins.op, ast.Pow):
+                if not _is_small_nonneg_int_const(ins.value):
+                    aug_excs.update(("ZeroDivisionError", "OverflowError", "ValueError"))
+            if isinstance(ins.target_ast, ast.Subscript):
+                aug_excs.update(("IndexError", "KeyError"))
+            return frozenset(aug_excs)
 
         for ins in bb.instrs:
             callee_exc_exits.clear()
             try:
-                _check_may_raise(ins)
                 sid = getattr(ins, "scope_id", 0) or fn_sid
                 under_dyn = dyn_acq or bool(with_dyn)
 
@@ -3783,13 +3909,22 @@ def _analyze_fn_concurrency(
                     # Scan subexpressions inside context_expr only when it is not a direct lock reference.
                     lks = _resolve_lock_expr(ins.context_expr, lock_al, fn, mod, scope, sid, mutex_index)
                     is_known_non_mutex = _is_known_non_mutex_expr(ins.context_expr, mod, scope, sid)
+                    if not (lks and _DYNAMIC_SENTINEL not in lks and ins.optional_var is None):
+                        if not (not lks or _DYNAMIC_SENTINEL in lks):
+                            _route_exception(None, ins.location, _snapshot())
                     if ins.is_async:
+                        _route_exception(None, ins.location, _snapshot())
                         _record_dyn(ast.unparse(ins.context_expr), ins.location)
                         if not is_known_non_mutex:
                             with_dyn.add(ins.with_id)
                     elif not lks or _DYNAMIC_SENTINEL in lks:
-                        _scan_expr(ins.context_expr, min_d, max_d, lock_al, shared_al, under_dyn, sid)
+                        if _scan_expr(
+                            ins.context_expr, min_d, max_d, lock_al, shared_al, under_dyn, sid,
+                            route_exc=_route_expr_exc,
+                        ):
+                            dyn_acq = True
                         _flush_callee_exc_exits()
+                        _route_exception(None, ins.location, _snapshot())
                         _record_dyn(ast.unparse(ins.context_expr), ins.location)
                         if not is_known_non_mutex:
                             with_dyn.add(ins.with_id)
@@ -3824,7 +3959,10 @@ def _analyze_fn_concurrency(
                 if isinstance(ins, AssignInstr):
                     if ins.is_ann_only or ins.expr is None:
                         continue
-                    if _scan_expr(ins.expr, min_d, max_d, lock_al, shared_al, under_dyn, sid):
+                    if _scan_expr(
+                        ins.expr, min_d, max_d, lock_al, shared_al, under_dyn, sid,
+                        route_exc=_route_expr_exc,
+                    ):
                         dyn_acq = True
                     if not ins.is_synthetic:
                         tgt_node = ast.Name(id=ins.target.name, ctx=ast.Store())
@@ -3842,15 +3980,25 @@ def _analyze_fn_concurrency(
                             shared_al[ins.target.name] = ns
                     continue
                 if isinstance(ins, UnpackAssignInstr):
-                    if _scan_expr(ins.expr, min_d, max_d, lock_al, shared_al, under_dyn, sid):
+                    if _scan_expr(
+                        ins.expr, min_d, max_d, lock_al, shared_al, under_dyn, sid,
+                        route_exc=_route_expr_exc,
+                    ):
                         dyn_acq = True
+                    _route_exception(None, ins.location, _snapshot())
                     _record_unpack_target(
                         ins.target, ins.expr, min_d, max_d, lock_al, shared_al, dyn_acq or bool(with_dyn), sid, ins.location
                     )
                     continue
                 if isinstance(ins, AugAssignInstr):
-                    if _scan_expr(ins.value, min_d, max_d, lock_al, shared_al, under_dyn, sid):
+                    if _scan_expr(
+                        ins.value, min_d, max_d, lock_al, shared_al, under_dyn, sid,
+                        route_exc=_route_expr_exc,
+                    ):
                         dyn_acq = True
+                    aug_excs = _aug_assign_own_exceptions(ins)
+                    if aug_excs:
+                        _route_exception(aug_excs, ins.location, _snapshot())
                     cur_dyn = dyn_acq or bool(with_dyn)
                     if isinstance(ins.target_ast, ast.Name):
                         # Also handle `alias += [1]` where `alias` aliases a shared mutable container.
@@ -3860,26 +4008,39 @@ def _analyze_fn_concurrency(
                     _record_write_ast(ins.target_ast, min_d, max_d, lock_al, shared_al, cur_dyn, sid)
                     continue
                 if isinstance(ins, IndexSetInstr):
-                    if _scan_expr(ins.value, min_d, max_d, lock_al, shared_al, under_dyn, sid):
+                    if _scan_expr(
+                        ins.value, min_d, max_d, lock_al, shared_al, under_dyn, sid,
+                        route_exc=_route_expr_exc,
+                    ):
                         dyn_acq = True
+                    _route_exception(None, ins.location, _snapshot())
                     _record_write_ast(
                         ins.target_ast, min_d, max_d, lock_al, shared_al, dyn_acq or bool(with_dyn), sid
                     )
                     continue
                 if isinstance(ins, AttrSetInstr):
-                    if _scan_expr(ins.value, min_d, max_d, lock_al, shared_al, under_dyn, sid):
+                    if _scan_expr(
+                        ins.value, min_d, max_d, lock_al, shared_al, under_dyn, sid,
+                        route_exc=_route_expr_exc,
+                    ):
                         dyn_acq = True
+                    _route_exception(None, ins.location, _snapshot())
                     _record_write_ast(
                         ins.target_ast, min_d, max_d, lock_al, shared_al, dyn_acq or bool(with_dyn), sid
                     )
                     continue
                 if isinstance(ins, DeleteInstr):
+                    _route_exception(None, ins.location, _snapshot())
                     for tgt in ins.targets:
                         _record_write_ast(tgt, min_d, max_d, lock_al, shared_al, under_dyn, sid)
                     continue
                 if isinstance(ins, ForIterStepInstr):
-                    if _scan_expr(ins.iter_expr, min_d, max_d, lock_al, shared_al, under_dyn, sid):
+                    if _scan_expr(
+                        ins.iter_expr, min_d, max_d, lock_al, shared_al, under_dyn, sid,
+                        route_exc=_route_expr_exc,
+                    ):
                         dyn_acq = True
+                    _route_exception(None, ins.location, _snapshot())
                     _record_unpack_target(
                         ins.target,
                         ins.iter_expr,
@@ -3894,15 +4055,25 @@ def _analyze_fn_concurrency(
                     )
                     continue
                 if isinstance(ins, ExprInstr):
-                    if _scan_expr(ins.expr, min_d, max_d, lock_al, shared_al, under_dyn, sid):
+                    if _scan_expr(
+                        ins.expr, min_d, max_d, lock_al, shared_al, under_dyn, sid,
+                        route_exc=_route_expr_exc,
+                    ):
                         dyn_acq = True
                     continue
                 if isinstance(ins, AssertInstr):
-                    if _scan_expr(ins.test, min_d, max_d, lock_al, shared_al, under_dyn, sid):
+                    if _scan_expr(
+                        ins.test, min_d, max_d, lock_al, shared_al, under_dyn, sid,
+                        route_exc=_route_expr_exc,
+                    ):
                         dyn_acq = True
                     if ins.msg is not None:
-                        if _scan_expr(ins.msg, min_d, max_d, lock_al, shared_al, dyn_acq or bool(with_dyn), sid):
+                        if _scan_expr(
+                            ins.msg, min_d, max_d, lock_al, shared_al, dyn_acq or bool(with_dyn), sid,
+                            route_exc=_route_expr_exc,
+                        ):
                             dyn_acq = True
+                    _route_exception(frozenset({"AssertionError"}), ins.location, _snapshot())
                     continue
                 if isinstance(ins, ExceptMatchInstr):
                     if ins.exc_type is not None:
@@ -3935,6 +4106,7 @@ def _analyze_fn_concurrency(
                             under_dyn,
                             sid,
                             skip_acquire_call_id=id(acq_call),
+                            route_exc=_route_expr_exc,
                         ):
                             dyn_acq = True
                         lks = _resolve_lock_expr(
@@ -3969,12 +4141,19 @@ def _analyze_fn_concurrency(
                         edge_out[ins.false_bb if negated else ins.true_bb] = acquired_snap
                         edge_out[ins.true_bb if negated else ins.false_bb] = false_snap
                     else:
-                        if _scan_expr(ins.cond, min_d, max_d, lock_al, shared_al, under_dyn, sid):
+                        if _scan_expr(
+                            ins.cond, min_d, max_d, lock_al, shared_al, under_dyn, sid,
+                            route_exc=_route_expr_exc,
+                        ):
                             dyn_acq = True
                     continue
                 if isinstance(ins, MatchCaseInstr):
-                    if _scan_expr(ins.subject, min_d, max_d, lock_al, shared_al, under_dyn, sid):
+                    if _scan_expr(
+                        ins.subject, min_d, max_d, lock_al, shared_al, under_dyn, sid,
+                        route_exc=_route_expr_exc,
+                    ):
                         dyn_acq = True
+                    _route_exception(None, ins.location, _snapshot())
                     cur_dyn = dyn_acq or bool(with_dyn)
                     c_min, c_max = dict(min_d), dict(max_d)
                     c_la, c_sa = dict(lock_al), dict(shared_al)
@@ -4005,7 +4184,10 @@ def _analyze_fn_concurrency(
                             c_sa.pop(bv.name, None)
                     c_dyn = dyn_acq
                     if ins.guard is not None:
-                        if _scan_expr(ins.guard, c_min, c_max, c_la, c_sa, cur_dyn, sid):
+                        if _scan_expr(
+                            ins.guard, c_min, c_max, c_la, c_sa, cur_dyn, sid,
+                            route_exc=_route_expr_exc,
+                        ):
                             c_dyn = True
                     edge_out[ins.true_bb] = _LockState(
                         min_depth=_pack_depths(c_min),
@@ -4021,7 +4203,10 @@ def _analyze_fn_concurrency(
                     continue
                 if isinstance(ins, ReturnInstr):
                     if ins.value is not None:
-                        if _scan_expr(ins.value, min_d, max_d, lock_al, shared_al, under_dyn, sid):
+                        if _scan_expr(
+                            ins.value, min_d, max_d, lock_al, shared_al, under_dyn, sid,
+                            route_exc=_route_expr_exc,
+                        ):
                             dyn_acq = True
                     _check_exit_leaks(max_d, ins.location, "return")
                     if not data.has_normal_exit:
@@ -4043,15 +4228,22 @@ def _analyze_fn_concurrency(
                     continue
                 if isinstance(ins, RaiseInstr):
                     if ins.exc is not None:
-                        if _scan_expr(ins.exc, min_d, max_d, lock_al, shared_al, under_dyn, sid):
+                        if _scan_expr(
+                            ins.exc, min_d, max_d, lock_al, shared_al, under_dyn, sid,
+                            route_exc=_route_expr_exc,
+                        ):
                             dyn_acq = True
                     if ins.cause is not None:
-                        if _scan_expr(ins.cause, min_d, max_d, lock_al, shared_al, dyn_acq or bool(with_dyn), sid):
+                        if _scan_expr(
+                            ins.cause, min_d, max_d, lock_al, shared_al, dyn_acq or bool(with_dyn), sid,
+                            route_exc=_route_expr_exc,
+                        ):
                             dyn_acq = True
                     excs = _raised_exc_names(ins.exc, scope, sid)
                     _route_exception(excs, ins.location, _snapshot())
                     continue
                 if isinstance(ins, ImportInstr):
+                    _route_exception(None, ins.location, _snapshot())
                     for bv in ins.bound_vars:
                         lock_al.pop(bv.name, None)
                         shared_al.pop(bv.name, None)
@@ -4059,13 +4251,14 @@ def _analyze_fn_concurrency(
                 if isinstance(ins, FuncOrClassDefInstr):
                     stmt = ins.stmt
                     for dec in stmt.decorator_list:
-                        _scan_expr(dec, min_d, max_d, lock_al, shared_al, under_dyn, sid)
+                        _scan_expr(dec, min_d, max_d, lock_al, shared_al, under_dyn, sid, route_exc=_route_expr_exc)
                     if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
                         for d in stmt.args.defaults:
-                            _scan_expr(d, min_d, max_d, lock_al, shared_al, under_dyn, sid)
+                            _scan_expr(d, min_d, max_d, lock_al, shared_al, under_dyn, sid, route_exc=_route_expr_exc)
                         for d in stmt.args.kw_defaults:
                             if d is not None:
-                                _scan_expr(d, min_d, max_d, lock_al, shared_al, under_dyn, sid)
+                                _scan_expr(d, min_d, max_d, lock_al, shared_al, under_dyn, sid, route_exc=_route_expr_exc)
+                    _route_exception(None, ins.location, _snapshot())
                     lock_al.pop(ins.target.name, None)
                     shared_al.pop(ins.target.name, None)
             finally:

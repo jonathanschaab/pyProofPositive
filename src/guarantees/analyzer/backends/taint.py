@@ -6,6 +6,7 @@ import ast
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
+from guarantees.analyzer.backends.effects import _RECEIVER_ONLY_MUTATORS
 from guarantees.analyzer.callgraph import CallGraph
 from guarantees.analyzer.exceptions_hierarchy import exception_is_covered, normalize_exc_name
 from guarantees.analyzer.ir import (
@@ -69,6 +70,14 @@ _MAX_WORKLIST_FACTOR = 24
 _MIN_WORKLIST_STEPS = 128
 _MAX_MEMO_ENTRIES = 256
 _MAX_REC_ROUNDS = 16
+_STUB_EFFECT_KINDS: tuple[GuaranteeKind, ...] = (
+    GuaranteeKind.PURE,
+    GuaranteeKind.READ_ONLY,
+    GuaranteeKind.NO_IO,
+    GuaranteeKind.IO,
+    GuaranteeKind.IMPURE,
+    GuaranteeKind.SINK,
+)
 _BUILTIN_CONTAINER_TYPES: frozenset[str] = frozenset({"list", "dict", "set", "bytearray"})
 
 _SCALAR_TYPE_NAMES: frozenset[str] = frozenset(
@@ -1559,21 +1568,55 @@ def _run_taint_cfg(
             return
         cb_ref = scope.resolve_call(cb_expr, scope_id)
         cb_stub = ctx.stubs.lookup(cb_ref.canonical)
-        if cb_stub is not None and (cb_stub.has(GuaranteeKind.IO) or cb_stub.sink_kinds()):
-            fn_has_side_effects = True
-            ctx.has_side_effects = True
-            leaked = elem_val.taint | pc
-            if ctx.mode == "no_leak" and leaked:
-                ctx.add_finding(
-                    TaintFinding(
-                        code=ReasonCode.IMPLICIT_SECRET_LEAK if not elem_val.taint else ReasonCode.SECRET_LEAK,
-                        message=f"secret {sorted(leaked)} flows to callback sink `{cb_stub.canonical_name}`",
-                        location=loc,
-                        kind="sink",
-                        secret_sources=leaked,
+        if cb_stub is not None:
+            is_recv_only = (
+                isinstance(cb_expr, ast.Attribute)
+                and cb_stub.canonical_name in _RECEIVER_ONLY_MUTATORS
+            )
+            if (
+                cb_stub.has(GuaranteeKind.IO)
+                or cb_stub.sink_kinds()
+                or (cb_stub.has(GuaranteeKind.IMPURE) and not is_recv_only)
+            ):
+                fn_has_side_effects = True
+                ctx.has_side_effects = True
+                leaked = elem_val.taint | pc
+                if ctx.mode == "no_leak" and leaked:
+                    is_impure_only = (
+                        cb_stub.has(GuaranteeKind.IMPURE)
+                        and not cb_stub.has(GuaranteeKind.IO)
+                        and not cb_stub.sink_kinds()
                     )
-                )
-            return
+                    ctx.add_finding(
+                        TaintFinding(
+                            code=ReasonCode.IMPLICIT_SECRET_LEAK if not elem_val.taint else ReasonCode.SECRET_LEAK,
+                            message=(
+                                f"secret {sorted(leaked)} flows to callback "
+                                f"{'impure call' if is_impure_only else 'sink'} "
+                                f"`{cb_stub.canonical_name}`"
+                            ),
+                            location=loc,
+                            kind="sink",
+                            secret_sources=leaked,
+                        )
+                    )
+                return
+            if not any(cb_stub.has(k) for k in _STUB_EFFECT_KINDS):
+                fn_has_side_effects = True
+                ctx.has_side_effects = True
+                if ctx.mode == "no_leak":
+                    ctx.add_inconclusive(
+                        Hint(
+                            code=ReasonCode.MISSING_CALLEE_SPEC,
+                            message=(
+                                f"stub `{cb_stub.canonical_name}` has no effect declaration "
+                                "(`@pure`/`@read_only`/`@no_io`/`@io`/`@impure`/`@sink`)"
+                            ),
+                            location=loc,
+                            suggestion=f"Annotate `{cb_stub.canonical_name}` with an explicit effect guarantee.",
+                        )
+                    )
+                return
         target = _resolve_workspace_target(cb_ref, mod, ctx.callgraph)
         if target is not None:
             ckey, cfn, cmod = target
@@ -2198,22 +2241,55 @@ def _run_taint_cfg(
             if isinstance(a, ast.Lambda) and canonical not in ("builtins.map", "builtins.filter", "functools.reduce"):
                 _eval_lambda_cb(a, _TaintVal(combined, frozenset(all_c)), pc, bb, vt, vc, vty, ct, gt, cur_exc_acc, scope_id)
 
-        # 1. Stub I/O & @sink check.
+        # 1. Stub I/O, @impure, @sink, and missing-effect checks.
         stub = ctx.stubs.lookup(canonical)
-        if stub is not None and (stub.has(GuaranteeKind.IO) or stub.sink_kinds()):
-            fn_has_side_effects = True
-            ctx.has_side_effects = True
-            if ctx.mode == "no_leak":
-                leaked = combined | pc
-                if leaked:
-                    is_implicit = not combined and bool(pc)
-                    ctx.add_finding(
-                        TaintFinding(
-                            code=ReasonCode.IMPLICIT_SECRET_LEAK if is_implicit else ReasonCode.SECRET_LEAK,
-                            message=f"secret {sorted(leaked)} flows to external sink `{stub.canonical_name}`",
+        if stub is not None:
+            is_recv_only = (
+                isinstance(call.func, ast.Attribute)
+                and stub.canonical_name in _RECEIVER_ONLY_MUTATORS
+            )
+            if (
+                stub.has(GuaranteeKind.IO)
+                or stub.sink_kinds()
+                or (stub.has(GuaranteeKind.IMPURE) and not is_recv_only)
+            ):
+                fn_has_side_effects = True
+                ctx.has_side_effects = True
+                if ctx.mode == "no_leak":
+                    leaked = combined | pc
+                    if leaked:
+                        is_implicit = not combined and bool(pc)
+                        is_impure_only = (
+                            stub.has(GuaranteeKind.IMPURE)
+                            and not stub.has(GuaranteeKind.IO)
+                            and not stub.sink_kinds()
+                        )
+                        ctx.add_finding(
+                            TaintFinding(
+                                code=ReasonCode.IMPLICIT_SECRET_LEAK if is_implicit else ReasonCode.SECRET_LEAK,
+                                message=(
+                                    f"secret {sorted(leaked)} flows to "
+                                    f"{'impure call' if is_impure_only else 'external sink'} "
+                                    f"`{stub.canonical_name}`"
+                                ),
+                                location=loc,
+                                kind="sink",
+                                secret_sources=leaked,
+                            )
+                        )
+            elif not any(stub.has(k) for k in _STUB_EFFECT_KINDS):
+                fn_has_side_effects = True
+                ctx.has_side_effects = True
+                if ctx.mode == "no_leak":
+                    ctx.add_inconclusive(
+                        Hint(
+                            code=ReasonCode.MISSING_CALLEE_SPEC,
+                            message=(
+                                f"stub `{stub.canonical_name}` has no effect declaration "
+                                "(`@pure`/`@read_only`/`@no_io`/`@io`/`@impure`/`@sink`)"
+                            ),
                             location=loc,
-                            kind="sink",
-                            secret_sources=leaked,
+                            suggestion=f"Annotate `{stub.canonical_name}` with an explicit effect guarantee.",
                         )
                     )
 
