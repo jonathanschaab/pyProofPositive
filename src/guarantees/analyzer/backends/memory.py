@@ -2984,6 +2984,7 @@ def _prepare_loop_mem_state(
     chunk_lens: dict[str, Any | None] = {}
     bad_vars: set[str] = set()
     reassigned_vars: set[str] = set()
+    shrunk_or_reassigned: set[str] = set()
 
     def _add_chunk(nm: str, c: Any | None, mult: Any | None) -> None:
         if nm in bad_vars:
@@ -3048,9 +3049,13 @@ def _prepare_loop_mem_state(
                                 total_al = total_al + al
                             for al_name in aliases:
                                 _add_chunk(al_name, total_al, mult)
+                    else:
+                        shrunk_or_reassigned.update(aliases)
             if not _is_known_container_mut_call(expr, mod, fn_sid, base.types):
                 for an in _callee_mutated_arg_roots(expr, callee_mut):
-                    bad_vars.update(_alias_peers(an, alias_map, include_self=True))
+                    peers = _alias_peers(an, alias_map, include_self=True)
+                    bad_vars.update(peers)
+                    shrunk_or_reassigned.update(peers)
         for ch in ast.iter_child_nodes(expr):
             _walk_expr(ch, mult, cur_inv)
 
@@ -3111,6 +3116,8 @@ def _prepare_loop_mem_state(
                 _walk_expr(stmt.value, mult, cur_inv)
                 if isinstance(stmt.target, ast.Name):
                     nm = stmt.target.id
+                    if not isinstance(stmt.op, (ast.Add, ast.BitOr)):
+                        shrunk_or_reassigned.update(_alias_peers(nm, alias_map, include_self=True))
                     kind = base.types.get(nm)
                     if kind is None and isinstance(stmt.op, (ast.Add, ast.BitOr)):
                         vk = _infer_kind(stmt.value, base, mod, fn_sid, callgraph=callgraph, stubs=stubs)
@@ -3170,6 +3177,7 @@ def _prepare_loop_mem_state(
                 else:
                     for tgt in stmt.targets:
                         if isinstance(tgt, ast.Subscript) and (rn := root_name(tgt.value)) is not None:
+                            shrunk_or_reassigned.update(_alias_peers(rn, alias_map, include_self=True))
                             if isinstance(tgt.slice, ast.Slice):
                                 _add_chunk(
                                     rn,
@@ -3186,6 +3194,14 @@ def _prepare_loop_mem_state(
                 _walk_expr(stmt.value, mult, cur_inv)
                 if isinstance(stmt.target, ast.Name) and stmt.value is not None:
                     reassigned_vars.add(stmt.target.id)
+            elif isinstance(stmt, ast.Delete):
+                for tgt in stmt.targets:
+                    _walk_expr(tgt, mult, cur_inv)
+                    rn = root_name(tgt)
+                    if rn is not None:
+                        shrunk_or_reassigned.update(_alias_peers(rn, alias_map, include_self=True))
+                    for nm, _ in collect_target_names(tgt):
+                        shrunk_or_reassigned.update(_alias_peers(nm, alias_map, include_self=True))
             else:
                 for ch in ast.iter_child_nodes(stmt):
                     _walk_expr(ch, mult, cur_inv)
@@ -3196,12 +3212,19 @@ def _prepare_loop_mem_state(
         return (None, z3.IntVal(0))
 
     for nm in reassigned_vars:
+        shrunk_or_reassigned.update(_alias_peers(nm, alias_map, include_self=True))
         if nm in chunk_lens:
             chunk_lens[nm] = None
 
     for nm in sorted(mv):
         out.compact_dicts.discard(nm)
-        out.fresh_containers.discard(nm)
+        if not (
+            nm in base.fresh_containers
+            and nm in chunk_lens
+            and nm not in shrunk_or_reassigned
+            and len(_alias_peers(nm, alias_map, include_self=True)) == 1
+        ):
+            out.fresh_containers.discard(nm)
         if nm in preserved_types:
             out.types[nm] = preserved_types[nm]
         else:

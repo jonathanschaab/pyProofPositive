@@ -1354,8 +1354,9 @@ def _analyze_modules(
             if not fn_is_requested and not needed and not needs_gk_only:
                 continue
 
-            # Always surface shadowed decorator / invalid spec diagnostics even when
-            # metadata-only decorators (e.g. @sanitizer, @input_dist) also survive.
+            # Always surface shadowed decorator / invalid spec diagnostics once via the
+            # synthetic `decorator` entry and short-circuit surviving guarantees so the
+            # same diagnostic is not duplicated across every surviving decorator.
             if fn.diagnostics:
                 first_diag = fn.diagnostics[0]
                 gatekeeper_failures[key] = _CalleeFailure(
@@ -1394,8 +1395,7 @@ def _analyze_modules(
                                 ),
                             )
                         )
-                if not fn.has_guarantees:
-                    continue
+                continue
 
             verifiable_specs = _select_verifiable_specs(fn, allowed_kinds=needed) if needed else []
             if not verifiable_specs and not needs_gk_only:

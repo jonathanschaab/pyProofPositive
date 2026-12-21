@@ -1567,10 +1567,16 @@ def _single_linear_var(b: BigO) -> str | None:
 
 
 def _is_unit_coeff_linear_expr(
-    expr: ast.expr, size_map: Mapping[str, str], var_sizes: Mapping[str, BigO | None] | None
+    expr: ast.expr,
+    size_map: Mapping[str, str],
+    var_sizes: Mapping[str, BigO | None] | None,
+    *,
+    modified_vars: AbstractSet[str] | None = None,
 ) -> str | None:
     """Return size symbol ``w`` only if ``expr <= 1 * w + const`` (unit coefficient for ``exp_bases``)."""
     if isinstance(expr, ast.Name):
+        if modified_vars is not None and expr.id in modified_vars:
+            return None
         if var_sizes is not None:
             sv = var_sizes.get(expr.id)
             if sv is None or expr.id not in size_map:
@@ -1585,14 +1591,22 @@ def _is_unit_coeff_linear_expr(
         and len(expr.args) == 1
         and not expr.keywords
     ):
-        return _is_unit_coeff_linear_expr(expr.args[0], size_map, var_sizes)
+        return _is_unit_coeff_linear_expr(
+            expr.args[0], size_map, var_sizes, modified_vars=modified_vars
+        )
     if isinstance(expr, ast.BinOp) and isinstance(expr.op, (ast.Add, ast.Sub)):
         if const_int(expr.right) is not None:
-            return _is_unit_coeff_linear_expr(expr.left, size_map, var_sizes)
+            return _is_unit_coeff_linear_expr(
+                expr.left, size_map, var_sizes, modified_vars=modified_vars
+            )
         if isinstance(expr.op, ast.Add) and const_int(expr.left) is not None:
-            return _is_unit_coeff_linear_expr(expr.right, size_map, var_sizes)
+            return _is_unit_coeff_linear_expr(
+                expr.right, size_map, var_sizes, modified_vars=modified_vars
+            )
     if isinstance(expr, ast.Subscript) and isinstance(expr.slice, ast.Slice):
-        return _is_unit_coeff_linear_expr(expr.value, size_map, var_sizes)
+        return _is_unit_coeff_linear_expr(
+            expr.value, size_map, var_sizes, modified_vars=modified_vars
+        )
     return None
 
 
@@ -1788,6 +1802,78 @@ def _is_provably_numeric_expr(
     return False
 
 
+_INT_KINDS: frozenset[str] = frozenset({"int", "bool"})
+
+
+def _const_real(node: ast.expr) -> int | float | None:
+    """Return the numeric value of an int/float/bool literal, optionally with unary ``+``/``-``."""
+    if isinstance(node, ast.Constant) and type(node.value) in (int, float, bool):
+        return node.value
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+        inner = _const_real(node.operand)
+        if inner is None:
+            return None
+        return -inner if isinstance(node.op, ast.USub) else +inner
+    return None
+
+
+def _is_provably_int_expr(
+    node: ast.expr,
+    mod: ParsedModule | None,
+    scope_id: int | None,
+) -> bool:
+    """Return True only if ``node`` is provably an integer (or bool) scalar expression."""
+    if isinstance(node, ast.Constant):
+        return type(node.value) in (int, bool)
+    if isinstance(node, (ast.Tuple, ast.Dict, ast.List, ast.Set, ast.JoinedStr)):
+        return False
+    if isinstance(node, ast.UnaryOp):
+        if isinstance(node.op, ast.Not):
+            return True
+        if isinstance(node.op, (ast.UAdd, ast.USub, ast.Invert)):
+            return _is_provably_int_expr(node.operand, mod, scope_id)
+        return False
+    if isinstance(node, ast.BinOp):
+        if isinstance(
+            node.op,
+            (
+                ast.Add,
+                ast.Sub,
+                ast.Mult,
+                ast.FloorDiv,
+                ast.Mod,
+                ast.BitAnd,
+                ast.BitOr,
+                ast.BitXor,
+                ast.LShift,
+                ast.RShift,
+            ),
+        ):
+            return _is_provably_int_expr(node.left, mod, scope_id) and _is_provably_int_expr(
+                node.right, mod, scope_id
+            )
+        if isinstance(node.op, ast.Pow):
+            exp_c = const_int(node.right)
+            return exp_c is not None and exp_c >= 0 and _is_provably_int_expr(node.left, mod, scope_id)
+        return False
+    if isinstance(node, ast.Call):
+        canon, shadowed = _resolve_canon(node.func, mod, scope_id)
+        return (not shadowed) and canon == "builtins.len" and len(node.args) == 1 and not node.keywords
+    if isinstance(node, ast.Name):
+        if mod is not None and mod.scope is not None and scope_id is not None and scope_id in mod.scope.scopes:
+            for idx, sc in enumerate(mod.scope.scope_chain(scope_id)):
+                if idx > 0 and sc.scope_type == "class":
+                    continue
+                if node.id in sc.var_types:
+                    return sc.var_types[node.id] in _INT_KINDS
+                if node.id in sc.param_types:
+                    return sc.param_types[node.id] in _INT_KINDS
+                if node.id in sc.bindings:
+                    return False
+        return False
+    return False
+
+
 def expr_size_bigo(
     expr: ast.AST,
     size_map: Mapping[str, str],
@@ -1795,6 +1881,7 @@ def expr_size_bigo(
     var_sizes: Mapping[str, BigO | None] | None = None,
     mod: ParsedModule | None = None,
     scope_id: int | None = None,
+    modified_vars: AbstractSet[str] | None = None,
 ) -> BigO | None:
     """Return a sound asymptotic upper bound on magnitude/length of ``expr``, or ``None`` if unknown."""
     if isinstance(expr, ast.Constant):
@@ -1806,7 +1893,14 @@ def expr_size_bigo(
         acc = BigO.constant()
         for e in expr.elts:
             if isinstance(e, ast.Starred):
-                sub = iter_size_bigo(e.value, size_map, var_sizes=var_sizes, mod=mod, scope_id=scope_id)
+                sub = iter_size_bigo(
+                    e.value,
+                    size_map,
+                    var_sizes=var_sizes,
+                    mod=mod,
+                    scope_id=scope_id,
+                    modified_vars=modified_vars,
+                )
                 if sub is None:
                     return None
                 acc = acc.add(sub)
@@ -1816,7 +1910,14 @@ def expr_size_bigo(
         acc = BigO.constant()
         for k, v in zip(expr.keys, expr.values):
             if k is None:
-                sub = expr_size_bigo(v, size_map, var_sizes=var_sizes, mod=mod, scope_id=scope_id)
+                sub = expr_size_bigo(
+                    v,
+                    size_map,
+                    var_sizes=var_sizes,
+                    mod=mod,
+                    scope_id=scope_id,
+                    modified_vars=modified_vars,
+                )
                 if sub is None:
                     return None
                 acc = acc.add(sub)
@@ -1836,12 +1937,33 @@ def expr_size_bigo(
         if isinstance(expr.op, ast.Not):
             return BigO.constant()
         if isinstance(expr.op, (ast.UAdd, ast.USub, ast.Invert)):
-            return expr_size_bigo(expr.operand, size_map, var_sizes=var_sizes, mod=mod, scope_id=scope_id)
+            return expr_size_bigo(
+                expr.operand,
+                size_map,
+                var_sizes=var_sizes,
+                mod=mod,
+                scope_id=scope_id,
+                modified_vars=modified_vars,
+            )
         return None
 
     if isinstance(expr, ast.BinOp):
-        left = expr_size_bigo(expr.left, size_map, var_sizes=var_sizes, mod=mod, scope_id=scope_id)
-        right = expr_size_bigo(expr.right, size_map, var_sizes=var_sizes, mod=mod, scope_id=scope_id)
+        left = expr_size_bigo(
+            expr.left,
+            size_map,
+            var_sizes=var_sizes,
+            mod=mod,
+            scope_id=scope_id,
+            modified_vars=modified_vars,
+        )
+        right = expr_size_bigo(
+            expr.right,
+            size_map,
+            var_sizes=var_sizes,
+            mod=mod,
+            scope_id=scope_id,
+            modified_vars=modified_vars,
+        )
         if isinstance(expr.op, (ast.Add, ast.Sub, ast.BitAnd, ast.BitOr, ast.BitXor)):
             if left is None or right is None:
                 return None
@@ -1854,7 +1976,14 @@ def expr_size_bigo(
             except InvalidSpecError:
                 return None
         if isinstance(expr.op, ast.FloorDiv):
-            return left
+            if left is None:
+                return None
+            if _is_provably_int_expr(expr.right, mod, scope_id):
+                return left
+            rval = _const_real(expr.right)
+            if rval is not None and abs(rval) >= 1:
+                return left
+            return None
         if isinstance(expr.op, ast.Div):
             if isinstance(expr.right, ast.Constant) and isinstance(expr.right.value, (int, float)) and expr.right.value != 0:
                 return left
@@ -1878,7 +2007,9 @@ def expr_size_bigo(
                 if base_c in (0, 1):
                     return BigO.constant()
                 if base_c >= 2:
-                    ul = _is_unit_coeff_linear_expr(expr.right, size_map, var_sizes)
+                    ul = _is_unit_coeff_linear_expr(
+                        expr.right, size_map, var_sizes, modified_vars=modified_vars
+                    )
                     if ul is not None:
                         try:
                             return BigO.from_terms([Term.from_maps(exp_bases={ul: Fraction(base_c)})])
@@ -1891,7 +2022,9 @@ def expr_size_bigo(
             sh_c = const_int(expr.right)
             if sh_c is not None and 0 <= sh_c <= 1024:
                 return left
-            ul = _is_unit_coeff_linear_expr(expr.right, size_map, var_sizes)
+            ul = _is_unit_coeff_linear_expr(
+                expr.right, size_map, var_sizes, modified_vars=modified_vars
+            )
             if ul is not None:
                 try:
                     return left.mul(BigO.from_terms([Term.from_maps(exp_bases={ul: Fraction(2)})]))
@@ -1899,39 +2032,90 @@ def expr_size_bigo(
                     return None
             return None
         if isinstance(expr.op, ast.RShift):
-            return left
+            if left is not None and _is_provably_int_expr(expr.right, mod, scope_id):
+                return left
+            return None
         return None
 
     if isinstance(expr, ast.NamedExpr):
-        return expr_size_bigo(expr.value, size_map, var_sizes=var_sizes, mod=mod, scope_id=scope_id)
+        return expr_size_bigo(
+            expr.value,
+            size_map,
+            var_sizes=var_sizes,
+            mod=mod,
+            scope_id=scope_id,
+            modified_vars=modified_vars,
+        )
 
     if isinstance(expr, ast.IfExp):
-        b = expr_size_bigo(expr.body, size_map, var_sizes=var_sizes, mod=mod, scope_id=scope_id)
-        o = expr_size_bigo(expr.orelse, size_map, var_sizes=var_sizes, mod=mod, scope_id=scope_id)
+        b = expr_size_bigo(
+            expr.body,
+            size_map,
+            var_sizes=var_sizes,
+            mod=mod,
+            scope_id=scope_id,
+            modified_vars=modified_vars,
+        )
+        o = expr_size_bigo(
+            expr.orelse,
+            size_map,
+            var_sizes=var_sizes,
+            mod=mod,
+            scope_id=scope_id,
+            modified_vars=modified_vars,
+        )
         if b is None or o is None:
             return None
         return b.add(o)
 
     if isinstance(expr, ast.Subscript):
         if isinstance(expr.slice, ast.Slice):
-            return expr_size_bigo(expr.value, size_map, var_sizes=var_sizes, mod=mod, scope_id=scope_id)
+            return expr_size_bigo(
+                expr.value,
+                size_map,
+                var_sizes=var_sizes,
+                mod=mod,
+                scope_id=scope_id,
+                modified_vars=modified_vars,
+            )
         # Single-element indexing (`arr[i]`) is NOT bounded by `len(arr)`.
         return None
 
     if isinstance(expr, (ast.ListComp, ast.SetComp, ast.DictComp)):
-        return _comp_size_bigo(expr, size_map, var_sizes=var_sizes, mod=mod, scope_id=scope_id)
+        return _comp_size_bigo(
+            expr,
+            size_map,
+            var_sizes=var_sizes,
+            mod=mod,
+            scope_id=scope_id,
+            modified_vars=modified_vars,
+        )
 
     if isinstance(expr, ast.Call):
         canon, shadowed = _resolve_canon(expr.func, mod, scope_id)
         if shadowed:
             return None
         if canon in ("builtins.len", "builtins.abs") and len(expr.args) == 1 and not expr.keywords:
-            return expr_size_bigo(expr.args[0], size_map, var_sizes=var_sizes, mod=mod, scope_id=scope_id)
+            return expr_size_bigo(
+                expr.args[0],
+                size_map,
+                var_sizes=var_sizes,
+                mod=mod,
+                scope_id=scope_id,
+                modified_vars=modified_vars,
+            )
         if canon in ("builtins.min", "builtins.max") and len(expr.args) >= 2 and not expr.keywords:
             if any(isinstance(a, ast.Starred) for a in expr.args):
                 return None
             parts = [
-                expr_size_bigo(a, size_map, var_sizes=var_sizes, mod=mod, scope_id=scope_id)
+                expr_size_bigo(
+                    a,
+                    size_map,
+                    var_sizes=var_sizes,
+                    mod=mod,
+                    scope_id=scope_id,
+                    modified_vars=modified_vars,
+                )
                 for a in expr.args
             ]
             if any(p is None for p in parts):
@@ -1962,7 +2146,14 @@ def expr_size_bigo(
                     return BigO.constant()
                 return None if (expr.keywords or canon == "builtins.sorted") else BigO.constant()
             if len(expr.args) == 1:
-                return iter_size_bigo(expr.args[0], size_map, var_sizes=var_sizes, mod=mod, scope_id=scope_id)
+                return iter_size_bigo(
+                    expr.args[0],
+                    size_map,
+                    var_sizes=var_sizes,
+                    mod=mod,
+                    scope_id=scope_id,
+                    modified_vars=modified_vars,
+                )
             return None
         if isinstance(expr.func, ast.Attribute) and not expr.keywords:
             unbound = is_unbound_container_call(expr, mod, scope_id)
@@ -1981,7 +2172,14 @@ def expr_size_bigo(
                 "strip",
                 "encode",
             ):
-                return expr_size_bigo(recv, size_map, var_sizes=var_sizes, mod=mod, scope_id=scope_id)
+                return expr_size_bigo(
+                    recv,
+                    size_map,
+                    var_sizes=var_sizes,
+                    mod=mod,
+                    scope_id=scope_id,
+                    modified_vars=modified_vars,
+                )
         return None
 
     return None
@@ -1994,6 +2192,7 @@ def _comp_size_bigo(
     var_sizes: Mapping[str, BigO | None] | None,
     mod: ParsedModule | None,
     scope_id: int | None,
+    modified_vars: AbstractSet[str] | None = None,
 ) -> BigO | None:
     local_sizes: dict[str, BigO | None] = (
         dict(var_sizes) if var_sizes is not None else {k: _var_bigo(v) for k, v in size_map.items()}
@@ -2001,7 +2200,14 @@ def _comp_size_bigo(
     total = BigO.constant()
     for gi, gen in enumerate(comp.generators):
         cur_env = var_sizes if (gi == 0 and var_sizes is not None) else local_sizes
-        gsz = iter_size_bigo(gen.iter, size_map, var_sizes=cur_env, mod=mod, scope_id=scope_id)
+        gsz = iter_size_bigo(
+            gen.iter,
+            size_map,
+            var_sizes=cur_env,
+            mod=mod,
+            scope_id=scope_id,
+            modified_vars=modified_vars,
+        )
         if gsz is None:
             return None
         try:
@@ -2028,10 +2234,18 @@ def iter_size_bigo(
     var_sizes: Mapping[str, BigO | None] | None = None,
     mod: ParsedModule | None = None,
     scope_id: int | None = None,
+    modified_vars: AbstractSet[str] | None = None,
 ) -> BigO | None:
     """Return a sound asymptotic upper bound on the iteration count of ``iter_node``, or ``None``."""
     if isinstance(iter_node, ast.GeneratorExp):
-        return _comp_size_bigo(iter_node, size_map, var_sizes=var_sizes, mod=mod, scope_id=scope_id)
+        return _comp_size_bigo(
+            iter_node,
+            size_map,
+            var_sizes=var_sizes,
+            mod=mod,
+            scope_id=scope_id,
+            modified_vars=modified_vars,
+        )
 
     if isinstance(iter_node, ast.Call):
         canon, shadowed = _resolve_canon(iter_node.func, mod, scope_id)
@@ -2042,10 +2256,31 @@ def iter_size_bigo(
                 return None
             rargs = iter_node.args
             if len(rargs) == 1:
-                return expr_size_bigo(rargs[0], size_map, var_sizes=var_sizes, mod=mod, scope_id=scope_id)
+                return expr_size_bigo(
+                    rargs[0],
+                    size_map,
+                    var_sizes=var_sizes,
+                    mod=mod,
+                    scope_id=scope_id,
+                    modified_vars=modified_vars,
+                )
             if len(rargs) in (2, 3):
-                lo = expr_size_bigo(rargs[0], size_map, var_sizes=var_sizes, mod=mod, scope_id=scope_id)
-                hi = expr_size_bigo(rargs[1], size_map, var_sizes=var_sizes, mod=mod, scope_id=scope_id)
+                lo = expr_size_bigo(
+                    rargs[0],
+                    size_map,
+                    var_sizes=var_sizes,
+                    mod=mod,
+                    scope_id=scope_id,
+                    modified_vars=modified_vars,
+                )
+                hi = expr_size_bigo(
+                    rargs[1],
+                    size_map,
+                    var_sizes=var_sizes,
+                    mod=mod,
+                    scope_id=scope_id,
+                    modified_vars=modified_vars,
+                )
                 if lo is None or hi is None:
                     return None
                 return lo.add(hi)
@@ -2065,10 +2300,24 @@ def iter_size_bigo(
                 if canon == "builtins.enumerate":
                     for kw in iter_node.keywords:
                         if kw.arg == "iterable":
-                            return iter_size_bigo(kw.value, size_map, var_sizes=var_sizes, mod=mod, scope_id=scope_id)
+                            return iter_size_bigo(
+                                kw.value,
+                                size_map,
+                                var_sizes=var_sizes,
+                                mod=mod,
+                                scope_id=scope_id,
+                                modified_vars=modified_vars,
+                            )
                     return None
                 return BigO.constant() if canon not in ("builtins.reversed", "builtins.sorted") else None
-            return iter_size_bigo(iter_node.args[0], size_map, var_sizes=var_sizes, mod=mod, scope_id=scope_id)
+            return iter_size_bigo(
+                iter_node.args[0],
+                size_map,
+                var_sizes=var_sizes,
+                mod=mod,
+                scope_id=scope_id,
+                modified_vars=modified_vars,
+            )
         if canon == "builtins.zip":
             if any(isinstance(a, ast.Starred) for a in iter_node.args):
                 return None
@@ -2077,7 +2326,17 @@ def iter_size_bigo(
             known = [
                 s
                 for a in iter_node.args
-                if (s := iter_size_bigo(a, size_map, var_sizes=var_sizes, mod=mod, scope_id=scope_id)) is not None
+                if (
+                    s := iter_size_bigo(
+                        a,
+                        size_map,
+                        var_sizes=var_sizes,
+                        mod=mod,
+                        scope_id=scope_id,
+                        modified_vars=modified_vars,
+                    )
+                )
+                is not None
             ]
             if not known:
                 return None
@@ -2086,7 +2345,14 @@ def iter_size_bigo(
                 if s <= best:
                     best = s
             return best
-    return expr_size_bigo(iter_node, size_map, var_sizes=var_sizes, mod=mod, scope_id=scope_id)
+    return expr_size_bigo(
+        iter_node,
+        size_map,
+        var_sizes=var_sizes,
+        mod=mod,
+        scope_id=scope_id,
+        modified_vars=modified_vars,
+    )
 
 
 def _iter_lower_bigo(
@@ -2190,6 +2456,7 @@ def infer_expr_complexity(
     bmc_depth: int = 8,
     cfgs: Mapping[str, SSACFG] | None = None,
     callee_req_sites: dict[int, tuple[ast.Call, ParsedFunction, ParsedModule]] | None = None,
+    modified_vars: AbstractSet[str] | None = None,
 ) -> CostBound | None:
     """Recursively compute sound asymptotic upper and lower costs of evaluating ``expr``.
 
@@ -2200,6 +2467,40 @@ def infer_expr_complexity(
         return None
     scope = mod.scope
     fn_sid = id(fn.node) if scope_id is None else scope_id
+    expr_mod: set[str] = set(modified_vars) if modified_vars is not None else set()
+    alias_map_cache: Mapping[str, AbstractSet[str]] | None = None
+    callee_mut_cache: Callable[[ast.Call], frozenset[int] | None] | None = None
+
+    def _record_call_mutations(
+        call_node: ast.Call,
+        cur_types: Mapping[str, str],
+        cur_sid: int,
+    ) -> None:
+        nonlocal alias_map_cache, callee_mut_cache
+        has_mut_attr = (
+            isinstance(call_node.func, ast.Attribute)
+            and call_node.func.attr in MUTATING_CONTAINER_METHODS
+        )
+        known_mut = _is_known_container_mut_call(call_node, mod, cur_sid, cur_types)
+        if not has_mut_attr and known_mut:
+            return
+        if alias_map_cache is None:
+            alias_map_cache = build_alias_map({}, fn.node.body, include_syntactic=True)
+        if has_mut_attr:
+            unbound = is_unbound_container_call(call_node, mod, cur_sid)
+            recv = (
+                (call_node.args[0] if call_node.args else None)
+                if unbound
+                else call_node.func.value
+            )
+            rn = root_name(recv) if recv is not None else None
+            if rn is not None:
+                expr_mod.update(_alias_peers(rn, alias_map_cache, include_self=True))
+        if not known_mut:
+            if callee_mut_cache is None:
+                callee_mut_cache = make_callee_mutates_fn(fn, mod, callgraph, stubs)
+            for an in _callee_mutated_arg_roots(call_node, callee_mut_cache):
+                expr_mod.update(_alias_peers(an, alias_map_cache, include_self=True))
     eff_sizes: Mapping[str, BigO | None] = (
         var_sizes if var_sizes is not None else {k: _var_bigo(v) for k, v in size_map.items()}
     )
@@ -2248,6 +2549,8 @@ def infer_expr_complexity(
             vc = _eval(node.value, cur_sizes, cur_types, cur_st, cur_sid)
             if vc is None:
                 return None
+            if isinstance(node.target, ast.Name):
+                expr_mod.add(node.target.id)
             _update_named_expr_state(
                 node,
                 cur_sizes,
@@ -2488,8 +2791,22 @@ def infer_expr_complexity(
                                 "Compare only flat scalar-element containers or strings/bytes.",
                             )
                             return None
-                        lsz = expr_size_bigo(left_expr, size_map, var_sizes=pre_comp_sz, mod=mod, scope_id=cur_sid)
-                        rsz = expr_size_bigo(comp, size_map, var_sizes=use_sz, mod=mod, scope_id=cur_sid)
+                        lsz = expr_size_bigo(
+                            left_expr,
+                            size_map,
+                            var_sizes=pre_comp_sz,
+                            mod=mod,
+                            scope_id=cur_sid,
+                            modified_vars=expr_mod,
+                        )
+                        rsz = expr_size_bigo(
+                            comp,
+                            size_map,
+                            var_sizes=use_sz,
+                            mod=mod,
+                            scope_id=cur_sid,
+                            modified_vars=expr_mod,
+                        )
                         if (lsz is not None and lsz == BigO.constant()) or (
                             rsz is not None and rsz == BigO.constant()
                         ):
@@ -2530,7 +2847,14 @@ def infer_expr_complexity(
                 return None
             up, lo = vc.upper.add(sc.upper), vc.lower.add(sc.lower)
             if isinstance(node.slice, ast.Slice):
-                vsz = expr_size_bigo(node.value, size_map, var_sizes=cur_sizes, mod=mod, scope_id=cur_sid)
+                vsz = expr_size_bigo(
+                    node.value,
+                    size_map,
+                    var_sizes=cur_sizes,
+                    mod=mod,
+                    scope_id=cur_sid,
+                    modified_vars=expr_mod,
+                )
                 if vsz is None:
                     _note(
                         ReasonCode.COMPLEXITY_UNPROVEN,
@@ -2589,8 +2913,22 @@ def infer_expr_complexity(
                     )
                     return None
             elif op_cls.kind is ResourceOpKind.SEQ_CONCAT:
-                lsz = expr_size_bigo(node.left, size_map, var_sizes=pre_r_sizes, mod=mod, scope_id=cur_sid)
-                rsz = expr_size_bigo(node.right, size_map, var_sizes=cur_sizes, mod=mod, scope_id=cur_sid)
+                lsz = expr_size_bigo(
+                    node.left,
+                    size_map,
+                    var_sizes=pre_r_sizes,
+                    mod=mod,
+                    scope_id=cur_sid,
+                    modified_vars=expr_mod,
+                )
+                rsz = expr_size_bigo(
+                    node.right,
+                    size_map,
+                    var_sizes=cur_sizes,
+                    mod=mod,
+                    scope_id=cur_sid,
+                    modified_vars=expr_mod,
+                )
                 if lsz is None or rsz is None:
                     _note(
                         ReasonCode.COMPLEXITY_UNPROVEN,
@@ -2601,8 +2939,22 @@ def infer_expr_complexity(
                     return None
                 up = up.add(lsz).add(rsz)
             elif op_cls.kind is ResourceOpKind.SEQ_REPEAT:
-                lsz = expr_size_bigo(node.left, size_map, var_sizes=pre_r_sizes, mod=mod, scope_id=cur_sid)
-                rsz = expr_size_bigo(node.right, size_map, var_sizes=cur_sizes, mod=mod, scope_id=cur_sid)
+                lsz = expr_size_bigo(
+                    node.left,
+                    size_map,
+                    var_sizes=pre_r_sizes,
+                    mod=mod,
+                    scope_id=cur_sid,
+                    modified_vars=expr_mod,
+                )
+                rsz = expr_size_bigo(
+                    node.right,
+                    size_map,
+                    var_sizes=cur_sizes,
+                    mod=mod,
+                    scope_id=cur_sid,
+                    modified_vars=expr_mod,
+                )
                 if lsz is None or rsz is None:
                     _note(
                         ReasonCode.COMPLEXITY_UNPROVEN,
@@ -2616,8 +2968,22 @@ def infer_expr_complexity(
                 except InvalidSpecError:
                     return None
             elif op_cls.kind in (ResourceOpKind.DICT_MERGE, ResourceOpKind.SET_OP):
-                lsz = expr_size_bigo(node.left, size_map, var_sizes=pre_r_sizes, mod=mod, scope_id=cur_sid)
-                rsz = expr_size_bigo(node.right, size_map, var_sizes=cur_sizes, mod=mod, scope_id=cur_sid)
+                lsz = expr_size_bigo(
+                    node.left,
+                    size_map,
+                    var_sizes=pre_r_sizes,
+                    mod=mod,
+                    scope_id=cur_sid,
+                    modified_vars=expr_mod,
+                )
+                rsz = expr_size_bigo(
+                    node.right,
+                    size_map,
+                    var_sizes=cur_sizes,
+                    mod=mod,
+                    scope_id=cur_sid,
+                    modified_vars=expr_mod,
+                )
                 if lsz is None or rsz is None:
                     _note(
                         ReasonCode.COMPLEXITY_UNPROVEN,
@@ -2654,12 +3020,26 @@ def infer_expr_complexity(
                     up, lo = up.add(vc.upper), lo.add(vc.lower)
                     pk = _kind_of(part.value, cur_types, cur_st, cur_sid)
                     if pk == "str":
-                        psz = expr_size_bigo(part.value, size_map, var_sizes=cur_sizes, mod=mod, scope_id=cur_sid)
+                        psz = expr_size_bigo(
+                            part.value,
+                            size_map,
+                            var_sizes=cur_sizes,
+                            mod=mod,
+                            scope_id=cur_sid,
+                            modified_vars=expr_mod,
+                        )
                         if psz is None:
                             return None
                         up = up.add(psz)
                     elif pk not in ("bool", "float"):
-                        psz = expr_size_bigo(part.value, size_map, var_sizes=cur_sizes, mod=mod, scope_id=cur_sid)
+                        psz = expr_size_bigo(
+                            part.value,
+                            size_map,
+                            var_sizes=cur_sizes,
+                            mod=mod,
+                            scope_id=cur_sid,
+                            modified_vars=expr_mod,
+                        )
                         if psz is None:
                             return None
                         sq = _bigo_pow_int(psz, 2)
@@ -2674,7 +3054,14 @@ def infer_expr_complexity(
             for elt in node.elts:
                 if isinstance(elt, ast.Starred):
                     ec = _eval(elt.value, cur_sizes, cur_types, cur_st, cur_sid)
-                    esz = iter_size_bigo(elt.value, size_map, var_sizes=cur_sizes, mod=mod, scope_id=cur_sid)
+                    esz = iter_size_bigo(
+                        elt.value,
+                        size_map,
+                        var_sizes=cur_sizes,
+                        mod=mod,
+                        scope_id=cur_sid,
+                        modified_vars=expr_mod,
+                    )
                     if ec is None or esz is None:
                         return None
                     up, lo = up.add(ec.upper).add(esz), lo.add(ec.lower)
@@ -2691,7 +3078,14 @@ def infer_expr_complexity(
             for k, v in zip(node.keys, node.values):
                 if k is None:
                     vc = _eval(v, cur_sizes, cur_types, cur_st, cur_sid)
-                    vsz = expr_size_bigo(v, size_map, var_sizes=cur_sizes, mod=mod, scope_id=cur_sid)
+                    vsz = expr_size_bigo(
+                        v,
+                        size_map,
+                        var_sizes=cur_sizes,
+                        mod=mod,
+                        scope_id=cur_sid,
+                        modified_vars=expr_mod,
+                    )
                     if vc is None or vsz is None:
                         return None
                     up, lo = up.add(vc.upper).add(vsz), lo.add(vc.lower)
@@ -2705,7 +3099,10 @@ def infer_expr_complexity(
             return CostBound(up, lo)
 
         if isinstance(node, ast.Call):
-            return _eval_call(node, cur_sizes, cur_types, cur_st, cur_sid)
+            res = _eval_call(node, cur_sizes, cur_types, cur_st, cur_sid)
+            if res is not None:
+                _record_call_mutations(node, cur_types, cur_sid)
+            return res
 
         up = BigO.constant()
         lo = BigO.constant()
@@ -2741,7 +3138,14 @@ def infer_expr_complexity(
             eval_sid = cur_sid if gi == 0 else child_sid
             if gi == 0:
                 ic = _eval(gen.iter, cur_sizes, cur_types, cur_st, eval_sid)
-                gsz = iter_size_bigo(gen.iter, size_map, var_sizes=cur_sizes, mod=mod, scope_id=eval_sid)
+                gsz = iter_size_bigo(
+                    gen.iter,
+                    size_map,
+                    var_sizes=cur_sizes,
+                    mod=mod,
+                    scope_id=eval_sid,
+                    modified_vars=expr_mod,
+                )
                 inner_sizes = dict(cur_sizes)
                 inner_types = dict(cur_types)
                 inner_st = dict(cur_st)
@@ -2750,7 +3154,14 @@ def infer_expr_complexity(
                 eval_sizes: Mapping[str, BigO | None] = cur_sizes
             else:
                 ic = _eval(gen.iter, inner_sizes, inner_types, inner_st, eval_sid)
-                gsz = iter_size_bigo(gen.iter, size_map, var_sizes=inner_sizes, mod=mod, scope_id=eval_sid)
+                gsz = iter_size_bigo(
+                    gen.iter,
+                    size_map,
+                    var_sizes=inner_sizes,
+                    mod=mod,
+                    scope_id=eval_sid,
+                    modified_vars=expr_mod,
+                )
                 leaked_walrus |= _collect_walrus_targets(gen.iter)
                 eval_types = inner_types
                 eval_st = inner_st
@@ -2896,7 +3307,14 @@ def infer_expr_complexity(
                     callee_req_sites[id(node)] = (node, stub_entry.function, mod)
                 return CostBound(up, lo)
             mapped = _substitute_stub_bound(
-                node, stub_entry.function, sbound, mod, cur_sid, size_map, cur_sizes
+                node,
+                stub_entry.function,
+                sbound,
+                mod,
+                cur_sid,
+                size_map,
+                cur_sizes,
+                modified_vars=expr_mod,
             )
             if mapped is None:
                 _note(
@@ -2996,9 +3414,23 @@ def infer_expr_complexity(
                 mapped = BigO.constant()
                 for arg in pos_args:
                     s_arg = (
-                        iter_size_bigo(arg, size_map, var_sizes=cur_sizes, mod=mod, scope_id=cur_sid)
+                        iter_size_bigo(
+                            arg,
+                            size_map,
+                            var_sizes=cur_sizes,
+                            mod=mod,
+                            scope_id=cur_sid,
+                            modified_vars=expr_mod,
+                        )
                         if is_iter_builtin
-                        else expr_size_bigo(arg, size_map, var_sizes=cur_sizes, mod=mod, scope_id=cur_sid)
+                        else expr_size_bigo(
+                            arg,
+                            size_map,
+                            var_sizes=cur_sizes,
+                            mod=mod,
+                            scope_id=cur_sid,
+                            modified_vars=expr_mod,
+                        )
                     )
                     if s_arg is None:
                         _note(
@@ -3028,6 +3460,7 @@ def infer_expr_complexity(
                 cur_static_types=cur_st,
                 mod=mod,
                 cur_sid=cur_sid,
+                modified_vars=expr_mod,
             )
             if op_sz is None:
                 _note(
@@ -3077,7 +3510,14 @@ def infer_expr_complexity(
             cbound = select_strictest_complexity(cspecs, target_vars=target_vars)
             if cbound is not None:
                 mapped = _substitute_callee_bound(
-                    node, callee_fn, cbound, mod, cur_sid, size_map, cur_sizes
+                    node,
+                    callee_fn,
+                    cbound,
+                    mod,
+                    cur_sid,
+                    size_map,
+                    cur_sizes,
+                    modified_vars=expr_mod,
                 )
                 if mapped is None:
                     _note(
@@ -3139,7 +3579,14 @@ def infer_expr_complexity(
                     )
                     return None
                 mapped_up = _substitute_callee_bound(
-                    node, callee_fn, sub.upper, mod, cur_sid, size_map, cur_sizes
+                    node,
+                    callee_fn,
+                    sub.upper,
+                    mod,
+                    cur_sid,
+                    size_map,
+                    cur_sizes,
+                    modified_vars=expr_mod,
                 )
                 if mapped_up is None:
                     return None
@@ -3428,8 +3875,16 @@ def _elem_eq_search_bigo(
     cur_static_types: Mapping[str, StaticType] | None = None,
     mod: ParsedModule,
     cur_sid: int,
+    modified_vars: AbstractSet[str] | None = None,
 ) -> BigO | None:
-    s_self = expr_size_bigo(recv_expr, size_map, var_sizes=cur_sizes, mod=mod, scope_id=cur_sid)
+    s_self = expr_size_bigo(
+        recv_expr,
+        size_map,
+        var_sizes=cur_sizes,
+        mod=mod,
+        scope_id=cur_sid,
+        modified_vars=modified_vars,
+    )
     if s_self is None:
         return None
     eq_kind = classify_elem_eq_cost(
@@ -3457,7 +3912,14 @@ def _elem_eq_search_bigo(
     if eq_kind is ElemEqCostKind.CONST:
         return s_self
     if eq_kind is ElemEqCostKind.LINEAR_ARG0:
-        s_item = expr_size_bigo(item_expr, size_map, var_sizes=cur_sizes, mod=mod, scope_id=cur_sid)
+        s_item = expr_size_bigo(
+            item_expr,
+            size_map,
+            var_sizes=cur_sizes,
+            mod=mod,
+            scope_id=cur_sid,
+            modified_vars=modified_vars,
+        )
         if s_item is None:
             return None
         try:
@@ -3481,11 +3943,26 @@ def _primitive_operand_size(
     cur_static_types: Mapping[str, StaticType] | None = None,
     mod: ParsedModule,
     cur_sid: int,
+    modified_vars: AbstractSet[str] | None = None,
 ) -> BigO | None:
     def _sz(e: ast.expr, *, iterable: bool = False) -> BigO | None:
         if iterable:
-            return iter_size_bigo(e, size_map, var_sizes=cur_sizes, mod=mod, scope_id=cur_sid)
-        return expr_size_bigo(e, size_map, var_sizes=cur_sizes, mod=mod, scope_id=cur_sid)
+            return iter_size_bigo(
+                e,
+                size_map,
+                var_sizes=cur_sizes,
+                mod=mod,
+                scope_id=cur_sid,
+                modified_vars=modified_vars,
+            )
+        return expr_size_bigo(
+            e,
+            size_map,
+            var_sizes=cur_sizes,
+            mod=mod,
+            scope_id=cur_sid,
+            modified_vars=modified_vars,
+        )
 
     short_canon = canon.removeprefix("builtins.")
     is_iter_builtin = canon in _ITERABLE_ARG0_BUILTINS or short_canon in _ITERABLE_ARG0_BUILTINS
@@ -3657,6 +4134,7 @@ def _primitive_operand_size(
             cur_static_types=cur_static_types,
             mod=mod,
             cur_sid=cur_sid,
+            modified_vars=modified_vars,
         )
     return None
 
@@ -3669,6 +4147,8 @@ def _substitute_callee_bound(
     caller_sid: int,
     size_map: Mapping[str, str],
     cur_sizes: Mapping[str, BigO | None],
+    *,
+    modified_vars: AbstractSet[str] | None = None,
 ) -> BigO | None:
     if cbound == BigO.constant():
         return BigO.constant()
@@ -3688,9 +4168,16 @@ def _substitute_callee_bound(
             asz = expr_size_bigo(arg_expr, {}, var_sizes={})
         else:
             asz = expr_size_bigo(
-                arg_expr, size_map, var_sizes=cur_sizes, mod=caller_mod, scope_id=caller_sid
+                arg_expr,
+                size_map,
+                var_sizes=cur_sizes,
+                mod=caller_mod,
+                scope_id=caller_sid,
+                modified_vars=modified_vars,
             )
-            ul = _is_unit_coeff_linear_expr(arg_expr, size_map, cur_sizes)
+            ul = _is_unit_coeff_linear_expr(
+                arg_expr, size_map, cur_sizes, modified_vars=modified_vars
+            )
             if ul is not None:
                 unit_vars[cvar] = ul
         if asz is None:
@@ -3707,10 +4194,19 @@ def _substitute_stub_bound(
     caller_sid: int,
     size_map: Mapping[str, str],
     cur_sizes: Mapping[str, BigO | None],
+    *,
+    modified_vars: AbstractSet[str] | None = None,
 ) -> BigO | None:
     # First try exact parameter mapping on the stub signature.
     mapped = _substitute_callee_bound(
-        call_node, stub_fn, sbound, caller_mod, caller_sid, size_map, cur_sizes
+        call_node,
+        stub_fn,
+        sbound,
+        caller_mod,
+        caller_sid,
+        size_map,
+        cur_sizes,
+        modified_vars=modified_vars,
     )
     if mapped is not None:
         return mapped
@@ -3724,16 +4220,32 @@ def _substitute_stub_bound(
                 else (call_node.func.value if isinstance(call_node.func, ast.Attribute) else None)
             )
             if recv is not None:
-                rsz = expr_size_bigo(recv, size_map, var_sizes=cur_sizes, mod=caller_mod, scope_id=caller_sid)
+                rsz = expr_size_bigo(
+                    recv,
+                    size_map,
+                    var_sizes=cur_sizes,
+                    mod=caller_mod,
+                    scope_id=caller_sid,
+                    modified_vars=modified_vars,
+                )
                 if rsz is not None:
-                    ul = _is_unit_coeff_linear_expr(recv, size_map, cur_sizes)
+                    ul = _is_unit_coeff_linear_expr(
+                        recv, size_map, cur_sizes, modified_vars=modified_vars
+                    )
                     return _substitute_bigo(sbound, {"n": rsz}, unit_linear_vars={"n": ul} if ul else None)
         elif len(call_node.args) == 1 and not isinstance(call_node.args[0], ast.Starred):
             asz = iter_size_bigo(
-                call_node.args[0], size_map, var_sizes=cur_sizes, mod=caller_mod, scope_id=caller_sid
+                call_node.args[0],
+                size_map,
+                var_sizes=cur_sizes,
+                mod=caller_mod,
+                scope_id=caller_sid,
+                modified_vars=modified_vars,
             )
             if asz is not None:
-                ul = _is_unit_coeff_linear_expr(call_node.args[0], size_map, cur_sizes)
+                ul = _is_unit_coeff_linear_expr(
+                    call_node.args[0], size_map, cur_sizes, modified_vars=modified_vars
+                )
                 return _substitute_bigo(sbound, {"n": asz}, unit_linear_vars={"n": ul} if ul else None)
     return None
 
@@ -5314,6 +5826,7 @@ def _infer_stmts_impl(
             bmc_depth=min(bmc_depth, 8),
             cfgs=cfgs,
             callee_req_sites=callee_req_sites,
+            modified_vars=modified_names,
         )
 
     def _target_cost(tgt: ast.AST, rhs: ast.expr | None = None) -> CostBound | None:
@@ -5324,12 +5837,26 @@ def _infer_stmts_impl(
                 return None
             tu, tl = vc.upper.add(sc.upper), vc.lower.add(sc.lower)
             if isinstance(tgt.slice, ast.Slice):
-                vsz = expr_size_bigo(tgt.value, size_map, var_sizes=sizes, mod=mod, scope_id=fn_sid)
+                vsz = expr_size_bigo(
+                    tgt.value,
+                    size_map,
+                    var_sizes=sizes,
+                    mod=mod,
+                    scope_id=fn_sid,
+                    modified_vars=modified_names,
+                )
                 if vsz is None:
                     return None
                 tu = tu.add(vsz)
                 if rhs is not None:
-                    rsz = iter_size_bigo(rhs, size_map, var_sizes=sizes, mod=mod, scope_id=fn_sid)
+                    rsz = iter_size_bigo(
+                        rhs,
+                        size_map,
+                        var_sizes=sizes,
+                        mod=mod,
+                        scope_id=fn_sid,
+                        modified_vars=modified_names,
+                    )
                     if rsz is None:
                         return None
                     tu = tu.add(rsz)
@@ -5350,7 +5877,14 @@ def _infer_stmts_impl(
 
     def _update_assign_target(tgt: ast.AST, val: ast.expr) -> None:
         if isinstance(tgt, ast.Name):
-            sizes[tgt.id] = expr_size_bigo(val, size_map, var_sizes=sizes, mod=mod, scope_id=fn_sid)
+            sizes[tgt.id] = expr_size_bigo(
+                val,
+                size_map,
+                var_sizes=sizes,
+                mod=mod,
+                scope_id=fn_sid,
+                modified_vars=modified_names,
+            )
             vk = _infer_expr_kind(
                 val, types, mod, fn_sid, var_static_types=static_types, callgraph=callgraph, stubs=stubs
             )
@@ -5373,7 +5907,14 @@ def _infer_stmts_impl(
             and not any(isinstance(e, ast.Starred) for e in (*tgt.elts, *val.elts))
         ):
             new_sz = [
-                expr_size_bigo(ve, size_map, var_sizes=sizes, mod=mod, scope_id=fn_sid)
+                expr_size_bigo(
+                    ve,
+                    size_map,
+                    var_sizes=sizes,
+                    mod=mod,
+                    scope_id=fn_sid,
+                    modified_vars=modified_names,
+                )
                 for ve in val.elts
             ]
             new_tp = [
@@ -5418,7 +5959,14 @@ def _infer_stmts_impl(
             if rn is not None:
                 cur_s = sizes.get(rn)
                 if isinstance(tgt.slice, ast.Slice):
-                    rsz = iter_size_bigo(val, size_map, var_sizes=sizes, mod=mod, scope_id=fn_sid)
+                    rsz = iter_size_bigo(
+                        val,
+                        size_map,
+                        var_sizes=sizes,
+                        mod=mod,
+                        scope_id=fn_sid,
+                        modified_vars=modified_names,
+                    )
                     sizes[rn] = cur_s.add(rsz) if (cur_s is not None and rsz is not None) else None
                 elif cur_s is not None:
                     sizes[rn] = cur_s.add(BigO.constant())
@@ -5565,7 +6113,14 @@ def _infer_stmts_impl(
                     stubs=stubs,
                 )
                 old_sz = sizes.get(nm)
-                rhs_sz = expr_size_bigo(stmt.value, size_map, var_sizes=sizes, mod=mod, scope_id=fn_sid)
+                rhs_sz = expr_size_bigo(
+                    stmt.value,
+                    size_map,
+                    var_sizes=sizes,
+                    mod=mod,
+                    scope_id=fn_sid,
+                    modified_vars=modified_names,
+                )
                 op_cls = classify_resource_augassign(stmt.op, lk, rk, is_name_target=True)
                 if op_cls.kind is ResourceOpKind.SCALAR_NUMERIC:
                     if (
@@ -5589,7 +6144,14 @@ def _infer_stmts_impl(
                     synth = ast.BinOp(
                         left=ast.Name(id=nm, ctx=ast.Load()), op=stmt.op, right=stmt.value
                     )
-                    sizes[nm] = expr_size_bigo(synth, size_map, var_sizes=sizes, mod=mod, scope_id=fn_sid)
+                    sizes[nm] = expr_size_bigo(
+                        synth,
+                        size_map,
+                        var_sizes=sizes,
+                        mod=mod,
+                        scope_id=fn_sid,
+                        modified_vars=modified_names,
+                    )
                     if isinstance(stmt.op, ast.Div) or lk == "float" or rk == "float":
                         types[nm] = "float"
                         static_types[nm] = FLOAT_T
@@ -5613,7 +6175,14 @@ def _infer_stmts_impl(
                     synth = ast.BinOp(
                         left=ast.Name(id=nm, ctx=ast.Load()), op=stmt.op, right=stmt.value
                     )
-                    sizes[nm] = expr_size_bigo(synth, size_map, var_sizes=sizes, mod=mod, scope_id=fn_sid)
+                    sizes[nm] = expr_size_bigo(
+                        synth,
+                        size_map,
+                        var_sizes=sizes,
+                        mod=mod,
+                        scope_id=fn_sid,
+                        modified_vars=modified_names,
+                    )
                     types[nm] = "int"
                     static_types[nm] = INT_T
                 elif op_cls.kind is ResourceOpKind.SEQ_CONCAT:
@@ -5632,7 +6201,12 @@ def _infer_stmts_impl(
                     sizes[nm] = new_sz
                 elif op_cls.kind is ResourceOpKind.SEQ_INPLACE_EXTEND:
                     rhs_iter_sz = iter_size_bigo(
-                        stmt.value, size_map, var_sizes=sizes, mod=mod, scope_id=fn_sid
+                        stmt.value,
+                        size_map,
+                        var_sizes=sizes,
+                        mod=mod,
+                        scope_id=fn_sid,
+                        modified_vars=modified_names,
                     )
                     if rhs_iter_sz is None:
                         hints.append(
@@ -5874,7 +6448,14 @@ def _infer_stmts_impl(
                     )
                     if vk not in _HASH_KINDS:
                         if not (not isinstance(tgt.slice, ast.Slice) and const_int(tgt.slice) == -1):
-                            vsz = expr_size_bigo(tgt.value, size_map, var_sizes=sizes, mod=mod, scope_id=fn_sid)
+                            vsz = expr_size_bigo(
+                                tgt.value,
+                                size_map,
+                                var_sizes=sizes,
+                                mod=mod,
+                                scope_id=fn_sid,
+                                modified_vars=modified_names,
+                            )
                             if vsz is None:
                                 hints.append(
                                     Hint(
@@ -6005,7 +6586,14 @@ def _infer_stmts_impl(
             ic = _ec(stmt.iter)
             if ic is None:
                 return None
-            iter_up = iter_size_bigo(stmt.iter, size_map, var_sizes=sizes, mod=mod, scope_id=fn_sid)
+            iter_up = iter_size_bigo(
+                stmt.iter,
+                size_map,
+                var_sizes=sizes,
+                mod=mod,
+                scope_id=fn_sid,
+                modified_vars=modified_names,
+            )
             if iter_up is None:
                 hints.append(
                     Hint(
@@ -6069,6 +6657,7 @@ def _infer_stmts_impl(
             for tname in target_names:
                 loop_sizes[tname] = iter_up if (is_rng and isinstance(stmt.target, ast.Name)) else None
 
+            loop_mod = collect_modified_vars([stmt], alias_map=alias_map, callee_mutates_arg=callee_mut)
             tgt_c = infer_expr_complexity(
                 stmt.target,
                 fn,
@@ -6087,8 +6676,8 @@ def _infer_stmts_impl(
                 unbounded_vars=cur_unbounded,
                 cfgs=cfgs,
                 callee_req_sites=callee_req_sites,
+                modified_vars=modified_names | loop_mod,
             )
-            loop_mod = collect_modified_vars([stmt], alias_map=alias_map, callee_mutates_arg=callee_mut)
             br = _sub(stmt.body, dict(loop_sizes), dict(loop_types), dict(loop_st), extra_modified=loop_mod)
             if tgt_c is None or br is None:
                 return None
@@ -6172,6 +6761,7 @@ def _infer_stmts_impl(
                 callgraph=callgraph,
                 stubs=stubs,
             )
+            w_mod = collect_modified_vars([stmt], alias_map=alias_map, callee_mutates_arg=callee_mut)
             test_c = infer_expr_complexity(
                 stmt.test,
                 fn,
@@ -6190,6 +6780,7 @@ def _infer_stmts_impl(
                 unbounded_vars=cur_unbounded,
                 cfgs=cfgs,
                 callee_req_sites=callee_req_sites,
+                modified_vars=modified_names | w_mod,
             )
             _apply_named_exprs(
                 stmt.test,
@@ -6197,7 +6788,6 @@ def _infer_stmts_impl(
                 target_types=loop_types,
                 target_st=loop_st,
             )
-            w_mod = collect_modified_vars([stmt], alias_map=alias_map, callee_mutates_arg=callee_mut)
             br = _sub(stmt.body, dict(loop_sizes), dict(loop_types), dict(loop_st), extra_modified=w_mod)
             if test_c is None or br is None:
                 return None
@@ -6459,6 +7049,7 @@ def _infer_stmts_impl(
                         unbounded_vars=cur_unbounded,
                         cfgs=cfgs,
                         callee_req_sites=callee_req_sites,
+                        modified_vars=modified_names | c_mod,
                     )
                     if gc is None:
                         return None

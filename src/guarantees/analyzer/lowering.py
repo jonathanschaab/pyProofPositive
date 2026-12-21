@@ -1572,6 +1572,7 @@ class _SSABuilder:
                     _emit_tick("unknown", is_unknown=True)
                 else:
                     _emit_tick(spec.bound.format_inner(), recv)
+                    _emit_tick(spec.bound.format_inner(), pos_args[0])
             elif spec.size_source == "self_elem_eq_arg0":
                 max_pos = list_search_max_pos_args(canon)
                 if has_variadic or node.keywords or recv is None or not (1 <= len(pos_args) <= max_pos):

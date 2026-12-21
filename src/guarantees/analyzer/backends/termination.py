@@ -2711,7 +2711,7 @@ def verify_while_termination(
             for es in entry_states:
                 if not es.overapprox:
                     _, def_sat = _is_path_sat(es.path_cond, ctx.axioms, timeout_ms)
-                    if def_sat and not _body_has_potentially_raising_call(loop.body):
+                    if def_sat and not _stmts_may_raise(loop.body):
                         return CheckResult(
                             function=fn.name,
                             qualname=fn.qualname,
@@ -2737,7 +2737,7 @@ def verify_while_termination(
 
     anns = fn.loop_annotations.get(loop_ir.node_id)
     if anns is None or not anns.decreases:
-        if allow_refute and not has_loop_exit(loop.body) and not _body_has_potentially_raising_call(loop.body):
+        if allow_refute and not has_loop_exit(loop.body) and not _stmts_may_raise(loop.body):
             test_vars = load_names(loop.test)
             for es in entry_states:
                 if es.overapprox:
@@ -2993,8 +2993,61 @@ def _is_unconditional_while_true(loop: ast.While) -> bool:
     )
 
 
-def _body_has_potentially_raising_call(stmts: Sequence[ast.stmt]) -> bool:
-    return any(isinstance(n, ast.Call) for n in iter_body_nodes(stmts))
+def _is_nonzero_num_const(expr: ast.expr) -> bool:
+    if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, (ast.UAdd, ast.USub)):
+        return _is_nonzero_num_const(expr.operand)
+    return (
+        isinstance(expr, ast.Constant)
+        and isinstance(expr.value, (int, float))
+        and not isinstance(expr.value, bool)
+        and expr.value != 0
+    )
+
+
+def _stmts_may_raise(
+    stmts: Sequence[ast.stmt], *, ignore_call: ast.Call | None = None
+) -> bool:
+    skip_ids: set[int] = set()
+    if ignore_call is not None:
+        skip_ids.add(id(ignore_call))
+        cur: ast.AST = ignore_call.func
+        while isinstance(cur, ast.Attribute):
+            skip_ids.add(id(cur))
+            cur = cur.value
+    for node in iter_body_nodes(stmts):
+        if id(node) in skip_ids:
+            continue
+        if isinstance(
+            node,
+            (
+                ast.Call,
+                ast.Attribute,
+                ast.Assert,
+                ast.Delete,
+                ast.Subscript,
+                ast.Await,
+                ast.Yield,
+                ast.YieldFrom,
+            ),
+        ):
+            return True
+        if isinstance(node, ast.BinOp):
+            if isinstance(node.op, (ast.Div, ast.FloorDiv, ast.Mod)):
+                if not _is_nonzero_num_const(node.right):
+                    return True
+            elif isinstance(node.op, (ast.Pow, ast.LShift, ast.RShift)):
+                rc = const_int(node.right)
+                if rc is None or rc < 0:
+                    return True
+        elif isinstance(node, ast.AugAssign):
+            if isinstance(node.op, (ast.Div, ast.FloorDiv, ast.Mod)):
+                if not _is_nonzero_num_const(node.value):
+                    return True
+            elif isinstance(node.op, (ast.Pow, ast.LShift, ast.RShift)):
+                rc = const_int(node.value)
+                if rc is None or rc < 0:
+                    return True
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -3638,43 +3691,6 @@ def _find_iterable_mutation(
                     return True
         return False
 
-    def _is_nonzero_num_const(expr: ast.expr) -> bool:
-        if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, (ast.UAdd, ast.USub)):
-            return _is_nonzero_num_const(expr.operand)
-        return (
-            isinstance(expr, ast.Constant)
-            and isinstance(expr.value, (int, float))
-            and not isinstance(expr.value, bool)
-            and expr.value != 0
-        )
-
-    def _body_may_raise_outside_call(ignore_call: ast.Call) -> bool:
-        for node in iter_body_nodes(loop_body):
-            if node is ignore_call:
-                continue
-            if isinstance(
-                node,
-                (ast.Call, ast.Assert, ast.Delete, ast.Subscript, ast.Await, ast.Yield, ast.YieldFrom),
-            ):
-                return True
-            if isinstance(node, ast.BinOp):
-                if isinstance(node.op, (ast.Div, ast.FloorDiv, ast.Mod)):
-                    if not _is_nonzero_num_const(node.right):
-                        return True
-                elif isinstance(node.op, (ast.Pow, ast.LShift, ast.RShift)):
-                    rc = const_int(node.right)
-                    if rc is None or rc < 0:
-                        return True
-            elif isinstance(node, ast.AugAssign):
-                if isinstance(node.op, (ast.Div, ast.FloorDiv, ast.Mod)):
-                    if not _is_nonzero_num_const(node.value):
-                        return True
-                elif isinstance(node.op, (ast.Pow, ast.LShift, ast.RShift)):
-                    rc = const_int(node.value)
-                    if rc is None or rc < 0:
-                        return True
-        return False
-
     # 2. Check unconditional top-level growth on a `must_alias` before any control-flow exit.
     # Only prove definite non-termination when the loop body has no loop exits, no shrinking
     # mutations on any alias/holder, and no other potentially raising operations.
@@ -3691,7 +3707,7 @@ def _find_iterable_mutation(
                         )
                     else:
                         is_must_growth = _refers_to_iter_target(call.func.value, strict_must=True)
-                    if is_must_growth and not _body_may_raise_outside_call(call):
+                    if is_must_growth and not _stmts_may_raise(loop_body, ignore_call=call):
                         return (
                             True,
                             SourceLocation.from_node(fn.filename, stmt),

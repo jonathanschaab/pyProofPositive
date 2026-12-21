@@ -1189,6 +1189,7 @@ def _is_unconditional_infinite_while(loop: LoopIR) -> bool:
                 ast.Return,
                 ast.Raise,
                 ast.Call,
+                ast.Attribute,
                 ast.Subscript,
                 ast.Assert,
                 ast.Delete,

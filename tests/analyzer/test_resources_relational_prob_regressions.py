@@ -1496,7 +1496,7 @@ def test_probabilistic_constants_and_step_limit_base_exception() -> None:
     [
         (
             "duplicate_input_dist_rejected",
-            "percentile_complexity",
+            "decorator",
             """
 from guarantees import percentile_complexity, input_dist, DiscreteUniform, O
 

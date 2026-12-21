@@ -13,25 +13,34 @@ from guarantees.analyzer.ir import (
     AssignInstr,
     AttrSetInstr,
     AugAssignInstr,
+    BoolType,
     BranchInstr,
+    BytesType,
     DeleteInstr,
+    DictType,
     ExceptMatchInstr,
     ExprInstr,
+    FloatType,
     ForIterStepInstr,
+    FrozenSetType,
     FuncOrClassDefInstr,
     ImportInstr,
     IndexSetInstr,
+    IntType,
     JumpInstr,
+    ListType,
     MatchCaseInstr,
+    NoneType,
     PhiInstr,
     RaiseInstr,
     ReturnInstr,
     SSACFG,
     ScopeDeclInstr,
+    SetType,
     StrType,
-    BytesType,
     TryPopInstr,
     TryPushInstr,
+    TupleType,
     UnpackAssignInstr,
     UnpackTarget,
     UnsupportedStmtInstr,
@@ -88,6 +97,50 @@ _NON_STRING_INSPECTORS: frozenset[str] = frozenset(
     }
 )
 
+_NON_TEXT_TYPE_CLASSES = (
+    ListType,
+    TupleType,
+    SetType,
+    FrozenSetType,
+    DictType,
+    IntType,
+    FloatType,
+    BoolType,
+    NoneType,
+)
+_NON_TEXT_TYPE_NAMES: frozenset[str] = frozenset(
+    {
+        "list",
+        "tuple",
+        "set",
+        "frozenset",
+        "dict",
+        "int",
+        "float",
+        "bool",
+        "None",
+        "List",
+        "Tuple",
+        "Set",
+        "FrozenSet",
+        "Dict",
+    }
+)
+_NON_TEXT_BUILTIN_CONSTRUCTORS: frozenset[str] = frozenset(
+    {
+        "builtins.list",
+        "builtins.tuple",
+        "builtins.set",
+        "builtins.frozenset",
+        "builtins.dict",
+        "builtins.range",
+        "builtins.enumerate",
+        "builtins.zip",
+        "builtins.reversed",
+        "builtins.sorted",
+    }
+)
+
 from guarantees.analyzer.cost_model import CALLBACK_KWARGS as _CALLBACK_KWARGS
 
 
@@ -127,7 +180,7 @@ class _SanVal:
     state: _SanState
     cells: frozenset[str] = frozenset()
     is_text: bool = False
-    may_text: bool = False
+    may_text: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -145,12 +198,14 @@ class _SanSummary:
     ret_state: _SanState = _SanState.CLEAN
     mutated_arg_states: dict[int, _SanState] = field(default_factory=dict)
     out_globals: dict[str, _SanState] = field(default_factory=dict)
+    ret_may_text: bool = True
 
     def key_tuple(self) -> tuple[object, ...]:
         return (
             self.ret_state,
             tuple(sorted(self.mutated_arg_states.items())),
             tuple(sorted(self.out_globals.items())),
+            self.ret_may_text,
         )
 
 
@@ -683,30 +738,63 @@ def _run_san_cfg(
             init_vs[pname] = st
             init_cs[cid] = st
 
-    init_block_state = _SanBlockState(
-        vars_state=_pack_san_map(init_vs),
-        var_cells=_pack_cells(init_vc),
-        cell_state=_pack_san_map(init_cs),
-        global_state=_pack_san_map(init_globals),
-    )
-
-    in_states: dict[int, _SanBlockState] = {cfg.entry_id: init_block_state}
-    worklist: list[int] = [cfg.entry_id]
-    queued: set[int] = {cfg.entry_id}
     max_steps = max(_MIN_WORKLIST_STEPS, len(rpo) * _MAX_WORKLIST_FACTOR)
     steps = 0
     converged = True
 
     ret_state = _SanState.CLEAN
+    ret_may_text = False
     out_mut_args: dict[int, _SanState] = {}
     out_globals: dict[str, _SanState] = dict(init_globals)
 
-    def _is_text_name(name: str) -> bool:
+    def _is_text_name(name: str, *, param_only: bool = False) -> bool:
         pt = cfg.param_types.get(name)
         if isinstance(pt, (StrType, BytesType)):
             return True
-        raw = fn_scope.param_types.get(name) or fn_scope.var_types.get(name)
+        raw = fn_scope.param_types.get(name) if param_only else (
+            fn_scope.param_types.get(name) or fn_scope.var_types.get(name)
+        )
         return raw in ("str", "bytes", "builtins.str", "builtins.bytes")
+
+    def _is_known_non_text_name(name: str, *, param_only: bool = False) -> bool:
+        pt = cfg.param_types.get(name)
+        if isinstance(pt, _NON_TEXT_TYPE_CLASSES):
+            return True
+        raw = fn_scope.param_types.get(name) if param_only else (
+            fn_scope.param_types.get(name) or fn_scope.var_types.get(name)
+        )
+        if not raw or "|" in raw or raw == "<ambiguous>":
+            return False
+        base = raw.split("[", 1)[0].strip()
+        if base.startswith("builtins."):
+            base = base[len("builtins.") :]
+        elif base.startswith("typing."):
+            base = base[len("typing.") :]
+        return base in _NON_TEXT_TYPE_NAMES
+
+    init_vt_may: set[str] = set()
+    init_vt_non: set[str] = set()
+    for pname in fn.param_names():
+        if _is_text_name(pname, param_only=True):
+            init_vt_may.add(pname)
+        elif _is_known_non_text_name(pname, param_only=True):
+            init_vt_non.add(pname)
+        else:
+            init_vt_may.add(pname)
+            init_vt_non.add(pname)
+
+    init_block_state = _SanBlockState(
+        vars_state=_pack_san_map(init_vs),
+        var_cells=_pack_cells(init_vc),
+        cell_state=_pack_san_map(init_cs),
+        global_state=_pack_san_map(init_globals),
+        var_may_text=frozenset(init_vt_may),
+        var_non_text=frozenset(init_vt_non),
+    )
+
+    in_states: dict[int, _SanBlockState] = {cfg.entry_id: init_block_state}
+    worklist: list[int] = [cfg.entry_id]
+    queued: set[int] = {cfg.entry_id}
 
     def _global_key(name: str, scope_id: int) -> str | None:
         if name in fn_scope.globals_declared:
@@ -898,8 +986,9 @@ def _run_san_cfg(
                     c_val = _peek_expr_val(c_expr, vs, vc, cs, gs, scope_id, vt_may, vt_non)
                     _assign_unpack(c_tgt, c_expr, c_val, vs, vc, cs, gs, scope_id, vt_may, vt_non)
                 return
+            elem_val = _SanVal(rhs_val.state, rhs_val.cells, is_text=False, may_text=True)
             for c_tgt in utgt.children:
-                _assign_unpack(c_tgt, None, rhs_val, vs, vc, cs, gs, scope_id, vt_may, vt_non)
+                _assign_unpack(c_tgt, None, elem_val, vs, vc, cs, gs, scope_id, vt_may, vt_non)
 
     def _peek_expr_val(
         expr: ast.expr,
@@ -913,7 +1002,8 @@ def _run_san_cfg(
     ) -> _SanVal:
         """Read element value of an already-evaluated tuple/list literal without duplicating sink calls."""
         if isinstance(expr, ast.Constant):
-            return _SanVal(_SanState.CLEAN, is_text=isinstance(expr.value, (str, bytes)))
+            is_t = isinstance(expr.value, (str, bytes))
+            return _SanVal(_SanState.CLEAN, is_text=is_t, may_text=is_t)
         if isinstance(expr, ast.Name):
             return _lookup_name(expr.id, vs, vc, cs, gs, scope_id, vt_may, vt_non)
         return _eval_expr(expr, vs, vc, cs, gs, scope_id, vt_may, vt_non)
@@ -928,8 +1018,18 @@ def _run_san_cfg(
         vt_may: set[str],
         vt_non: set[str],
     ) -> _SanVal:
-        may_t = (name in vt_may) or _is_text_name(name)
-        must_t = may_t and (name not in vt_non)
+        if name in vt_may or name in vt_non:
+            may_t = name in vt_may
+            must_t = may_t and (name not in vt_non)
+        elif _is_text_name(name):
+            must_t = True
+            may_t = True
+        elif _is_known_non_text_name(name):
+            must_t = False
+            may_t = False
+        else:
+            must_t = False
+            may_t = True
         if name not in fn_scope.globals_declared and name not in fn_scope.nonlocals_declared:
             if name in vs or name in vc:
                 cells = vc.get(name, frozenset())
@@ -962,16 +1062,16 @@ def _run_san_cfg(
             l_vs[p.arg] = elem_val.state
             if elem_val.cells:
                 l_vc[p.arg] = elem_val.cells
-            l_vt_may.discard(p.arg)
-            l_vt_non.discard(p.arg)
+            l_vt_may.add(p.arg)
+            l_vt_non.add(p.arg)
         if lam.args.vararg is not None:
             l_vs[lam.args.vararg.arg] = elem_val.state
-            l_vt_may.discard(lam.args.vararg.arg)
-            l_vt_non.discard(lam.args.vararg.arg)
+            l_vt_may.add(lam.args.vararg.arg)
+            l_vt_non.add(lam.args.vararg.arg)
         if lam.args.kwarg is not None:
             l_vs[lam.args.kwarg.arg] = elem_val.state
-            l_vt_may.discard(lam.args.kwarg.arg)
-            l_vt_non.discard(lam.args.kwarg.arg)
+            l_vt_may.add(lam.args.kwarg.arg)
+            l_vt_non.add(lam.args.kwarg.arg)
         return _eval_expr(lam.body, l_vs, l_vc, cs, gs, lam_sid, l_vt_may, l_vt_non)
 
     def _eval_expr(
@@ -985,7 +1085,8 @@ def _run_san_cfg(
         vt_non: set[str],
     ) -> _SanVal:
         if isinstance(expr, ast.Constant):
-            return _SanVal(_SanState.CLEAN, is_text=isinstance(expr.value, (str, bytes)))
+            is_t = isinstance(expr.value, (str, bytes))
+            return _SanVal(_SanState.CLEAN, is_text=is_t, may_text=is_t)
 
         if isinstance(expr, ast.Name):
             return _lookup_name(expr.id, vs, vc, cs, gs, scope_id, vt_may, vt_non)
@@ -1038,7 +1139,7 @@ def _run_san_cfg(
                 cells.update(sub.cells)
             if st is not _SanState.CLEAN:
                 cs[f"local:{id(expr)}"] = _join_san(cs.get(f"local:{id(expr)}", _SanState.CLEAN), st)
-            return _SanVal(st, frozenset(cells))
+            return _SanVal(st, frozenset(cells), is_text=False, may_text=False)
 
         if isinstance(expr, ast.Dict):
             st = _SanState.CLEAN
@@ -1053,7 +1154,7 @@ def _run_san_cfg(
                 cells_d.update(vv.cells)
             if st is not _SanState.CLEAN:
                 cs[f"local:{id(expr)}"] = _join_san(cs.get(f"local:{id(expr)}", _SanState.CLEAN), st)
-            return _SanVal(st, frozenset(cells_d))
+            return _SanVal(st, frozenset(cells_d), is_text=False, may_text=False)
 
         if isinstance(expr, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
             child_sid = id(expr) if id(expr) in scope.scopes else scope_id
@@ -1079,8 +1180,8 @@ def _run_san_cfg(
                     c_vs[tname] = iv.state
                     if iv.cells:
                         c_vc[tname] = iv.cells
-                    c_vt_may.discard(tname)
-                    c_vt_non.discard(tname)
+                    c_vt_may.add(tname)
+                    c_vt_non.add(tname)
                 for cond in gen.ifs:
                     _eval_expr(cond, c_vs, c_vc, cs, gs, child_sid, c_vt_may, c_vt_non)
             if isinstance(expr, ast.DictComp):
@@ -1103,7 +1204,7 @@ def _run_san_cfg(
             vt_non.update(c_vt_non - bound_targets)
             if res_st is not _SanState.CLEAN:
                 cs[f"local:{id(expr)}"] = _join_san(cs.get(f"local:{id(expr)}", _SanState.CLEAN), res_st)
-            return _SanVal(res_st, frozenset(res_cells))
+            return _SanVal(res_st, frozenset(res_cells), is_text=False, may_text=False)
 
         if isinstance(expr, ast.Subscript):
             bv = _eval_expr(expr.value, vs, vc, cs, gs, scope_id, vt_may, vt_non)
@@ -1111,7 +1212,9 @@ def _run_san_cfg(
             st = _join_san(bv.state, sv.state)
             if isinstance(expr.slice, ast.Slice) or bv.is_text or bv.may_text:
                 st = _demote_sanitized(st)
-            return _SanVal(st, bv.cells, bv.is_text, bv.may_text)
+            if isinstance(expr.slice, ast.Slice):
+                return _SanVal(st, bv.cells, is_text=bv.is_text, may_text=bv.is_text or bv.may_text)
+            return _SanVal(st, bv.cells, is_text=bv.is_text, may_text=True)
 
         if isinstance(expr, ast.Attribute):
             bv = _eval_expr(expr.value, vs, vc, cs, gs, scope_id, vt_may, vt_non)
@@ -1143,7 +1246,7 @@ def _run_san_cfg(
             for d in expr.args.kw_defaults:
                 if d is not None:
                     _eval_expr(d, vs, vc, cs, gs, scope_id, vt_may, vt_non)
-            return _SanVal(_SanState.CLEAN)
+            return _SanVal(_SanState.CLEAN, is_text=False, may_text=False)
 
         if isinstance(expr, ast.Call):
             return _eval_call(expr, vs, vc, cs, gs, scope_id, vt_may, vt_non)
@@ -1417,7 +1520,7 @@ def _run_san_cfg(
                             vs[nm] = _join_san(vs.get(nm, _SanState.CLEAN), mst)
                     elif pidx < len(c_params) and c_params[pidx] in kw_vals:
                         _taint_cells(kw_vals[c_params[pidx]].cells, mst, cs, gs)
-            return _SanVal(sub.ret_state)
+            return _SanVal(sub.ret_state, is_text=False, may_text=sub.ret_may_text)
 
         # 2. Stub lookup (check @sink BEFORE @sanitizer!).
         stub = ctx.stubs.lookup(ref.canonical)
@@ -1454,7 +1557,7 @@ def _run_san_cfg(
                 return _SanVal(ret_st, is_text=True)
 
         if ref.canonical in _NON_STRING_INSPECTORS:
-            return _SanVal(_SanState.CLEAN)
+            return _SanVal(_SanState.CLEAN, is_text=False, may_text=False)
         if ref.canonical == "builtins.str" and (
             len(call.args) <= 1
             and not call.keywords
@@ -1475,6 +1578,8 @@ def _run_san_cfg(
             if iter_val is None or iter_val.is_text or iter_val.may_text:
                 return _SanVal(_demote_sanitized(combined), is_text=True)
             return _SanVal(combined, is_text=True)
+        if ref.canonical in _NON_TEXT_BUILTIN_CONSTRUCTORS:
+            return _SanVal(_demote_sanitized(combined), frozenset(all_cells), is_text=False, may_text=False)
 
         # Demote SANITIZED -> UNSANITIZED across unescaping/mutating/unannotated calls
         # (e.g. html.unescape, str.replace, re.sub, codecs.decode).
@@ -1591,7 +1696,8 @@ def _run_san_cfg(
                 continue
             if isinstance(ins, ForIterStepInstr):
                 iv = _eval_expr(ins.iter_expr, vs, vc, cs, gs, sid, vt_may, vt_non)
-                _assign_unpack(ins.target, None, iv, vs, vc, cs, gs, sid, vt_may, vt_non)
+                elem_val = _SanVal(iv.state, iv.cells, is_text=False, may_text=True)
+                _assign_unpack(ins.target, None, elem_val, vs, vc, cs, gs, sid, vt_may, vt_non)
                 continue
             if isinstance(ins, ExprInstr):
                 _eval_expr(ins.expr, vs, vc, cs, gs, sid, vt_may, vt_non)
@@ -1623,8 +1729,18 @@ def _run_san_cfg(
                 _scan_san_pattern(ins.pattern, _eval_expr, vs, vc, cs, gs, sid, vt_may, vt_non)
                 c_vs, c_vc, c_cs, c_gs = dict(vs), dict(vc), dict(cs), dict(gs)
                 c_vt_may, c_vt_non = set(vt_may), set(vt_non)
+                is_bare_capture = (
+                    isinstance(ins.pattern, ast.MatchAs)
+                    and ins.pattern.pattern is None
+                    and ins.pattern.name is not None
+                )
+                bv_val = (
+                    sv
+                    if is_bare_capture
+                    else _SanVal(sv.state, sv.cells, is_text=False, may_text=True)
+                )
                 for bv in ins.bound_vars:
-                    _bind_local(bv.name, sv, c_vs, c_vc, c_cs, c_gs, c_vt_may, c_vt_non)
+                    _bind_local(bv.name, bv_val, c_vs, c_vc, c_cs, c_gs, c_vt_may, c_vt_non)
                 if ins.guard is not None:
                     _eval_expr(ins.guard, c_vs, c_vc, c_cs, c_gs, sid, c_vt_may, c_vt_non)
                 edge_out[ins.true_bb] = _SanBlockState(
@@ -1642,6 +1758,7 @@ def _run_san_cfg(
                 if ins.value is not None:
                     rv = _eval_expr(ins.value, vs, vc, cs, gs, sid, vt_may, vt_non)
                     ret_state = _join_san(ret_state, rv.state)
+                    ret_may_text = ret_may_text or rv.is_text or rv.may_text
                 continue
             if isinstance(ins, RaiseInstr):
                 if ins.exc is not None:
@@ -1711,11 +1828,13 @@ def _run_san_cfg(
             )
         )
         ret_state = _SanState.UNSANITIZED
+        ret_may_text = True
 
     return _SanSummary(
         ret_state=ret_state,
         mutated_arg_states=out_mut_args,
         out_globals=out_globals,
+        ret_may_text=ret_may_text,
     )
 
 

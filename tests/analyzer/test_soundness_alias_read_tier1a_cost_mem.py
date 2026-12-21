@@ -266,10 +266,11 @@ def test_max_memory_dict_from_pairs_allows_duplicate_keys() -> None:
     src = """
 from guarantees import max_memory, requires
 
-@requires("len(pairs) == 100")
+@requires(lambda pairs: len(pairs) == 100)
 @max_memory(bytes=300)
 def build_dict(pairs: list[tuple[int, int]]) -> dict[int, int]:
     return dict(pairs)
 """
     res = find_check(analyze_source(src), "max_memory", function="build_dict")
     assert res.outcome is Outcome.INCONCLUSIVE
+    assert res.proof_basis is not ProofBasis.GATEKEEPER_REJECTED
