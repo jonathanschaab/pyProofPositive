@@ -46,6 +46,8 @@ from guarantees.analyzer.backends.smt_expr import (
     make_solver,
     materialize_empty_dict,
     materialize_empty_list,
+    may_trigger_nan_identity,
+    nan_identity_conflict,
     pin_inputs_from_model,
     require_z3,
     solver_unknown_reason,
@@ -654,6 +656,9 @@ def _sym_eq(
     ctx: EncodeContext,
     *,
     observational: bool = False,
+    path_cond: Any = None,
+    timeout_ms: int = 1_000,
+    _in_container: bool = False,
 ) -> Any | None:
     """Encode symbolic equality between ``a`` and ``b``.
 
@@ -663,7 +668,8 @@ def _sym_eq(
     ``observational=False`` (used for Python ``==`` in ``@idempotent`` /
     ``@roundtrip``), floats use IEEE-754 ``z3.fpEQ`` (``NaN != NaN``,
     ``-0.0 == +0.0``) recursively across scalars, optionals, tuples, lists,
-    and non-float-keyed dicts.
+    and non-float-keyed dicts, with container identity short-circuiting and a
+    conservative NaN identity guard for distinct float-bearing containers.
     """
     z3 = require_z3()
     at = flatten_optional_type(a.typ)
@@ -676,7 +682,20 @@ def _sym_eq(
     if isinstance(at, NoneType) and isinstance(bt, OptionalType):
         return b.is_none
     if isinstance(at, OptionalType) and isinstance(bt, OptionalType):
-        inner = _sym_eq(unwrap_opt(a), unwrap_opt(b), ctx, observational=observational)
+        inner_pc = (
+            z3.And(path_cond, z3.Not(a.is_none), z3.Not(b.is_none))
+            if not observational and path_cond is not None
+            else path_cond
+        )
+        inner = _sym_eq(
+            unwrap_opt(a),
+            unwrap_opt(b),
+            ctx,
+            observational=observational,
+            path_cond=inner_pc,
+            timeout_ms=timeout_ms,
+            _in_container=_in_container,
+        )
         if inner is None:
             return None
         return z3.Or(
@@ -684,12 +703,38 @@ def _sym_eq(
             z3.And(z3.Not(a.is_none), z3.Not(b.is_none), inner),
         )
     if isinstance(at, OptionalType):
-        inner = _sym_eq(unwrap_opt(a), b, ctx, observational=observational)
+        inner_pc = (
+            z3.And(path_cond, z3.Not(a.is_none))
+            if not observational and path_cond is not None
+            else path_cond
+        )
+        inner = _sym_eq(
+            unwrap_opt(a),
+            b,
+            ctx,
+            observational=observational,
+            path_cond=inner_pc,
+            timeout_ms=timeout_ms,
+            _in_container=_in_container,
+        )
         if inner is None:
             return None
         return z3.And(z3.Not(a.is_none), inner)
     if isinstance(bt, OptionalType):
-        inner = _sym_eq(a, unwrap_opt(b), ctx, observational=observational)
+        inner_pc = (
+            z3.And(path_cond, z3.Not(b.is_none))
+            if not observational and path_cond is not None
+            else path_cond
+        )
+        inner = _sym_eq(
+            a,
+            unwrap_opt(b),
+            ctx,
+            observational=observational,
+            path_cond=inner_pc,
+            timeout_ms=timeout_ms,
+            _in_container=_in_container,
+        )
         if inner is None:
             return None
         return z3.And(z3.Not(b.is_none), inner)
@@ -711,10 +756,31 @@ def _sym_eq(
     if isinstance(at, TupleType) and isinstance(bt, TupleType):
         if at.homogeneous or bt.homogeneous:
             return None
+        if not observational and a is b:
+            return z3.BoolVal(True)
         if len(a.tuple_elems) != len(b.tuple_elems):
             return z3.BoolVal(False) if observational else None
+        if (
+            not observational
+            and not _in_container
+            and may_trigger_nan_identity(
+                nan_identity_conflict(a, b, ctx),
+                path_cond if path_cond is not None else z3.BoolVal(True),
+                ctx,
+                timeout_ms=timeout_ms,
+            )
+        ):
+            return None
         parts = [
-            _sym_eq(x, y, ctx, observational=observational)
+            _sym_eq(
+                x,
+                y,
+                ctx,
+                observational=observational,
+                path_cond=path_cond,
+                timeout_ms=timeout_ms,
+                _in_container=True,
+            )
             for x, y in zip(a.tuple_elems, b.tuple_elems)
         ]
         if any(p is None for p in parts):
@@ -734,6 +800,19 @@ def _sym_eq(
         return _scalar_eq(at, a.val, b.val, observational=observational)
 
     if isinstance(at, ListType):
+        if not observational and a.val is b.val and a.length is b.length:
+            return z3.BoolVal(True)
+        if (
+            not observational
+            and not _in_container
+            and may_trigger_nan_identity(
+                nan_identity_conflict(a, b, ctx),
+                path_cond if path_cond is not None else z3.BoolVal(True),
+                ctx,
+                timeout_ms=timeout_ms,
+            )
+        ):
+            return None
         if z3_sort_for_scalar(at.elem) is None:
             return None
         idx = z3.Int(ctx.fresh_name("rel_i"))
@@ -748,7 +827,20 @@ def _sym_eq(
         )
 
     if isinstance(at, DictType) and a.has_key is not None and b.has_key is not None:
+        if not observational and a.val is b.val and a.has_key is b.has_key and a.length is b.length:
+            return z3.BoolVal(True)
         if isinstance(at.key, FloatType) and not observational:
+            return None
+        if (
+            not observational
+            and not _in_container
+            and may_trigger_nan_identity(
+                nan_identity_conflict(a, b, ctx),
+                path_cond if path_cond is not None else z3.BoolVal(True),
+                ctx,
+                timeout_ms=timeout_ms,
+            )
+        ):
             return None
         ksort = z3_sort_for_scalar(at.key)
         if ksort is None or z3_sort_for_scalar(at.val) is None:
@@ -1921,7 +2013,14 @@ def _eval_idempotent_pass(
         for r2 in run2.returns:
             if z3.is_false(r2.path_cond):
                 continue
-            eq = _sym_eq(r2.val, r1.val, shared_ctx, observational=False)
+            eq = _sym_eq(
+                r2.val,
+                r1.val,
+                shared_ctx,
+                observational=False,
+                path_cond=z3.And(r1.path_cond, r2.path_cond),
+                timeout_ms=timeout_ms,
+            )
             if eq is None:
                 return _RelPassOutcome(
                     hints=(
@@ -1948,7 +2047,18 @@ def _eval_idempotent_pass(
                     continue
                 if pair_abs:
                     cand_pairs = [
-                        (r1, r2_k, _sym_eq(r2_k.val, r1.val, shared_ctx, observational=False))
+                        (
+                            r1,
+                            r2_k,
+                            _sym_eq(
+                                r2_k.val,
+                                r1.val,
+                                shared_ctx,
+                                observational=False,
+                                path_cond=z3.And(r1.path_cond, r2_k.path_cond),
+                                timeout_ms=timeout_ms,
+                            ),
+                        )
                         for r2_k in run2.returns
                     ]
                     val_res = _verify_relational_pair_violation(
@@ -2663,8 +2773,34 @@ def _eval_roundtrip_pass(
         for ri in run_inv.returns:
             if z3.is_false(ri.path_cond):
                 continue
-            eq = _sym_eq(ri.val, in_sv, shared_ctx, observational=False)
+            eq = _sym_eq(
+                ri.val,
+                in_sv,
+                shared_ctx,
+                observational=False,
+                path_cond=z3.And(rf.path_cond, ri.path_cond),
+                timeout_ms=timeout_ms,
+            )
             if eq is None:
+                if flatten_optional_type(ri.val.typ) == flatten_optional_type(in_sv.typ):
+                    return _RelPassOutcome(
+                        hints=(
+                            Hint(
+                                code=ReasonCode.UNSUPPORTED_CONSTRUCT,
+                                message=(
+                                    f"Cannot decide container equality between "
+                                    f"`{inv_fn.name}({fn.name}(x))` and input `{in_name}` "
+                                    "(possible float NaN identity divergence)."
+                                ),
+                                location=ri.location,
+                                suggestion=(
+                                    "Guard against NaN elements or use non-float container values "
+                                    "if equality must be verified."
+                                ),
+                            ),
+                        ),
+                        used_induction=used_ind,
+                    )
                 return _RelPassOutcome(
                     hints=(
                         Hint(
@@ -2693,7 +2829,18 @@ def _eval_roundtrip_pass(
                     continue
                 if rt_abs:
                     cand_pairs = [
-                        (rf, ri_k, _sym_eq(ri_k.val, in_sv, shared_ctx, observational=False))
+                        (
+                            rf,
+                            ri_k,
+                            _sym_eq(
+                                ri_k.val,
+                                in_sv,
+                                shared_ctx,
+                                observational=False,
+                                path_cond=z3.And(rf.path_cond, ri_k.path_cond),
+                                timeout_ms=timeout_ms,
+                            ),
+                        )
                         for ri_k in run_inv.returns
                     ]
                     val_res = _verify_relational_pair_violation(

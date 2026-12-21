@@ -60,7 +60,13 @@ def _require_stub_paths(value: Any, root: Path, *, source: str) -> tuple[Path, .
                 f"Invalid {source} setting 'stub_paths[{idx}]': expected non-empty string, "
                 f"got {entry!r}."
             )
-        paths.append((root / entry).resolve())
+        resolved = (root / entry).resolve()
+        if not resolved.exists():
+            raise ConfigError(
+                f"Invalid {source} setting 'stub_paths[{idx}]': "
+                f"path not found: {entry!r} (resolved to {resolved})."
+            )
+        paths.append(resolved)
     return tuple(paths)
 
 

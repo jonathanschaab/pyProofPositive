@@ -2505,13 +2505,16 @@ def _stmts_alloc_impl(
 
             # Preliminary havoced state to check if body/test performs any allocation at all.
             havoc_st = cur.copy()
+            while_nodes: list[ast.stmt] = [*stmt.body, ast.Expr(value=stmt.test)]
             mv_w = collect_modified_vars(
-                stmt.body,
+                while_nodes,
                 alias_map=build_alias_map(cur.env, fn.node.body, include_syntactic=True),
                 callee_mutates_arg=callee_mut,
             )
-            w_types, w_st = _preserved_for(cur, stmt.body)
+            w_types, w_st = _preserved_for(cur, while_nodes)
             _havoc_mem_state(havoc_st, mv_w, preserved_types=w_types, preserved_static_types=w_st)
+            hints_probe_mark = len(hints)
+            unsup_probe_mark = len(ctx.unsupported)
             test_iter_b = _ea(stmt.test, st_override=havoc_st)
             _apply_named_exprs(stmt.test, st_override=havoc_st)
             br_probe = _sub(stmt.body, havoc_st.copy(), eff_pc)
@@ -2530,6 +2533,8 @@ def _stmts_alloc_impl(
                 _add_alloc(entry_test_b.upper, entry_test_b.lower)
                 cur = havoc_st
             else:
+                del hints[hints_probe_mark:]
+                del ctx.unsupported[unsup_probe_mark:]
                 anns = fn.loop_annotations.get(id(stmt))
                 if anns is None or not anns.decreases:
                     hints.append(

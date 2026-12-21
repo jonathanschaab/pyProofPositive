@@ -1120,14 +1120,14 @@ def _is_unconditional_infinite_while(loop: LoopIR) -> bool:
             if isinstance(cur.op, (ast.Div, ast.FloorDiv, ast.Mod)):
                 if not _is_nonzero_num_const(cur.right):
                     return False
-            elif isinstance(cur.op, (ast.Pow, ast.LShift)):
+            elif isinstance(cur.op, (ast.Pow, ast.LShift, ast.RShift)):
                 if not _is_nonneg_int_const(cur.right):
                     return False
         elif isinstance(cur, ast.AugAssign):
             if isinstance(cur.op, (ast.Div, ast.FloorDiv, ast.Mod)):
                 if not _is_nonzero_num_const(cur.value):
                     return False
-            elif isinstance(cur.op, (ast.Pow, ast.LShift)):
+            elif isinstance(cur.op, (ast.Pow, ast.LShift, ast.RShift)):
                 if not _is_nonneg_int_const(cur.value):
                     return False
         next_inner = in_inner_loop or isinstance(cur, (ast.While, ast.For, ast.AsyncFor))

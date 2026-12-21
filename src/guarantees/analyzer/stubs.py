@@ -109,7 +109,12 @@ class StubRegistry:
         for tier_name, dirs in tiers:
             for root in dirs:
                 if not root.exists():
-                    _LOG.debug("Stub path does not exist (%s): %s", tier_name, root)
+                    if tier_name in ("cli", "project"):
+                        msg = f"Configured {tier_name} stub path does not exist: {root}"
+                        _LOG.info(msg)
+                        registry._diagnostics.append(msg)
+                    else:
+                        _LOG.debug("Stub path does not exist (%s): %s", tier_name, root)
                     continue
                 if root.is_file():
                     files = [root]

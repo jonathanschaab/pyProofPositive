@@ -3661,7 +3661,7 @@ def _find_iterable_mutation(
                 if isinstance(node.op, (ast.Div, ast.FloorDiv, ast.Mod)):
                     if not _is_nonzero_num_const(node.right):
                         return True
-                elif isinstance(node.op, (ast.Pow, ast.LShift)):
+                elif isinstance(node.op, (ast.Pow, ast.LShift, ast.RShift)):
                     rc = const_int(node.right)
                     if rc is None or rc < 0:
                         return True
@@ -3669,7 +3669,7 @@ def _find_iterable_mutation(
                 if isinstance(node.op, (ast.Div, ast.FloorDiv, ast.Mod)):
                     if not _is_nonzero_num_const(node.value):
                         return True
-                elif isinstance(node.op, (ast.Pow, ast.LShift)):
+                elif isinstance(node.op, (ast.Pow, ast.LShift, ast.RShift)):
                     rc = const_int(node.value)
                     if rc is None or rc < 0:
                         return True

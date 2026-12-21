@@ -80,17 +80,17 @@ _IMMUTABLE_PRIMITIVE_TYPES: frozenset[str] = frozenset(
         "bytes",
         "None",
         "NoneType",
-        "frozenset",
         "builtins.int",
         "builtins.float",
         "builtins.bool",
         "builtins.str",
         "builtins.bytes",
-        "builtins.frozenset",
-        "typing.FrozenSet",
     }
 )
 _TUPLE_TYPE_NAMES: frozenset[str] = frozenset({"tuple", "builtins.tuple", "typing.Tuple"})
+_FROZENSET_TYPE_NAMES: frozenset[str] = frozenset(
+    {"frozenset", "builtins.frozenset", "typing.FrozenSet"}
+)
 
 
 @dataclass(frozen=True)
@@ -405,7 +405,7 @@ def _split_top_level_type_args(text: str) -> list[str] | None:
 
 
 def _is_known_immutable_type(raw_type: str | None) -> bool:
-    """Return True when ``raw_type`` names an immutable builtin primitive or recursively immutable tuple."""
+    """Return True when ``raw_type`` names an immutable primitive or recursively immutable tuple/frozenset."""
     if not raw_type:
         return False
     stripped = raw_type.strip()
@@ -428,6 +428,9 @@ def _is_known_immutable_type(raw_type: str | None) -> bool:
         if not elem_args or any(not a for a in elem_args):
             return False
         return all(_is_known_immutable_type(a) for a in elem_args)
+    if base in _FROZENSET_TYPE_NAMES:
+        args = _split_top_level_type_args(rest[:-1].strip())
+        return bool(args and len(args) == 1 and args[0] and _is_known_immutable_type(args[0]))
     return base in _IMMUTABLE_PRIMITIVE_TYPES
 
 
@@ -439,21 +442,20 @@ _IMMUTABLE_RETURNING_BUILTINS: frozenset[str] = frozenset(
         "builtins.bool",
         "builtins.str",
         "builtins.bytes",
-        "builtins.frozenset",
     }
 )
 
 
-def _is_immutable_tuple_call(
+def _is_immutable_collection_call(
     expr: ast.Call,
     elem_check: Callable[[ast.AST], bool],
     *,
-    is_tuple_fn: Callable[[ast.expr], bool],
+    is_ctor_fn: Callable[[ast.expr], bool],
     is_range_fn: Callable[[ast.expr], bool],
     is_str_or_bytes_expr: Callable[[ast.expr], bool],
 ) -> bool:
-    """Return True when a ``tuple(...)`` call produces a tuple containing only immutable elements."""
-    if expr.keywords or not is_tuple_fn(expr.func):
+    """Return True when a ``tuple(...)`` or ``frozenset(...)`` call contains only immutable elements."""
+    if expr.keywords or not is_ctor_fn(expr.func):
         return False
     if not expr.args:
         return True
@@ -515,7 +517,7 @@ def _is_literal_immutable_expr(
             for e in expr.elts
         )
     if isinstance(expr, ast.Call):
-        return _is_immutable_tuple_call(
+        return _is_immutable_collection_call(
             expr,
             lambda e: _is_literal_immutable_expr(
                 e,
@@ -523,10 +525,10 @@ def _is_literal_immutable_expr(
                 scope_id=scope_id,
                 shadowed_builtins=shadowed_builtins,
             ),
-            is_tuple_fn=lambda f: (
+            is_ctor_fn=lambda f: (
                 isinstance(f, ast.Name)
-                and f.id == "tuple"
-                and _is_builtin_unshadowed("tuple", scope, scope_id, shadowed_builtins)
+                and f.id in ("tuple", "frozenset")
+                and _is_builtin_unshadowed(f.id, scope, scope_id, shadowed_builtins)
             ),
             is_range_fn=lambda f: (
                 isinstance(f, ast.Name)
@@ -571,7 +573,7 @@ _IMMUTABLE_BUILTIN_SHORT_NAMES: frozenset[str] = frozenset(
     name.removeprefix("builtins.") for name in _IMMUTABLE_RETURNING_BUILTINS
 )
 _SHADOW_TRACKED_BUILTINS: frozenset[str] = _IMMUTABLE_BUILTIN_SHORT_NAMES | frozenset(
-    {"tuple", "range"}
+    {"tuple", "frozenset", "range"}
 )
 
 
@@ -663,10 +665,10 @@ def _is_immutable_rebind_expr(
         cname = expr.func.id
         if cname in _IMMUTABLE_BUILTIN_SHORT_NAMES:
             return _is_builtin_unshadowed(cname, scope, scope_id, shadowed_builtins)
-        if cname == "tuple":
+        if cname in ("tuple", "frozenset"):
             return _is_builtin_unshadowed(
-                "tuple", scope, scope_id, shadowed_builtins
-            ) and _is_immutable_tuple_call(
+                cname, scope, scope_id, shadowed_builtins
+            ) and _is_immutable_collection_call(
                 expr,
                 lambda e: _is_immutable_rebind_expr(
                     e,
@@ -676,7 +678,7 @@ def _is_immutable_rebind_expr(
                     scope_id=scope_id,
                     shadowed_builtins=shadowed_builtins,
                 ),
-                is_tuple_fn=lambda _: True,
+                is_ctor_fn=lambda _: True,
                 is_range_fn=lambda f: (
                     isinstance(f, ast.Name)
                     and f.id == "range"
@@ -1519,42 +1521,170 @@ def _is_self_attr_binop_update(
     return False
 
 
+def _class_enclosing_scope_id(cls_node: ast.ClassDef, cmod: ParsedModule) -> int | None:
+    cscope = cmod.scope
+    if cscope is None:
+        return None
+    cls_scope = cscope.scopes.get(id(cls_node))
+    if cls_scope is not None and cls_scope.parent_id is not None:
+        return cls_scope.parent_id
+    return cscope.module_scope_id
+
+
+def _resolve_canonical_class(
+    canonical: str,
+    mutex_index: _WorkspaceMutexIndex,
+) -> tuple[ast.ClassDef, ParsedModule] | None:
+    """Resolve a dotted canonical name to a workspace ``(ClassDef, ParsedModule)``."""
+    if canonical in mutex_index.modules_by_name:
+        return None
+    parts = canonical.split(".")
+    for idx in range(len(parts) - 1, 0, -1):
+        mod_name = ".".join(parts[:idx])
+        target_mod = mutex_index.modules_by_name.get(mod_name)
+        if target_mod is not None and target_mod.tree is not None:
+            target_cls = _find_class_def(target_mod.tree.body, ".".join(parts[idx:]))
+            if target_cls is not None:
+                return target_cls, target_mod
+            return None
+    return None
+
+
+def _unique_top_level_class(mod: ParsedModule, name: str) -> ast.ClassDef | None:
+    """Return the unique module-level ``ClassDef`` named ``name`` if not rebound."""
+    if mod.tree is None:
+        return None
+    matches = [s for s in mod.tree.body if isinstance(s, ast.ClassDef) and s.name == name]
+    if len(matches) != 1:
+        return None
+    if mod.scope is not None:
+        recs = mod.scope.module_scope().bindings.get(name, ())
+        if len(recs) != 1 or recs[0].kind is not BindingKind.CLASS:
+            return None
+    return matches[0]
+
+
+def _resolve_base_class(
+    base: ast.expr,
+    cmod: ParsedModule,
+    parent_sid: int,
+    mutex_index: _WorkspaceMutexIndex,
+) -> tuple[ast.ClassDef, ParsedModule] | None:
+    """Resolve a single class base expression to ``(ClassDef, ParsedModule)``, or None."""
+    cscope = cmod.scope
+    if cscope is None:
+        return None
+    if isinstance(base, ast.Name):
+        ref = cscope.resolve_name(base.id, parent_sid)
+        if ref.kind == "import" and ref.canonical:
+            return _resolve_canonical_class(ref.canonical, mutex_index)
+        if ref.kind == "global":
+            local_cls = _unique_top_level_class(cmod, base.id)
+            if local_cls is not None:
+                return local_cls, cmod
+        return None
+    if isinstance(base, ast.Attribute):
+        chain = extract_attr_chain(base)
+        if chain is None or len(chain) < 2:
+            return None
+        ref = cscope.resolve_name(chain[0], parent_sid)
+        if ref.kind == "import" and ref.canonical:
+            return _resolve_canonical_class(".".join([ref.canonical, *chain[1:]]), mutex_index)
+        if ref.kind == "global":
+            if _unique_top_level_class(cmod, chain[0]) is None or cmod.tree is None:
+                return None
+            target_cls = _find_class_def(cmod.tree.body, ".".join(chain))
+            if target_cls is not None:
+                return target_cls, cmod
+        return None
+    return None
+
+
+def _collect_class_ancestors(
+    cls_node: ast.ClassDef,
+    cmod: ParsedModule,
+    mutex_index: _WorkspaceMutexIndex,
+) -> list[tuple[ast.ClassDef, ParsedModule]] | None:
+    """Recursively collect ancestor ``(ClassDef, ParsedModule)`` pairs, failing closed on cycles or unresolved bases."""
+    ancestors: list[tuple[ast.ClassDef, ParsedModule]] = []
+    in_stack: set[int] = {id(cls_node)}
+    collected_ids: set[int] = {id(cls_node)}
+
+    def _visit(cur_cls: ast.ClassDef, cur_mod: ParsedModule) -> bool:
+        if not cur_cls.bases:
+            return True
+        cur_scope = cur_mod.scope
+        parent_sid = _class_enclosing_scope_id(cur_cls, cur_mod)
+        if cur_scope is None or parent_sid is None:
+            return False
+        for base in cur_cls.bases:
+            if (
+                isinstance(base, ast.Name)
+                and base.id == "object"
+                and cur_scope.is_builtin_shadowed("object", parent_sid) is None
+            ):
+                continue
+            resolved = _resolve_base_class(base, cur_mod, parent_sid, mutex_index)
+            if resolved is None:
+                return False
+            base_cls, base_mod = resolved
+            base_id = id(base_cls)
+            if base_id in in_stack:
+                return False
+            if base_id in collected_ids:
+                continue
+            collected_ids.add(base_id)
+            ancestors.append((base_cls, base_mod))
+            in_stack.add(base_id)
+            if not _visit(base_cls, base_mod):
+                return False
+            in_stack.remove(base_id)
+        return True
+
+    if not _visit(cls_node, cmod):
+        return None
+    return ancestors
+
+
 def _is_class_attr_immutable(
     cls_pair: tuple[str, str],
     attr: str,
     mutex_index: _WorkspaceMutexIndex,
 ) -> bool:
-    """Return True when class/instance attribute ``attr`` is annotated immutable or only assigned immutable values."""
+    """Return True when class/instance attribute ``attr`` is annotated immutable or only assigned immutable values across its hierarchy."""
     cmod = mutex_index.modules_by_name.get(cls_pair[0])
     if cmod is None or cmod.tree is None:
         return False
     cls_node = _find_class_def(cmod.tree.body, cls_pair[1])
     if cls_node is None:
         return False
-    cmod_scope = cmod.scope
-    cls_sid = (
-        id(cls_node)
-        if cmod_scope is not None and id(cls_node) in cmod_scope.scopes
-        else (cmod_scope.module_scope_id if cmod_scope is not None else None)
-    )
+    ancestors = _collect_class_ancestors(cls_node, cmod, mutex_index)
+    if ancestors is None:
+        return False
+    hierarchy = [(cls_node, cmod), *ancestors]
+    vetted_cls_ids = frozenset(id(hc) for hc, _ in hierarchy)
+    target_hierarchy_names = frozenset((hm.module_name, hc.name) for hc, hm in hierarchy)
     saw_evidence = False
 
     def _check_fn_attr_writes(
-        fn_node: ast.FunctionDef | ast.AsyncFunctionDef, *, fn_sid: int | None
+        fn_node: ast.FunctionDef | ast.AsyncFunctionDef,
+        *,
+        h_scope: ModuleScope | None,
+        fn_sid: int | None,
     ) -> bool:
         nonlocal saw_evidence
         local_imm = _collect_local_immutable_names(
-            fn_node, scope=cmod_scope, scope_id=fn_sid
+            fn_node, scope=h_scope, scope_id=fn_sid
         )
         vetted_attr_ids: set[int] = set()
         for sub in _iter_direct_scope_stmts(fn_node.body):
             if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 nested_sid = (
                     id(sub)
-                    if cmod_scope is not None and id(sub) in cmod_scope.scopes
+                    if h_scope is not None and id(sub) in h_scope.scopes
                     else fn_sid
                 )
-                if not _check_fn_attr_writes(sub, fn_sid=nested_sid):
+                if not _check_fn_attr_writes(sub, h_scope=h_scope, fn_sid=nested_sid):
                     return False
                 continue
             if isinstance(sub, ast.ClassDef):
@@ -1573,18 +1703,20 @@ def _is_class_attr_immutable(
                     and sub.targets[0].attr == attr
                 ):
                     t = sub.targets[0]
-                    if not _is_immutable_rebind_expr(
-                        sub.value, "", local_imm, scope=cmod_scope, scope_id=fn_sid
-                    ) and not _is_self_attr_binop_update(
+                    is_imm_expr = _is_immutable_rebind_expr(
+                        sub.value, "", local_imm, scope=h_scope, scope_id=fn_sid
+                    )
+                    if not is_imm_expr and not _is_self_attr_binop_update(
                         t,
                         sub.value,
                         attr,
                         local_imm,
-                        scope=cmod_scope,
+                        scope=h_scope,
                         scope_id=fn_sid,
                     ):
                         return False
-                    saw_evidence = True
+                    if is_imm_expr:
+                        saw_evidence = True
                     vetted_attr_ids.add(id(t))
             elif (
                 isinstance(sub, ast.AnnAssign)
@@ -1597,7 +1729,7 @@ def _is_class_attr_immutable(
                     return False
                 if sub.value is not None:
                     if not _is_immutable_rebind_expr(
-                        sub.value, "", local_imm, scope=cmod_scope, scope_id=fn_sid
+                        sub.value, "", local_imm, scope=h_scope, scope_id=fn_sid
                     ):
                         return False
                     saw_evidence = True
@@ -1608,10 +1740,9 @@ def _is_class_attr_immutable(
                 and sub.target.attr == attr
             ):
                 if not isinstance(sub.op, _IMMUTABLE_BINOPS) or not _is_immutable_rebind_expr(
-                    sub.value, "", local_imm, scope=cmod_scope, scope_id=fn_sid
+                    sub.value, "", local_imm, scope=h_scope, scope_id=fn_sid
                 ):
                     return False
-                saw_evidence = True
                 vetted_attr_ids.add(id(sub.target))
         for node in _iter_direct_ast_nodes(fn_node.body):
             if (
@@ -1623,144 +1754,190 @@ def _is_class_attr_immutable(
                 return False
         return True
 
-    for member in _iter_direct_scope_stmts(cls_node.body):
-        if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            if member.name == attr:
-                return False
-            m_sid = (
-                id(member)
-                if cmod_scope is not None and id(member) in cmod_scope.scopes
-                else cls_sid
-            )
-            if not _check_fn_attr_writes(member, fn_sid=m_sid):
-                return False
-            continue
-        if isinstance(member, ast.ClassDef):
-            if member.name == attr:
-                return False
-            if any(
-                isinstance(n, ast.Attribute)
-                and n.attr == attr
-                and isinstance(n.ctx, (ast.Store, ast.Del))
-                for n in ast.walk(member)
-            ):
-                return False
-            continue
-        for ne in _iter_direct_stmt_walrus(member):
-            if ne.target.id == attr:
-                return False
-        if isinstance(member, ast.AnnAssign) and isinstance(member.target, ast.Name) and member.target.id == attr:
-            if _is_known_immutable_type(ast.unparse(member.annotation)):
-                saw_evidence = True
-            elif member.value is None:
-                return False
-            if member.value is not None:
-                if not _is_literal_immutable_expr(
-                    member.value, scope=cmod_scope, scope_id=cls_sid
+    for h_cls, h_mod in hierarchy:
+        h_scope = h_mod.scope
+        h_cls_sid = (
+            id(h_cls)
+            if h_scope is not None and id(h_cls) in h_scope.scopes
+            else (h_scope.module_scope_id if h_scope is not None else None)
+        )
+        for member in _iter_direct_scope_stmts(h_cls.body):
+            if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if member.name == attr:
+                    return False
+                m_sid = (
+                    id(member)
+                    if h_scope is not None and id(member) in h_scope.scopes
+                    else h_cls_sid
+                )
+                if not _check_fn_attr_writes(member, h_scope=h_scope, fn_sid=m_sid):
+                    return False
+                continue
+            if isinstance(member, ast.ClassDef):
+                if member.name == attr:
+                    return False
+                if any(
+                    isinstance(n, ast.Attribute)
+                    and n.attr == attr
+                    and isinstance(n.ctx, (ast.Store, ast.Del))
+                    for n in ast.walk(member)
                 ):
                     return False
-                saw_evidence = True
-        elif isinstance(member, ast.Assign):
-            for t in member.targets:
-                if isinstance(t, ast.Name) and t.id == attr:
+                continue
+            for ne in _iter_direct_stmt_walrus(member):
+                if ne.target.id == attr:
+                    return False
+            if (
+                isinstance(member, ast.AnnAssign)
+                and isinstance(member.target, ast.Name)
+                and member.target.id == attr
+            ):
+                if _is_known_immutable_type(ast.unparse(member.annotation)):
+                    saw_evidence = True
+                elif member.value is None:
+                    return False
+                if member.value is not None:
                     if not _is_literal_immutable_expr(
-                        member.value, scope=cmod_scope, scope_id=cls_sid
+                        member.value, scope=h_scope, scope_id=h_cls_sid
                     ):
                         return False
                     saw_evidence = True
-                elif any(tname == attr for tname, _ in collect_target_names(t)):
+            elif isinstance(member, ast.Assign):
+                for t in member.targets:
+                    if isinstance(t, ast.Name) and t.id == attr:
+                        if not _is_literal_immutable_expr(
+                            member.value, scope=h_scope, scope_id=h_cls_sid
+                        ):
+                            return False
+                        saw_evidence = True
+                    elif any(tname == attr for tname, _ in collect_target_names(t)):
+                        return False
+            elif isinstance(member, ast.AugAssign):
+                if any(tname == attr for tname, _ in collect_target_names(member.target)):
                     return False
-        elif isinstance(member, ast.AugAssign):
-            if any(tname == attr for tname, _ in collect_target_names(member.target)):
+            elif isinstance(member, (ast.For, ast.AsyncFor)):
+                if any(tname == attr for tname, _ in collect_target_names(member.target)):
+                    return False
+            elif isinstance(member, (ast.With, ast.AsyncWith)):
+                for item in member.items:
+                    if item.optional_vars is not None and any(
+                        tname == attr for tname, _ in collect_target_names(item.optional_vars)
+                    ):
+                        return False
+            elif isinstance(member, ast.Delete):
+                for t in member.targets:
+                    if any(tname == attr for tname, _ in collect_target_names(t)):
+                        return False
+            elif isinstance(member, ast.Match):
+                for case in member.cases:
+                    if any(pname == attr for pname, _ in collect_pattern_names(case.pattern)):
+                        return False
+            elif isinstance(member, ast.Try) or (
+                hasattr(ast, "TryStar") and isinstance(member, ast.TryStar)
+            ):
+                if any(h.name == attr for h in member.handlers):
+                    return False
+            elif isinstance(member, (ast.Import, ast.ImportFrom)):
+                for alias in member.names:
+                    bound = alias.asname or alias.name.split(".", 1)[0]
+                    if bound == attr:
+                        return False
+            elif _TYPE_ALIAS_NODE is not None and isinstance(member, _TYPE_ALIAS_NODE):
+                if isinstance(member.name, ast.Name) and member.name.id == attr:
+                    return False
+        for node in _iter_direct_ast_nodes(h_cls.body):
+            if (
+                isinstance(node, ast.Attribute)
+                and node.attr == attr
+                and isinstance(node.ctx, (ast.Store, ast.Del))
+            ):
                 return False
-        elif isinstance(member, (ast.For, ast.AsyncFor)):
-            if any(tname == attr for tname, _ in collect_target_names(member.target)):
-                return False
-        elif isinstance(member, (ast.With, ast.AsyncWith)):
-            for item in member.items:
-                if item.optional_vars is not None and any(
-                    tname == attr for tname, _ in collect_target_names(item.optional_vars)
-                ):
-                    return False
-        elif isinstance(member, ast.Delete):
-            for t in member.targets:
-                if any(tname == attr for tname, _ in collect_target_names(t)):
-                    return False
-        elif isinstance(member, ast.Match):
-            for case in member.cases:
-                if any(pname == attr for pname, _ in collect_pattern_names(case.pattern)):
-                    return False
-        elif isinstance(member, ast.Try) or (
-            hasattr(ast, "TryStar") and isinstance(member, ast.TryStar)
-        ):
-            if any(h.name == attr for h in member.handlers):
-                return False
-        elif isinstance(member, (ast.Import, ast.ImportFrom)):
-            for alias in member.names:
-                bound = alias.asname or alias.name.split(".", 1)[0]
-                if bound == attr:
-                    return False
-        elif _TYPE_ALIAS_NODE is not None and isinstance(member, _TYPE_ALIAS_NODE):
-            if isinstance(member.name, ast.Name) and member.name.id == attr:
-                return False
-    for node in _iter_direct_ast_nodes(cls_node.body):
-        if (
-            isinstance(node, ast.Attribute)
-            and node.attr == attr
-            and isinstance(node.ctx, (ast.Store, ast.Del))
-        ):
-            return False
     if not saw_evidence:
         return False
-    return _no_external_mutable_attr_writes(cls_node, cmod, attr, mutex_index)
+    return _no_external_mutable_attr_writes(
+        vetted_cls_ids, target_hierarchy_names, attr, mutex_index
+    )
 
 
 def _is_unrelated_class(
     other_cls: ast.ClassDef,
     omod: ParsedModule,
-    target_cls: ast.ClassDef,
-    target_mod: ParsedModule,
+    target_cls_ids: frozenset[int],
+    target_hierarchy_names: frozenset[tuple[str, str]],
     local_classes: Mapping[str, list[ast.ClassDef]],
     visited: set[int] | None = None,
+    mutex_index: _WorkspaceMutexIndex | None = None,
 ) -> bool:
-    """Return True if ``other_cls`` is provably not ``target_cls`` or a subclass of it."""
-    if other_cls is target_cls:
+    """Return True if ``other_cls`` is provably not in ``target_cls_ids`` or a subclass of any."""
+    if id(other_cls) in target_cls_ids:
         return False
-    if omod is target_mod and other_cls.name == target_cls.name:
+    if (omod.module_name, other_cls.name) in target_hierarchy_names:
         return False
     seen = set() if visited is None else visited
     if id(other_cls) in seen:
         return False
     seen.add(id(other_cls))
+    hierarchy_short_names = {name for _, name in target_hierarchy_names}
     oscope = omod.scope
-    mod_bindings = oscope.module_scope().bindings if oscope is not None else None
+    parent_sid = _class_enclosing_scope_id(other_cls, omod)
     for base in other_cls.bases:
-        if not isinstance(base, ast.Name):
+        if (
+            isinstance(base, ast.Name)
+            and base.id == "object"
+            and oscope is not None
+            and parent_sid is not None
+            and oscope.is_builtin_shadowed("object", parent_sid) is None
+        ):
+            continue
+        if isinstance(base, ast.Name) and base.id in hierarchy_short_names:
             return False
-        if base.id == target_cls.name:
-            return False
-        if base.id == "object":
-            if mod_bindings is not None and mod_bindings.get("object"):
+        if mutex_index is not None and oscope is not None and parent_sid is not None:
+            resolved = _resolve_base_class(base, omod, parent_sid, mutex_index)
+            if resolved is None:
+                return False
+            base_cls, base_mod = resolved
+            if id(base_cls) in target_cls_ids:
+                return False
+            if not _is_unrelated_class(
+                base_cls,
+                base_mod,
+                target_cls_ids,
+                target_hierarchy_names,
+                local_classes if base_mod is omod else {},
+                seen,
+                mutex_index,
+            ):
                 return False
             continue
+        if not isinstance(base, ast.Name):
+            return False
+        if base.id == "object":
+            return False
         candidates = local_classes.get(base.id)
         if not candidates or len(candidates) != 1:
             return False
         base_cls = candidates[0]
-        if base_cls is target_cls:
+        if id(base_cls) in target_cls_ids:
             return False
-        if not _is_unrelated_class(base_cls, omod, target_cls, target_mod, local_classes, seen):
+        if not _is_unrelated_class(
+            base_cls,
+            omod,
+            target_cls_ids,
+            target_hierarchy_names,
+            local_classes,
+            seen,
+        ):
             return False
     return True
 
 
 def _no_external_mutable_attr_writes(
-    cls_node: ast.ClassDef,
-    cmod: ParsedModule,
+    vetted_cls_ids: frozenset[int],
+    target_hierarchy_names: frozenset[tuple[str, str]],
     attr: str,
     mutex_index: _WorkspaceMutexIndex,
 ) -> bool:
-    """Return True if no code outside ``cls_node`` across the workspace mutably writes or deletes ``.<attr>``."""
+    """Return True if no code outside ``vetted_cls_ids`` across the workspace mutably writes or deletes ``.<attr>``."""
     for omod in mutex_index.modules_by_name.values():
         if omod.tree is None:
             continue
@@ -1776,7 +1953,7 @@ def _no_external_mutable_attr_writes(
             cur_sid: int | None,
             unrelated_self_ok: bool,
         ) -> bool:
-            if node is cls_node:
+            if id(node) in vetted_cls_ids:
                 return True
             if isinstance(node, ast.ClassDef):
                 for dec in node.decorator_list:
@@ -1789,7 +1966,12 @@ def _no_external_mutable_attr_writes(
                     if not _check_node(kw.value, cur_sid, unrelated_self_ok):
                         return False
                 cls_is_unrelated = _is_unrelated_class(
-                    node, omod, cls_node, cmod, local_classes
+                    node,
+                    omod,
+                    vetted_cls_ids,
+                    target_hierarchy_names,
+                    local_classes,
+                    mutex_index=mutex_index,
                 )
                 next_sid = (
                     id(node)
@@ -3301,7 +3483,7 @@ def _analyze_fn_concurrency(
                 return False
             if cref.canonical in _IMMUTABLE_RETURNING_BUILTINS:
                 return True
-            if cref.canonical == "builtins.tuple":
+            if cref.canonical in ("builtins.tuple", "builtins.frozenset"):
 
                 def _is_range_fn(f: ast.expr) -> bool:
                     rc = scope_obj.resolve_call(f, scope_id)
@@ -3327,10 +3509,10 @@ def _analyze_fn_concurrency(
                         )
                     return False
 
-                return _is_immutable_tuple_call(
+                return _is_immutable_collection_call(
                     expr,
                     lambda e: _is_expr_known_immutable(e, scope_obj, scope_id),
-                    is_tuple_fn=lambda _: True,
+                    is_ctor_fn=lambda _: True,
                     is_range_fn=_is_range_fn,
                     is_str_or_bytes_expr=_is_str_bytes,
                 )
@@ -3390,7 +3572,11 @@ def _analyze_fn_concurrency(
                 raw_t = scope_obj._lookup_receiver_type(expr.id, nref, scope_id)
                 if _is_known_immutable_type(raw_t):
                     return True
-                if raw_t is None:
+                if (
+                    raw_t is None
+                    or raw_t in _TUPLE_TYPE_NAMES
+                    or raw_t in _FROZENSET_TYPE_NAMES
+                ):
                     cached = global_imm_cache.get(expr.id)
                     if cached is None:
                         cached = _is_global_init_immutable(

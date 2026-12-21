@@ -1370,7 +1370,9 @@ def _run_san_cfg(
             and not call.keywords
             and not any(isinstance(a, ast.Starred) for a in call.args)
         ):
-            return _SanVal(combined, is_text=True)
+            if not call.args or arg_vals[0].is_text or combined is _SanState.CLEAN:
+                return _SanVal(combined, is_text=True)
+            return _SanVal(_demote_sanitized(combined), is_text=True)
         if ref.canonical in ("str.join", "builtins.str.join"):
             return _SanVal(combined, is_text=True)
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import array
+import ast
 import cmath
 import collections
 import collections.abc
@@ -620,6 +621,64 @@ def _call_predicate(
     raise pending_err
 
 
+def _is_named_or_attr(node: ast.expr, target: str) -> bool:
+    return (isinstance(node, ast.Name) and node.id == target) or (
+        isinstance(node, ast.Attribute) and node.attr == target
+    )
+
+
+def _eval_shape_dim_literal(node: ast.expr) -> int | str | None:
+    if isinstance(node, ast.Constant):
+        if isinstance(node.value, bool):
+            return None
+        if isinstance(node.value, (int, str)):
+            return node.value
+        return None
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+        operand = node.operand
+        if (
+            isinstance(operand, ast.Constant)
+            and isinstance(operand.value, int)
+            and not isinstance(operand.value, bool)
+        ):
+            return +operand.value if isinstance(node.op, ast.UAdd) else -operand.value
+    return None
+
+
+def _extract_shapes_from_annotation_str(raw_ann: str) -> list[Shape]:
+    """Extract ``Shape(...)`` metadata from a stringified ``Annotated[...]`` expression."""
+    try:
+        tree = ast.parse(raw_ann, mode="eval")
+    except (SyntaxError, ValueError):
+        return []
+    node = tree.body
+    if not isinstance(node, ast.Subscript) or not _is_named_or_attr(node.value, "Annotated"):
+        return []
+    if not isinstance(node.slice, ast.Tuple) or len(node.slice.elts) < 2:
+        return []
+    shapes: list[Shape] = []
+    for meta in node.slice.elts[1:]:
+        if not isinstance(meta, ast.Call) or meta.keywords:
+            continue
+        if not _is_named_or_attr(meta.func, "Shape"):
+            continue
+        dims: list[int | str] = []
+        valid = True
+        for arg in meta.args:
+            val = _eval_shape_dim_literal(arg)
+            if val is None:
+                valid = False
+                break
+            dims.append(val)
+        if not valid:
+            continue
+        try:
+            shapes.append(Shape(*dims))
+        except (ValueError, TypeError):
+            continue
+    return shapes
+
+
 def _build_wrapper(
     orig: Callable[..., Any],
     all_specs: tuple[GuaranteeSpec, ...],
@@ -666,21 +725,31 @@ def _build_wrapper(
         elif default_shape_arg is not None:
             resolved_shape_args.append(default_shape_arg)
 
+    param_shape_specs: list[tuple[str, Shape]] = []
+    sym_dims: set[str] = set()
     try:
         type_hints = get_type_hints(orig, include_extras=True)
     except Exception:  # noqa: BLE001
-        type_hints = {}
-    param_shape_specs: list[tuple[str, Shape]] = []
-    sym_dims: set[str] = set()
+        raw_anns = getattr(orig, "__annotations__", {})
+        anns_by_param = raw_anns if isinstance(raw_anns, collections.abc.Mapping) else {}
+        use_raw_fallback = True
+    else:
+        anns_by_param = type_hints
+        use_raw_fallback = False
     for pname in sig.parameters:
-        ann = type_hints.get(pname)
-        if ann is None or get_origin(ann) is not Annotated:
+        raw = anns_by_param.get(pname)
+        if raw is None:
             continue
-        for meta in get_args(ann)[1:]:
-            if isinstance(meta, Shape):
-                param_shape_specs.append((pname, meta))
-                for d in meta.dims:
-                    sym_dims.update(extract_dim_expr_names(d))
+        if use_raw_fallback and isinstance(raw, str):
+            shapes = _extract_shapes_from_annotation_str(raw)
+        elif get_origin(raw) is Annotated:
+            shapes = [meta for meta in get_args(raw)[1:] if isinstance(meta, Shape)]
+        else:
+            continue
+        for meta in shapes:
+            param_shape_specs.append((pname, meta))
+            for d in meta.dims:
+                sym_dims.update(extract_dim_expr_names(d))
 
     fn_param_names = set(sig.parameters.keys())
     val_requires: list[tuple[Callable[..., Any], tuple[inspect.Parameter, ...]]] = []

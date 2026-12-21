@@ -254,6 +254,29 @@ def nan_identity_conflict(a: SymVal, b: SymVal, ctx: EncodeContext) -> Any | Non
             return None
         return sub[0] if len(sub) == 1 else z3.Or(*sub)
 
+    if (
+        isinstance(at, DictType)
+        and isinstance(bt, DictType)
+        and at == bt
+        and a.has_key is not None
+        and b.has_key is not None
+    ):
+        if a.val is b.val and a.has_key is b.has_key and a.length is b.length:
+            return None
+        if (z3.is_int_value(a.length) and a.length.as_long() == 0) or (
+            z3.is_int_value(b.length) and b.length.as_long() == 0
+        ):
+            return None
+        if isinstance(at.val, FloatType) and (ksort := z3_sort_for_scalar(at.key)) is not None:
+            dk = z3.Const(ctx.fresh_name("nan_eq_dk"), ksort)
+            return z3.And(
+                a.length == b.length,
+                z3.Select(a.has_key, dk),
+                z3.Select(b.has_key, dk),
+                z3.fpIsNaN(z3.Select(a.val, dk)),
+                z3.fpIsNaN(z3.Select(b.val, dk)),
+            )
+
     return None
 
 
