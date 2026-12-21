@@ -4840,6 +4840,16 @@ def _const_range_count(loop: ast.stmt, mod: ParsedModule, scope_id: int) -> int 
     return None
 
 
+class _LoopEdge(NamedTuple):
+    """Directed data-flow edge inside a loop body with enclosing inner-loop multiplicity."""
+
+    src: str
+    kind: str
+    step_bits: int | None
+    node: ast.AST
+    mult: int | None
+
+
 def _bigint_hint(fn: ParsedFunction, node: ast.AST, detail: str, mem: MemoryModel) -> Hint:
     loc = SourceLocation.from_node(fn.filename, node)
     return Hint(
@@ -5139,9 +5149,9 @@ def _find_unbounded_bigint_growth(
         if const_iters == 0:
             return (None, {}, {})
 
-        # Directed edges: dst -> list of (src, kind, step_bits, node),
+        # Directed edges: dst -> list of _LoopEdge(src, kind, step_bits, node, mult),
         # where kind in {"add", "mul", "square"}.
-        edges: dict[str, list[tuple[str, str, int | None, ast.AST]]] = {}
+        edges: dict[str, list[_LoopEdge]] = {}
         assign_exprs: dict[str, list[ast.expr]] = {}
         loop_assigned_names = _collected_assigned_names([loop])
         loop_state = _mem_state_for_types(loop_types, loop_asgn)
@@ -5371,7 +5381,7 @@ def _find_unbounded_bigint_growth(
                 return _collect_deps(expr.value, mult_ctx, mult_bits)
             return []
 
-        def _record_assign(tname: str, val: ast.expr, node: ast.AST) -> None:
+        def _record_assign(tname: str, val: ast.expr, node: ast.AST, mult: int | None) -> None:
             tk = loop_types.get(tname) or _infer_kind(val, loop_state, mod, fn_sid)
             if tk == "float":
                 return
@@ -5400,35 +5410,105 @@ def _find_unbounded_bigint_growth(
                 if cnt >= 2 and dk == "add":
                     dk = "mul"  # e.g. `x = y + y` or `x += x` doubles!
                     sb = (cnt - 1).bit_length()
-                edges.setdefault(tname, []).append((src, dk, sb, node))
+                edges.setdefault(tname, []).append(_LoopEdge(src, dk, sb, node, mult))
 
-        for sub in iter_body_nodes(loop.body):
-            if isinstance(sub, ast.AugAssign) and isinstance(sub.target, ast.Name):
-                synth = ast.BinOp(
-                    left=ast.Name(id=sub.target.id, ctx=ast.Load()), op=sub.op, right=sub.value
-                )
-                _record_assign(sub.target.id, synth, sub)
-            elif isinstance(sub, ast.Assign):
-                for tgt in sub.targets:
-                    if isinstance(tgt, ast.Name):
-                        _record_assign(tgt.id, sub.value, sub)
-                    elif (
-                        isinstance(tgt, (ast.Tuple, ast.List))
-                        and isinstance(sub.value, (ast.Tuple, ast.List))
-                        and len(tgt.elts) == len(sub.value.elts)
-                    ):
-                        for te, ve in zip(tgt.elts, sub.value.elts):
-                            if isinstance(te, ast.Name):
-                                _record_assign(te.id, ve, sub)
-            elif isinstance(sub, ast.AnnAssign) and isinstance(sub.target, ast.Name) and sub.value is not None:
-                _record_assign(sub.target.id, sub.value, sub)
-            elif isinstance(sub, ast.NamedExpr):
-                _record_assign(sub.target.id, sub.value, sub)
+        def _scan_expr_walrus(expr: ast.AST, mult: int | None) -> None:
+            if isinstance(expr, ast.Lambda):
+                for default in expr.args.defaults:
+                    _scan_expr_walrus(default, mult)
+                for default in expr.args.kw_defaults:
+                    if default is not None:
+                        _scan_expr_walrus(default, mult)
+                return
+            if isinstance(expr, ast.NamedExpr):
+                _record_assign(expr.target.id, expr.value, expr, mult)
+            for child in ast.iter_child_nodes(expr):
+                _scan_expr_walrus(child, mult)
+
+        def _scan_body(stmts_seq: Sequence[ast.stmt], mult: int | None) -> None:
+            for st in stmts_seq:
+                if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    continue
+                if isinstance(st, (ast.While, ast.For, ast.AsyncFor)):
+                    hdr = st.test if isinstance(st, ast.While) else st.iter
+                    _scan_expr_walrus(hdr, mult)
+                    inner_c = _const_range_count(st, mod, fn_sid)
+                    if inner_c != 0:
+                        next_mult = (
+                            mult * inner_c
+                            if (mult is not None and inner_c is not None)
+                            else None
+                        )
+                        _scan_body(st.body, next_mult)
+                    _scan_body(st.orelse, mult)
+                elif isinstance(st, ast.If):
+                    _scan_expr_walrus(st.test, mult)
+                    _scan_body(st.body, mult)
+                    _scan_body(st.orelse, mult)
+                elif isinstance(st, (ast.With, ast.AsyncWith)):
+                    for item in st.items:
+                        _scan_expr_walrus(item.context_expr, mult)
+                        if item.optional_vars is not None:
+                            _scan_expr_walrus(item.optional_vars, mult)
+                    _scan_body(st.body, mult)
+                elif isinstance(st, (ast.Try, ast.TryStar)):
+                    _scan_body(st.body, mult)
+                    for handler in st.handlers:
+                        if handler.type is not None:
+                            _scan_expr_walrus(handler.type, mult)
+                        _scan_body(handler.body, mult)
+                    _scan_body(st.orelse, mult)
+                    _scan_body(st.finalbody, mult)
+                elif isinstance(st, ast.Match):
+                    _scan_expr_walrus(st.subject, mult)
+                    for case in st.cases:
+                        if case.guard is not None:
+                            _scan_expr_walrus(case.guard, mult)
+                        _scan_body(case.body, mult)
+                elif isinstance(st, ast.AugAssign):
+                    _scan_expr_walrus(st.value, mult)
+                    if isinstance(st.target, ast.Name):
+                        synth = ast.BinOp(
+                            left=ast.Name(id=st.target.id, ctx=ast.Load()),
+                            op=st.op,
+                            right=st.value,
+                        )
+                        _record_assign(st.target.id, synth, st, mult)
+                    else:
+                        _scan_expr_walrus(st.target, mult)
+                elif isinstance(st, ast.Assign):
+                    _scan_expr_walrus(st.value, mult)
+                    for tgt in st.targets:
+                        _scan_expr_walrus(tgt, mult)
+                        if isinstance(tgt, ast.Name):
+                            _record_assign(tgt.id, st.value, st, mult)
+                        elif (
+                            isinstance(tgt, (ast.Tuple, ast.List))
+                            and isinstance(st.value, (ast.Tuple, ast.List))
+                            and len(tgt.elts) == len(st.value.elts)
+                        ):
+                            for te, ve in zip(tgt.elts, st.value.elts):
+                                if isinstance(te, ast.Name):
+                                    _record_assign(te.id, ve, st, mult)
+                elif isinstance(st, ast.AnnAssign):
+                    if st.value is not None:
+                        _scan_expr_walrus(st.value, mult)
+                        if isinstance(st.target, ast.Name):
+                            _record_assign(st.target.id, st.value, st, mult)
+                        else:
+                            _scan_expr_walrus(st.target, mult)
+                elif isinstance(
+                    st, (ast.Expr, ast.Return, ast.Assert, ast.Raise, ast.Delete)
+                ):
+                    for child in ast.iter_child_nodes(st):
+                        _scan_expr_walrus(child, mult)
+
+        _scan_body(loop.body, 1)
 
         # Find every node participating in a directed cycle (`dst <- src`).
         def _can_reach(start: str, goal: str) -> bool:
             seen: set[str] = set()
-            stack = [src for src, _, _, _ in edges.get(start, ())]
+            stack = [e.src for e in edges.get(start, ())]
             while stack:
                 cur_n = stack.pop()
                 if cur_n == goal:
@@ -5436,19 +5516,23 @@ def _find_unbounded_bigint_growth(
                 if cur_n in seen:
                     continue
                 seen.add(cur_n)
-                stack.extend(s for s, _, _, _ in edges.get(cur_n, ()))
+                stack.extend(e.src for e in edges.get(cur_n, ()))
             return False
 
         def _square_bounded(
-            init_b: int | None, step_b: int | None, *, has_additive: bool = False
+            init_b: int | None,
+            step_b: int | None,
+            *,
+            iters: int | None,
+            has_additive: bool = False,
         ) -> bool:
-            if const_iters is None or init_b is None or step_b is None:
+            if iters is None or init_b is None or step_b is None:
                 return False
             if init_b == 0 and not has_additive:
                 return True
-            if const_iters > 6 or step_b > 60:
+            if iters > 6 or step_b > 60:
                 return False
-            return init_b * (step_b ** const_iters) <= 60
+            return init_b * (step_b ** iters) <= 60
 
         def _mul_bounded(init_b: int | None, step_b: int | None) -> bool:
             if const_iters is None or init_b is None or step_b is None:
@@ -5470,27 +5554,32 @@ def _find_unbounded_bigint_growth(
                 eff_init = max(init_bits, add_bits)
                 if has_add and eff_init == 0:
                     eff_init = 1
-            cyc_preds: list[tuple[str, str, int | None, ast.AST]] = [
-                (src, dk, sb, nd)
-                for src, dk, sb, nd in edges.get(dst, ())
-                if src in cyclic_nodes and _can_reach(src, dst)
+            cyc_preds: list[_LoopEdge] = [
+                e for e in edges.get(dst, ()) if e.src in cyclic_nodes and _can_reach(e.src, dst)
             ]
-            square_preds = [p for p in cyc_preds if p[1] == "square"]
-            mul_preds = [p for p in cyc_preds if p[1] == "mul"]
-            for _, _, sb, nd in square_preds:
-                if not _square_bounded(eff_init, sb, has_additive=has_add):
+            square_preds: list[_LoopEdge] = [e for e in cyc_preds if e.kind == "square"]
+            mul_preds: list[_LoopEdge] = [e for e in cyc_preds if e.kind == "mul"]
+            for edge in square_preds:
+                sq_iters = (
+                    const_iters * edge.mult
+                    if (const_iters is not None and edge.mult is not None)
+                    else None
+                )
+                if not _square_bounded(
+                    eff_init, edge.step_bits, iters=sq_iters, has_additive=has_add
+                ):
                     return (
                         _bigint_hint(
                             fn,
-                            nd,
-                            f"Super-exponential integer squaring/power inside loop (`{ast.unparse(nd)}`)",
+                            edge.node,
+                            f"Super-exponential integer squaring/power inside loop (`{ast.unparse(edge.node)}`)",
                             mem,
                         ),
                         {},
                         {},
                     )
             if square_preds and (len(square_preds) > 1 or mul_preds) and (eff_init != 0 or has_add):
-                first_sq_nd = square_preds[0][3]
+                first_sq_nd = square_preds[0].node
                 return (
                     _bigint_hint(
                         fn,
@@ -5512,10 +5601,13 @@ def _find_unbounded_bigint_growth(
                 and init_bits is not None
                 and add_bits is not None
             ):
-                sq_sb = square_preds[0][2]
+                sq_edge = square_preds[0]
+                sq_sb = sq_edge.step_bits
+                sq_mult = sq_edge.mult
                 sq_expr = assign_exprs[dst][0]
                 is_simple_pow = (
                     sq_sb is not None
+                    and sq_mult is not None
                     and isinstance(sq_expr, ast.BinOp)
                     and isinstance(sq_expr.op, ast.Pow)
                     and const_int(sq_expr.right) == sq_sb
@@ -5531,25 +5623,32 @@ def _find_unbounded_bigint_growth(
                         )
                     )
                 )
-                if is_simple_pow and sq_sb is not None:
+                if is_simple_pow and sq_sb is not None and sq_mult is not None:
+                    sq_iters = const_iters * sq_mult
                     if not has_add and init_bits == 0:
                         pre_last_bits[dst] = 0
                         post_loop_bits[dst] = 0
-                    elif const_iters <= 6:
+                    elif sq_iters <= 6:
+                        pre_iters = (const_iters - 1) * sq_mult
                         cur_b = init_bits
-                        for _ in range(const_iters - 1):
+                        for _ in range(pre_iters):
                             if has_add and add_bits > 0:
                                 cur_b = add_bits if cur_b == 0 else max(cur_b, add_bits) + 1
                             cur_b = 0 if cur_b == 0 else cur_b * sq_sb
                         pre_b = cur_b
-                        if has_add and add_bits > 0:
-                            cur_b = add_bits if cur_b == 0 else max(cur_b, add_bits) + 1
-                        post_b = 0 if cur_b == 0 else cur_b * sq_sb
+                        for _ in range(sq_mult):
+                            if has_add and add_bits > 0:
+                                cur_b = add_bits if cur_b == 0 else max(cur_b, add_bits) + 1
+                            cur_b = 0 if cur_b == 0 else cur_b * sq_sb
+                        post_b = cur_b
                         if pre_b <= 60 and post_b <= 60:
                             pre_last_bits[dst] = pre_b
                             post_loop_bits[dst] = post_b
             if mul_preds:
-                unknown_mul = next((nd for _, _, sb, nd in mul_preds if sb is None), None)
+                unknown_mul = next(
+                    (e.node for e in mul_preds if e.step_bits is None or e.mult is None),
+                    None,
+                )
                 if unknown_mul is not None:
                     return (
                         _bigint_hint(
@@ -5561,9 +5660,13 @@ def _find_unbounded_bigint_growth(
                         {},
                         {},
                     )
-                total_mul_bits = sum(sb for _, _, sb, _ in mul_preds if sb is not None)
+                total_mul_bits = sum(
+                    e.step_bits * e.mult
+                    for e in mul_preds
+                    if e.step_bits is not None and e.mult is not None
+                )
                 if not _mul_bounded(eff_init, total_mul_bits):
-                    first_mul_nd = mul_preds[0][3]
+                    first_mul_nd = mul_preds[0].node
                     return (
                         _bigint_hint(
                             fn,
@@ -5578,16 +5681,27 @@ def _find_unbounded_bigint_growth(
                     pre_last_bits[dst] = eff_init + (const_iters - 1) * total_mul_bits
                     post_loop_bits[dst] = eff_init + const_iters * total_mul_bits
             # Multiple distinct cyclic additive predecessors (e.g. Fibonacci `a, b = b, a + b`) grow exponentially!
-            distinct_add_srcs = {src for src, _, _, _ in cyc_preds}
+            distinct_add_srcs = {e.src for e in cyc_preds}
             if len(distinct_add_srcs) >= 2:
                 known_inits = [const_init_bits.get(v) for v in cyclic_nodes]
                 all_known = all(b is not None for b in known_inits)
+                if const_iters is None or any(e.mult is None for e in cyc_preds):
+                    eff_add_iters: int | None = None
+                else:
+                    stmt_mults: dict[int, int] = {}
+                    for e in cyc_preds:
+                        assert e.mult is not None
+                        nid = id(e.node)
+                        prev = stmt_mults.get(nid)
+                        if prev is None or e.mult > prev:
+                            stmt_mults[nid] = e.mult
+                    eff_add_iters = const_iters * sum(stmt_mults.values())
                 if not (
-                    const_iters is not None
+                    eff_add_iters is not None
                     and all_known
-                    and max((b for b in known_inits if b is not None), default=0) + const_iters <= 60
+                    and max((b for b in known_inits if b is not None), default=0) + eff_add_iters <= 60
                 ):
-                    first_nd = cyc_preds[0][3]
+                    first_nd = cyc_preds[0].node
                     return (
                         _bigint_hint(
                             fn,

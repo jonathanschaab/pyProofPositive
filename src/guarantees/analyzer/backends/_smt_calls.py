@@ -3397,15 +3397,18 @@ def bind_sym_args(
             )
             return None
         prev_caller, prev_mod, prev_se = ctx.caller, ctx.module, ctx.allow_side_effects
+        prev_filename = ctx.filename
         ctx.caller = fn
         if callee_mod is not None:
             ctx.module = callee_mod
+        ctx.filename = fn.filename
         ctx.allow_side_effects = False
         try:
             dsv = encode_expr(d_expr, {}, ctx, path_cond, record_checks=False)
         finally:
             ctx.caller = prev_caller
             ctx.module = prev_mod
+            ctx.filename = prev_filename
             ctx.allow_side_effects = prev_se
         if dsv is None:
             return None
@@ -3745,6 +3748,7 @@ def summarize_contract_call(
     pre_all_encoded = True
     prev_caller = ctx.caller
     prev_mod = ctx.module
+    prev_filename = ctx.filename
     prev_se = ctx.allow_side_effects
     ctx.caller = callee
     if callee_mod is not None:
@@ -3754,6 +3758,7 @@ def summarize_contract_call(
         for req in callee.get_guarantees(GuaranteeKind.REQUIRES):
             if req.predicate_ast is None:
                 pre_all_encoded = False
+                ctx.filename = prev_filename
                 ctx.add_unsupported(
                     ReasonCode.UNSUPPORTED_CONSTRUCT,
                     f"Callee `{label}` has a non-lambda `@requires` predicate that cannot be checked in SMT.",
@@ -3761,7 +3766,11 @@ def summarize_contract_call(
                     f"Rewrite `{label}`'s `@requires` using an inline lambda.",
                 )
                 continue
-            pred_bool = encode_lambda_predicate(req.predicate_ast, bound, ctx, path_cond)
+            ctx.filename = callee.filename
+            try:
+                pred_bool = encode_lambda_predicate(req.predicate_ast, bound, ctx, path_cond)
+            finally:
+                ctx.filename = prev_filename
             if pred_bool is None:
                 pre_all_encoded = False
                 continue
@@ -3783,6 +3792,7 @@ def summarize_contract_call(
     finally:
         ctx.caller = prev_caller
         ctx.module = prev_mod
+        ctx.filename = prev_filename
         ctx.allow_side_effects = prev_se
 
     pre_ok = z3.And(*pre_clauses) if pre_clauses else z3.BoolVal(True)
@@ -3973,10 +3983,12 @@ def summarize_contract_call(
     if pre_all_encoded:
         prev_caller = ctx.caller
         prev_mod = ctx.module
+        prev_filename = ctx.filename
         prev_se = ctx.allow_side_effects
         ctx.caller = callee
         if callee_mod is not None:
             ctx.module = callee_mod
+        ctx.filename = callee.filename
         ctx.allow_side_effects = False
         try:
             for rspec in callee.get_guarantees(GuaranteeKind.RETURNS):
@@ -3993,6 +4005,7 @@ def summarize_contract_call(
         finally:
             ctx.caller = prev_caller
             ctx.module = prev_mod
+            ctx.filename = prev_filename
             ctx.allow_side_effects = prev_se
 
     # Record float finiteness obligations unless callee guarantees @no_nan_or_inf.

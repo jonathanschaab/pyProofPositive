@@ -1698,6 +1698,84 @@ def _collect_class_ancestors(
     return ancestors
 
 
+def _check_class_body_attr_bindings(
+    cls_node: ast.ClassDef,
+    attr: str,
+    *,
+    scope: ModuleScope | None,
+    cls_sid: int | None,
+) -> tuple[bool, bool]:
+    """Check direct bindings in ``cls_node.body`` for ``attr``; return ``(ok, saw_evidence)``."""
+    saw_evidence = False
+    for member in _iter_direct_scope_stmts(cls_node.body):
+        if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if member.name == attr:
+                return False, saw_evidence
+            continue
+        for ne in _iter_direct_stmt_walrus(member):
+            if ne.target.id == attr:
+                return False, saw_evidence
+        if (
+            isinstance(member, ast.AnnAssign)
+            and isinstance(member.target, ast.Name)
+            and member.target.id == attr
+        ):
+            if _is_known_immutable_type(ast.unparse(member.annotation)):
+                saw_evidence = True
+            elif member.value is None:
+                return False, saw_evidence
+            if member.value is not None:
+                if not _is_literal_immutable_expr(
+                    member.value, scope=scope, scope_id=cls_sid
+                ):
+                    return False, saw_evidence
+                saw_evidence = True
+        elif isinstance(member, ast.Assign):
+            for t in member.targets:
+                if isinstance(t, ast.Name) and t.id == attr:
+                    if not _is_literal_immutable_expr(
+                        member.value, scope=scope, scope_id=cls_sid
+                    ):
+                        return False, saw_evidence
+                    saw_evidence = True
+                elif any(tname == attr for tname, _ in collect_target_names(t)):
+                    return False, saw_evidence
+        elif isinstance(member, ast.AugAssign):
+            if any(tname == attr for tname, _ in collect_target_names(member.target)):
+                return False, saw_evidence
+        elif isinstance(member, (ast.For, ast.AsyncFor)):
+            if any(tname == attr for tname, _ in collect_target_names(member.target)):
+                return False, saw_evidence
+        elif isinstance(member, (ast.With, ast.AsyncWith)):
+            for item in member.items:
+                if item.optional_vars is not None and any(
+                    tname == attr for tname, _ in collect_target_names(item.optional_vars)
+                ):
+                    return False, saw_evidence
+        elif isinstance(member, ast.Delete):
+            for t in member.targets:
+                if any(tname == attr for tname, _ in collect_target_names(t)):
+                    return False, saw_evidence
+        elif isinstance(member, ast.Match):
+            for case in member.cases:
+                if any(pname == attr for pname, _ in collect_pattern_names(case.pattern)):
+                    return False, saw_evidence
+        elif isinstance(member, ast.Try) or (
+            hasattr(ast, "TryStar") and isinstance(member, ast.TryStar)
+        ):
+            if any(h.name == attr for h in member.handlers):
+                return False, saw_evidence
+        elif isinstance(member, (ast.Import, ast.ImportFrom)):
+            for alias in member.names:
+                bound = alias.asname or alias.name.split(".", 1)[0]
+                if bound == attr:
+                    return False, saw_evidence
+        elif _TYPE_ALIAS_NODE is not None and isinstance(member, _TYPE_ALIAS_NODE):
+            if isinstance(member.name, ast.Name) and member.name.id == attr:
+                return False, saw_evidence
+    return True, saw_evidence
+
+
 def _is_class_attr_immutable(
     cls_pair: tuple[str, str],
     attr: str,
@@ -1813,10 +1891,15 @@ def _is_class_attr_immutable(
             if h_scope is not None and id(h_cls) in h_scope.scopes
             else (h_scope.module_scope_id if h_scope is not None else None)
         )
+        body_ok, body_evidence = _check_class_body_attr_bindings(
+            h_cls, attr, scope=h_scope, cls_sid=h_cls_sid
+        )
+        if not body_ok:
+            return False
+        if body_evidence:
+            saw_evidence = True
         for member in _iter_direct_scope_stmts(h_cls.body):
             if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                if member.name == attr:
-                    return False
                 m_sid = (
                     id(member)
                     if h_scope is not None and id(member) in h_scope.scopes
@@ -1826,8 +1909,6 @@ def _is_class_attr_immutable(
                     return False
                 continue
             if isinstance(member, ast.ClassDef):
-                if member.name == attr:
-                    return False
                 if any(
                     isinstance(n, ast.Attribute)
                     and n.attr == attr
@@ -1836,67 +1917,6 @@ def _is_class_attr_immutable(
                 ):
                     return False
                 continue
-            for ne in _iter_direct_stmt_walrus(member):
-                if ne.target.id == attr:
-                    return False
-            if (
-                isinstance(member, ast.AnnAssign)
-                and isinstance(member.target, ast.Name)
-                and member.target.id == attr
-            ):
-                if _is_known_immutable_type(ast.unparse(member.annotation)):
-                    saw_evidence = True
-                elif member.value is None:
-                    return False
-                if member.value is not None:
-                    if not _is_literal_immutable_expr(
-                        member.value, scope=h_scope, scope_id=h_cls_sid
-                    ):
-                        return False
-                    saw_evidence = True
-            elif isinstance(member, ast.Assign):
-                for t in member.targets:
-                    if isinstance(t, ast.Name) and t.id == attr:
-                        if not _is_literal_immutable_expr(
-                            member.value, scope=h_scope, scope_id=h_cls_sid
-                        ):
-                            return False
-                        saw_evidence = True
-                    elif any(tname == attr for tname, _ in collect_target_names(t)):
-                        return False
-            elif isinstance(member, ast.AugAssign):
-                if any(tname == attr for tname, _ in collect_target_names(member.target)):
-                    return False
-            elif isinstance(member, (ast.For, ast.AsyncFor)):
-                if any(tname == attr for tname, _ in collect_target_names(member.target)):
-                    return False
-            elif isinstance(member, (ast.With, ast.AsyncWith)):
-                for item in member.items:
-                    if item.optional_vars is not None and any(
-                        tname == attr for tname, _ in collect_target_names(item.optional_vars)
-                    ):
-                        return False
-            elif isinstance(member, ast.Delete):
-                for t in member.targets:
-                    if any(tname == attr for tname, _ in collect_target_names(t)):
-                        return False
-            elif isinstance(member, ast.Match):
-                for case in member.cases:
-                    if any(pname == attr for pname, _ in collect_pattern_names(case.pattern)):
-                        return False
-            elif isinstance(member, ast.Try) or (
-                hasattr(ast, "TryStar") and isinstance(member, ast.TryStar)
-            ):
-                if any(h.name == attr for h in member.handlers):
-                    return False
-            elif isinstance(member, (ast.Import, ast.ImportFrom)):
-                for alias in member.names:
-                    bound = alias.asname or alias.name.split(".", 1)[0]
-                    if bound == attr:
-                        return False
-            elif _TYPE_ALIAS_NODE is not None and isinstance(member, _TYPE_ALIAS_NODE):
-                if isinstance(member.name, ast.Name) and member.name.id == attr:
-                    return False
         for node in _iter_direct_ast_nodes(h_cls.body):
             if (
                 isinstance(node, ast.Attribute)
@@ -2109,6 +2129,12 @@ def _no_external_mutable_attr_writes(
                     if oscope is not None and id(node) in oscope.scopes
                     else cur_sid
                 )
+                if not cls_is_unrelated:
+                    body_ok, _ = _check_class_body_attr_bindings(
+                        node, attr, scope=oscope, cls_sid=next_sid
+                    )
+                    if not body_ok:
+                        return False
                 for member in node.body:
                     if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)):
                         fn_sc = (

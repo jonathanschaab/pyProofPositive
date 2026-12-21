@@ -3844,6 +3844,25 @@ def _has_unconditional_call_to(
 ) -> bool:
     """Return True only when ``stmts`` is guaranteed to invoke ``target_key`` on every entry."""
 
+    def _binop_may_raise(op: ast.operator, right: ast.expr) -> bool:
+        if isinstance(op, (ast.Div, ast.FloorDiv, ast.Mod)):
+            return True
+        if isinstance(op, (ast.Pow, ast.LShift, ast.RShift)):
+            rc = const_int(right)
+            return rc is None or rc < 0 or rc > 60
+        return False
+
+    def _expr_may_raise_before(expr: ast.AST) -> bool:
+        if isinstance(expr, ast.Lambda):
+            return any(_expr_may_raise_before(d) for d in expr.args.defaults) or any(
+                _expr_may_raise_before(d) for d in expr.args.kw_defaults if d is not None
+            )
+        if isinstance(expr, (ast.Call, ast.Attribute, ast.Subscript)):
+            return True
+        if isinstance(expr, ast.BinOp) and _binop_may_raise(expr.op, expr.right):
+            return True
+        return any(_expr_may_raise_before(ch) for ch in ast.iter_child_nodes(expr))
+
     def _expr_eager(expr: ast.AST) -> bool:
         if isinstance(expr, ast.Lambda):
             return any(_expr_eager(d) for d in expr.args.defaults) or any(
@@ -3856,34 +3875,46 @@ def _has_unconditional_call_to(
         if isinstance(expr, ast.BoolOp):
             return bool(expr.values) and _expr_eager(expr.values[0])
         if isinstance(expr, ast.Compare):
-            return _expr_eager(expr.left) or (
-                bool(expr.comparators) and _expr_eager(expr.comparators[0])
-            )
+            if _expr_eager(expr.left):
+                return True
+            if _expr_may_raise_before(expr.left):
+                return False
+            return bool(expr.comparators) and _expr_eager(expr.comparators[0])
         if isinstance(expr, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
             return bool(expr.generators) and _expr_eager(expr.generators[0].iter)
         if isinstance(expr, ast.Call):
             if _expr_eager(expr.func):
                 return True
-            if any(_expr_eager(a) for a in expr.args):
-                return True
-            if any(_expr_eager(kw.value) for kw in expr.keywords):
-                return True
             site = sites_by_id.get(id(expr))
-            return site is not None and site.callee_key == target_key
+            is_target_call = site is not None and site.callee_key == target_key
+            if (
+                is_target_call
+                and isinstance(expr.func, ast.Attribute)
+                and isinstance(expr.func.value, ast.Name)
+            ):
+                if _expr_may_raise_before(expr.func.value):
+                    return False
+            elif _expr_may_raise_before(expr.func):
+                return False
+            for a in expr.args:
+                if _expr_eager(a):
+                    return True
+                if _expr_may_raise_before(a):
+                    return False
+            for kw in expr.keywords:
+                if _expr_eager(kw.value):
+                    return True
+                if _expr_may_raise_before(kw.value):
+                    return False
+            return is_target_call
         return any(_expr_eager(ch) for ch in ast.iter_child_nodes(expr))
-
-    def _expr_may_raise_before(expr: ast.AST) -> bool:
-        for sub in ast.walk(expr):
-            if isinstance(sub, ast.BinOp) and isinstance(sub.op, (ast.Div, ast.FloorDiv, ast.Mod)):
-                return True
-            if isinstance(sub, ast.Subscript):
-                return True
-        return False
 
     for stmt in stmts:
         if isinstance(stmt, ast.If):
             if _expr_eager(stmt.test):
                 return True
+            if _expr_may_raise_before(stmt.test):
+                return False
             t_hit = _has_unconditional_call_to(stmt.body, target_key, sites_by_id)
             e_hit = _has_unconditional_call_to(stmt.orelse, target_key, sites_by_id)
             if t_hit and e_hit:
@@ -3918,17 +3949,21 @@ def _has_unconditional_call_to(
         elif isinstance(stmt, ast.Assign):
             if _expr_eager(stmt.value):
                 return True
-            if _expr_may_raise_before(stmt.value):
+            if _expr_may_raise_before(stmt.value) or any(
+                _expr_may_raise_before(t) for t in stmt.targets
+            ):
                 return False
         elif isinstance(stmt, ast.AugAssign):
+            if _expr_may_raise_before(stmt.target):
+                return False
             if _expr_eager(stmt.value):
                 return True
-            if _expr_may_raise_before(stmt.value):
+            if _expr_may_raise_before(stmt.value) or _binop_may_raise(stmt.op, stmt.value):
                 return False
         elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
             if _expr_eager(stmt.value):
                 return True
-            if _expr_may_raise_before(stmt.value):
+            if _expr_may_raise_before(stmt.value) or _expr_may_raise_before(stmt.target):
                 return False
         elif isinstance(stmt, (ast.Break, ast.Continue)):
             return False
