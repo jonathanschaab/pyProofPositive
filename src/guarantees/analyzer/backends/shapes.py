@@ -874,7 +874,8 @@ def _walk_shape_cfg(
                     _check_expr_for_side_shapes(ins.context_expr, cur_st, ctx)
                     for dv in (*ins.defined_vars, *ins.walrus_defs):
                         int_like.discard(dv.name)
-                    cur_st = _ShapePathState(cur_env, frozenset(bound), consts, frozenset(int_like))
+                        const_bools.pop(dv.name, None)
+                    cur_st = _ShapePathState(cur_env, frozenset(bound), consts, frozenset(int_like), const_bools)
                 ctx.hints.append(
                     Hint(
                         code=ReasonCode.UNSUPPORTED_CONSTRUCT,
@@ -953,7 +954,8 @@ def _walk_shape_cfg(
                     _check_expr_for_side_shapes(ins.expr, cur_st, ctx)
                     for dv in (*ins.defined_vars, *ins.walrus_defs):
                         int_like.discard(dv.name)
-                    cur_st = _ShapePathState(cur_env, frozenset(bound), consts, frozenset(int_like))
+                        const_bools.pop(dv.name, None)
+                    cur_st = _ShapePathState(cur_env, frozenset(bound), consts, frozenset(int_like), const_bools)
                 elif isinstance(ins, ForIterStepInstr):
                     range_target = (
                         ins.target.var.name
@@ -965,13 +967,15 @@ def _walk_shape_cfg(
                         else None
                     )
                     for dv in ins.defined_vars:
+                        const_bools.pop(dv.name, None)
                         if range_target is not None and dv.name == range_target:
                             int_like.add(dv.name)
                         else:
                             int_like.discard(dv.name)
                     for dv in ins.walrus_defs:
                         int_like.discard(dv.name)
-                    cur_st = _ShapePathState(cur_env, frozenset(bound), consts, frozenset(int_like))
+                        const_bools.pop(dv.name, None)
+                    cur_st = _ShapePathState(cur_env, frozenset(bound), consts, frozenset(int_like), const_bools)
                 elif isinstance(ins, (IndexSetInstr, AttrSetInstr)):
                     _check_expr_for_side_shapes(ins.value, cur_st, ctx)
                 ctx.hints.append(
@@ -1009,12 +1013,7 @@ def _walk_shape_cfg(
                 else:
                     consts.pop(tname, None)
                     bval: bool | None = None
-                    if (
-                        (isinstance(ins.expr, ast.Constant) and type(ins.expr.value) is bool)
-                        or (isinstance(ins.expr, ast.Name) and ins.expr.id in const_bools)
-                        or isinstance(ins.expr, ast.Compare)
-                        or (isinstance(ins.expr, ast.UnaryOp) and isinstance(ins.expr.op, ast.Not))
-                    ):
+                    if _is_bool_valued_expr(ins.expr, const_bools):
                         bval = _eval_const_bool(ins.expr, consts, const_bools)
                     if bval is not None:
                         const_bools[tname] = bval
@@ -1282,6 +1281,20 @@ def _refine_branch_consts(
                     if name not in false_consts:
                         false_consts[name] = cval
     return (true_consts, false_consts)
+
+
+def _is_bool_valued_expr(expr: ast.expr, const_bools: Mapping[str, bool]) -> bool:
+    """Return True when ``expr`` is syntactically guaranteed to evaluate to a ``bool``."""
+    return (
+        (isinstance(expr, ast.Constant) and type(expr.value) is bool)
+        or (isinstance(expr, ast.Name) and expr.id in const_bools)
+        or isinstance(expr, ast.Compare)
+        or (isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.Not))
+        or (
+            isinstance(expr, ast.BoolOp)
+            and all(_is_bool_valued_expr(v, const_bools) for v in expr.values)
+        )
+    )
 
 
 def _eval_const_bool(

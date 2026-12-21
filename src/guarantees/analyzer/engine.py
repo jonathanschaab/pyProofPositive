@@ -316,6 +316,7 @@ class _AnalysisPlan:
     gatekeeper_check_keys: frozenset[str]
     relied_callees: Mapping[str, tuple[str, ...]]
     roundtrip_callees: Mapping[str, tuple[str, ...]]
+    requires_callees: Mapping[str, tuple[str, ...]]
 
 
 def analyze_source(
@@ -760,6 +761,39 @@ def _collect_direct_workspace_callees(
     return tuple(seen)
 
 
+def _collect_requires_direct_callees(
+    fn: ParsedFunction,
+    mod: ParsedModule,
+    callgraph: CallGraph,
+) -> tuple[str, ...]:
+    """Return workspace callees called directly inside ``@requires`` predicate bodies."""
+    if mod.scope is None:
+        return ()
+    fn_sid = id(fn.node)
+    fn_sc = mod.scope.scopes.get(fn_sid)
+    parent_sid = (
+        fn_sc.parent_id
+        if fn_sc is not None and fn_sc.parent_id is not None
+        else mod.scope.module_scope_id
+    )
+    seen: list[str] = []
+    for spec in fn.get_guarantees(GuaranteeKind.REQUIRES):
+        if spec.predicate_ast is None:
+            continue
+        pred_sid = (
+            id(spec.predicate_ast)
+            if id(spec.predicate_ast) in mod.scope.scopes
+            else parent_sid
+        )
+        for node in ast.walk(spec.predicate_ast.body):
+            if isinstance(node, ast.Call):
+                ref = mod.scope.resolve_call(node.func, pred_sid)
+                key = callgraph.resolve_workspace_key(ref, mod)
+                if key is not None and key in callgraph.functions and key not in seen:
+                    seen.append(key)
+    return tuple(seen)
+
+
 def _collect_relied_upon_callees(
     fn_key: str,
     callgraph: CallGraph,
@@ -861,6 +895,7 @@ def _plan_analysis_targets(
     direct_cache: dict[tuple[str, bool], tuple[str, ...]] = {}
     relied_callees: dict[str, tuple[str, ...]] = {}
     roundtrip_callees: dict[str, tuple[str, ...]] = {}
+    requires_callees: dict[str, tuple[str, ...]] = {}
 
     def _get_relied(k: str, *, inc_rt: bool) -> tuple[str, ...]:
         store = roundtrip_callees if inc_rt else relied_callees
@@ -875,6 +910,29 @@ def _plan_analysis_targets(
             include_roundtrip_inverse=inc_rt,
         )
         store[k] = computed
+        return computed
+
+    def _get_requires_relied(k: str) -> tuple[str, ...]:
+        existing = requires_callees.get(k)
+        if existing is not None:
+            return existing
+        fn_obj, mod_obj = callgraph.functions[k]
+        direct = _collect_requires_direct_callees(fn_obj, mod_obj, callgraph)
+        if not direct:
+            requires_callees[k] = ()
+            return ()
+        ordered: list[str] = []
+        seen: set[str] = set()
+        for ck in direct:
+            if ck not in seen:
+                seen.add(ck)
+                ordered.append(ck)
+            for sub in _get_relied(ck, inc_rt=False):
+                if sub not in seen:
+                    seen.add(sub)
+                    ordered.append(sub)
+        computed = tuple(ordered)
+        requires_callees[k] = computed
         return computed
 
     worklist: deque[tuple[str, GuaranteeKind]] = deque()
@@ -912,7 +970,12 @@ def _plan_analysis_targets(
             continue
         expanded_pairs.add((caller_key, caller_kind))
         inc_rt = caller_kind is GuaranteeKind.ROUNDTRIP
-        callees = _get_relied(caller_key, inc_rt=inc_rt)
+        if caller_kind is GuaranteeKind.REQUIRES:
+            callees = _get_requires_relied(caller_key)
+        elif inc_rt:
+            callees = _get_relied(caller_key, inc_rt=True)
+        else:
+            callees = _get_relied(caller_key, inc_rt=False)
         dep_kinds = _relied_upon_callee_kinds(caller_kind, conservative_smt=True)
         rt_inv_keys: frozenset[str] = frozenset()
         if inc_rt:
@@ -964,6 +1027,7 @@ def _plan_analysis_targets(
         gatekeeper_check_keys=frozenset(gatekeeper_check_keys),
         relied_callees=relied_callees,
         roundtrip_callees=roundtrip_callees,
+        requires_callees=requires_callees,
     )
 
 
@@ -1055,11 +1119,12 @@ def _downgrade_unverified_callee_contracts(
                 continue
             caller_key = entry.fn_key
             caller_kind = entry.kind
-            callees = (
-                plan.roundtrip_callees.get(caller_key, ())
-                if caller_kind is GuaranteeKind.ROUNDTRIP
-                else plan.relied_callees.get(caller_key, ())
-            )
+            if caller_kind is GuaranteeKind.REQUIRES:
+                callees = plan.requires_callees.get(caller_key, ())
+            elif caller_kind is GuaranteeKind.ROUNDTRIP:
+                callees = plan.roundtrip_callees.get(caller_key, ())
+            else:
+                callees = plan.relied_callees.get(caller_key, ())
             if not callees:
                 continue
 

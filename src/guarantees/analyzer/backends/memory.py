@@ -135,8 +135,10 @@ def _dict_table_z3_bounds(count: Any, mem: MemoryModel, z3: Any) -> tuple[Any, A
     at 2/3 load factor across all ``dk_indices`` widths (1, 2, 4, and 8 bytes).
     """
     struct_overhead = mem.dict_header_bytes - (8 * 1 + 5 * 24)
-    if z3.is_int_value(count) and count.as_long() >= 0 and mem == DEFAULT_MEMORY_MODEL:
-        n_val = count.as_long()
+    simp_count = z3.simplify(count)
+    eff_count = simp_count if z3.is_int_value(simp_count) else count
+    if z3.is_int_value(simp_count) and simp_count.as_long() >= 0 and mem == DEFAULT_MEMORY_MODEL:
+        n_val = simp_count.as_long()
         up = z3.IntVal(mem.dict_table_bytes(n_val))
     elif mem == DEFAULT_MEMORY_MODEL:
         up = z3.If(
@@ -166,16 +168,16 @@ def _dict_table_z3_bounds(count: Any, mem: MemoryModel, z3: Any) -> tuple[Any, A
     if mem == DEFAULT_MEMORY_MODEL:
         # Compact unicode tables hold 16 B/entry plus >= 1 B index per ~1.5 slots (>= 17 B/entry).
         lo = z3.If(
-            count <= 0,
+            eff_count <= 0,
             z3.IntVal(mem.dict_empty_bytes),
             z3.If(
-                count <= 5,
+                eff_count <= 5,
                 z3.IntVal(mem.dict_header_bytes),
-                z3.IntVal(struct_overhead) + 17 * count,
+                z3.IntVal(struct_overhead) + 17 * eff_count,
             ),
         )
     else:
-        lo = z3.If(count <= 0, z3.IntVal(mem.dict_empty_bytes), z3.IntVal(mem.dict_header_bytes))
+        lo = z3.If(eff_count <= 0, z3.IntVal(mem.dict_empty_bytes), z3.IntVal(mem.dict_header_bytes))
     return (up, lo)
 _ZERO_ALLOC_CALLS: frozenset[str] = frozenset(
     {

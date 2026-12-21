@@ -38,12 +38,15 @@ from guarantees.analyzer.ir import (
     ReturnInstr,
     SSACFG,
     ScopeDeclInstr,
+    SequenceType,
     SetType,
     StaticType,
     StrType,
+    TopType,
     TryPopInstr,
     TryPushInstr,
     TupleType,
+    UnknownType,
     UnpackAssignInstr,
     UnpackTarget,
     UnsupportedStmtInstr,
@@ -173,6 +176,7 @@ class _TaintVal:
     taint: frozenset[str]
     cells: frozenset[str] = frozenset()
     type_name: str | None = None
+    static_type: StaticType | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -182,6 +186,7 @@ class _TaintBlockState:
     var_types: tuple[tuple[str, str], ...]
     cell_taint: tuple[tuple[str, frozenset[str]], ...]
     global_taint: tuple[tuple[str, frozenset[str]], ...]
+    var_stypes: tuple[tuple[str, StaticType], ...] = ()
 
 
 @dataclass
@@ -396,12 +401,101 @@ def _const_type_label(value: object) -> str | None:
     return None
 
 
+_TYPE_NAME_TO_STATIC_TYPE: dict[str, StaticType] = {
+    "int": IntType(),
+    "bool": BoolType(),
+    "float": FloatType(),
+    "str": StrType(),
+    "bytes": BytesType(),
+    "None": NoneType(),
+}
+
+
+def _known_static_type(st: StaticType | None) -> StaticType | None:
+    if st is None or isinstance(st, (UnknownType, TopType)):
+        return None
+    return st
+
+
+def _type_name_to_static_type(tn: str | None) -> StaticType | None:
+    if tn is None:
+        return None
+    return _TYPE_NAME_TO_STATIC_TYPE.get(tn)
+
+
+def _iter_elem_type(val: _TaintVal) -> tuple[str | None, StaticType | None]:
+    if val.type_name == "range":
+        return ("int", IntType())
+    if val.type_name in ("bytes", "bytearray") or isinstance(val.static_type, BytesType):
+        return ("int", IntType())
+    if val.type_name == "str" or isinstance(val.static_type, StrType):
+        return ("str", StrType())
+    st = val.static_type
+    if isinstance(st, (ListType, SetType, FrozenSetType, SequenceType)):
+        el = _known_static_type(st.elem)
+        return (_static_type_label(el), el)
+    if isinstance(st, DictType):
+        k = _known_static_type(st.key)
+        return (_static_type_label(k), k)
+    if (
+        isinstance(st, TupleType)
+        and st.elems
+        and (st.homogeneous or all(e == st.elems[0] for e in st.elems))
+    ):
+        el = _known_static_type(st.elems[0])
+        return (_static_type_label(el), el)
+    return (None, None)
+
+
+def _const_int_index(sl: ast.AST) -> int | None:
+    if isinstance(sl, ast.Constant) and type(sl.value) is int:
+        return sl.value
+    if (
+        isinstance(sl, ast.UnaryOp)
+        and isinstance(sl.op, ast.USub)
+        and isinstance(sl.operand, ast.Constant)
+        and type(sl.operand.value) is int
+    ):
+        return -sl.operand.value
+    return None
+
+
+def _subscript_elem_type(bv: _TaintVal, sl: ast.AST) -> tuple[str | None, StaticType | None]:
+    if bv.type_name == "str" or isinstance(bv.static_type, StrType):
+        return ("str", StrType())
+    if bv.type_name in ("bytes", "bytearray") or isinstance(bv.static_type, BytesType):
+        return ("int", IntType())
+    st = bv.static_type
+    if isinstance(st, (ListType, SequenceType)):
+        el = _known_static_type(st.elem)
+        return (_static_type_label(el), el)
+    if isinstance(st, DictType):
+        v = _known_static_type(st.val)
+        return (_static_type_label(v), v)
+    if isinstance(st, TupleType) and st.elems:
+        if st.homogeneous:
+            el = _known_static_type(st.elems[0])
+            return (_static_type_label(el), el)
+        idx = _const_int_index(sl)
+        if idx is not None and -len(st.elems) <= idx < len(st.elems):
+            el = _known_static_type(st.elems[idx])
+            return (_static_type_label(el), el)
+        if all(e == st.elems[0] for e in st.elems):
+            el = _known_static_type(st.elems[0])
+            return (_static_type_label(el), el)
+    return (None, None)
+
+
 def _pack_taint(m: Mapping[str, frozenset[str]]) -> tuple[tuple[str, frozenset[str]], ...]:
     return tuple(sorted((k, v) for k, v in m.items() if v))
 
 
 def _pack_types(m: Mapping[str, str]) -> tuple[tuple[str, str], ...]:
     return tuple(sorted(m.items()))
+
+
+def _pack_stypes(m: Mapping[str, StaticType]) -> tuple[tuple[str, StaticType], ...]:
+    return tuple(sorted(m.items(), key=lambda kv: kv[0]))
 
 
 def _join_block_state(a: _TaintBlockState, b: _TaintBlockState) -> _TaintBlockState:
@@ -416,6 +510,9 @@ def _join_block_state(a: _TaintBlockState, b: _TaintBlockState) -> _TaintBlockSt
     vty_a = dict(a.var_types)
     vty_b = dict(b.var_types)
     vty = {k: vty_a[k] for k in vty_a if vty_b.get(k) == vty_a[k]}
+    vst_a = dict(a.var_stypes)
+    vst_b = dict(b.var_stypes)
+    vst = {k: vst_a[k] for k in vst_a if vst_b.get(k) == vst_a[k]}
     ct: dict[str, frozenset[str]] = dict(a.cell_taint)
     for k, v in b.cell_taint:
         ct[k] = ct.get(k, frozenset()) | v
@@ -428,6 +525,7 @@ def _join_block_state(a: _TaintBlockState, b: _TaintBlockState) -> _TaintBlockSt
         var_types=_pack_types(vty),
         cell_taint=_pack_taint(ct),
         global_taint=_pack_taint(gt),
+        var_stypes=_pack_stypes(vst),
     )
 
 
@@ -970,6 +1068,7 @@ def _run_taint_cfg(
     init_vt: dict[str, frozenset[str]] = {}
     init_vc: dict[str, frozenset[str]] = {}
     init_vty: dict[str, str] = {}
+    init_vst: dict[str, StaticType] = {}
     init_ct: dict[str, frozenset[str]] = {}
     for pname, tset in arg_taints.items():
         owners = arg_owners.get(pname, frozenset())
@@ -979,7 +1078,10 @@ def _run_taint_cfg(
         if tset:
             init_vt[pname] = tset
             init_ct[p_cell] = tset
-        tlabel = _static_type_label(cfg.param_types.get(pname))
+        p_st = _known_static_type(cfg.param_types.get(pname))
+        if p_st is not None:
+            init_vst[pname] = p_st
+        tlabel = _static_type_label(p_st)
         if tlabel is None:
             raw_t = fn_scope.param_types.get(pname)
             if raw_t:
@@ -993,6 +1095,7 @@ def _run_taint_cfg(
         var_types=_pack_types(init_vty),
         cell_taint=_pack_taint(init_ct),
         global_taint=_pack_taint(init_globals),
+        var_stypes=_pack_stypes(init_vst),
     )
 
     in_states: dict[int, _TaintBlockState] = {cfg.entry_id: init_state}
@@ -1168,6 +1271,7 @@ def _run_taint_cfg(
         vt: dict[str, frozenset[str]],
         vc: dict[str, frozenset[str]],
         vty: dict[str, str],
+        vst: dict[str, StaticType],
         ct: dict[str, frozenset[str]],
         gt: dict[str, frozenset[str]],
         loc: SourceLocation,
@@ -1236,28 +1340,33 @@ def _run_taint_cfg(
             vty[name] = val.type_name
         elif not pc:
             vty.pop(name, None)
+        if val.static_type is not None:
+            vst[name] = val.static_type
+        elif not pc:
+            vst.pop(name, None)
 
     def _lookup_name(
         name: str,
         vt: Mapping[str, frozenset[str]],
         vc: Mapping[str, frozenset[str]],
         vty: Mapping[str, str],
+        vst: Mapping[str, StaticType],
         ct: Mapping[str, frozenset[str]],
         gt: Mapping[str, frozenset[str]],
         scope_id: int,
     ) -> _TaintVal:
         if name not in fn_scope.globals_declared and name not in fn_scope.nonlocals_declared:
-            if name in vt or name in vc or name in vty:
+            if name in vt or name in vc or name in vty or name in vst:
                 cells = vc.get(name, frozenset())
                 t = vt.get(name, frozenset()) | _read_cells(cells, ct, gt)
-                return _TaintVal(t, cells, vty.get(name))
+                return _TaintVal(t, cells, vty.get(name), vst.get(name))
         gk = _global_key(name, scope_id)
         if gk is not None:
             cid = f"global:{gk}"
             t = gt.get(gk, frozenset()) | ct.get(cid, frozenset())
             mod_t = scope.module_scope().var_types.get(name)
-            return _TaintVal(t, frozenset({cid}), mod_t)
-        return _TaintVal(frozenset(), frozenset(), None)
+            return _TaintVal(t, frozenset({cid}), mod_t, _type_name_to_static_type(mod_t))
+        return _TaintVal(frozenset(), frozenset(), None, None)
 
     def _check_ct_aug_op(
         aug_op: ast.operator,
@@ -1344,6 +1453,7 @@ def _run_taint_cfg(
         vt: dict[str, frozenset[str]],
         vc: dict[str, frozenset[str]],
         vty: dict[str, str],
+        vst: dict[str, StaticType],
         ct: dict[str, frozenset[str]],
         gt: dict[str, frozenset[str]],
         cur_exc_acc: set[str],
@@ -1354,7 +1464,7 @@ def _run_taint_cfg(
         loc = SourceLocation.from_node(fn.filename, tgt)
         if isinstance(tgt, ast.Name):
             if aug_op is not None:
-                prev = _lookup_name(tgt.id, vt, vc, vty, ct, gt, scope_id)
+                prev = _lookup_name(tgt.id, vt, vc, vty, vst, ct, gt, scope_id)
                 _check_ct_aug_op(aug_op, prev.taint, prev.type_name, rhs.taint, rhs.type_name, loc)
                 if isinstance(aug_op, (ast.Div, ast.FloorDiv, ast.Mod)) and (rhs.taint or pc):
                     _record_fault_channel(
@@ -1371,24 +1481,33 @@ def _run_taint_cfg(
                 if prev.type_name not in _SCALAR_TYPE_NAMES and prev.type_name not in ("str", "bytes", "tuple", "frozenset", "None"):
                     _mutate_cells(prev.cells, combined_t, pc, ct, gt, loc, f"`{ast.unparse(tgt)} ...=`")
                 res_t: str | None = None
+                res_st: StaticType | None = None
                 if prev.type_name in _SCALAR_TYPE_NAMES and rhs.type_name in _SCALAR_TYPE_NAMES:
                     res_t = "float" if ("float" in (prev.type_name, rhs.type_name) or isinstance(aug_op, ast.Div)) else "int"
+                    res_st = _type_name_to_static_type(res_t)
                 elif prev.type_name in _SEQUENCE_TYPE_NAMES:
                     res_t = prev.type_name
+                    if (
+                        (isinstance(aug_op, ast.Mult) and rhs.type_name in ("int", "bool"))
+                        or (isinstance(aug_op, ast.Add) and prev.static_type is not None and prev.static_type == rhs.static_type)
+                    ):
+                        res_st = prev.static_type
                 elif rhs.type_name in _SEQUENCE_TYPE_NAMES:
                     res_t = rhs.type_name
+                    if isinstance(aug_op, ast.Mult) and prev.type_name in ("int", "bool"):
+                        res_st = rhs.static_type
                 _bind_name(
                     tgt.id,
-                    _TaintVal(combined_t, prev.cells | rhs.cells, res_t),
-                    pc, vt, vc, vty, ct, gt, loc,
+                    _TaintVal(combined_t, prev.cells | rhs.cells, res_t, res_st),
+                    pc, vt, vc, vty, vst, ct, gt, loc,
                 )
             else:
-                _bind_name(tgt.id, rhs, pc, vt, vc, vty, ct, gt, loc)
+                _bind_name(tgt.id, rhs, pc, vt, vc, vty, vst, ct, gt, loc)
             return
 
         if isinstance(tgt, ast.Subscript):
-            sl_val = _eval_expr(tgt.slice, pc, bb, vt, vc, vty, ct, gt, cur_exc_acc, scope_id)
-            base_val = _eval_expr(tgt.value, pc, bb, vt, vc, vty, ct, gt, cur_exc_acc, scope_id)
+            sl_val = _eval_expr(tgt.slice, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_acc, scope_id)
+            base_val = _eval_expr(tgt.value, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_acc, scope_id)
             if ctx.mode == "constant_time" and sl_val.taint:
                 ctx.add_finding(
                     TaintFinding(
@@ -1438,7 +1557,7 @@ def _run_taint_cfg(
             return
 
         if isinstance(tgt, ast.Attribute):
-            base_val = _eval_expr(tgt.value, pc, bb, vt, vc, vty, ct, gt, cur_exc_acc, scope_id)
+            base_val = _eval_expr(tgt.value, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_acc, scope_id)
             if aug_op is not None:
                 _check_ct_aug_op(aug_op, base_val.taint, None, rhs.taint, rhs.type_name, loc)
             _mutate_cells(base_val.cells, rhs.taint, pc, ct, gt, loc, f"`{ast.unparse(tgt)}`")
@@ -1452,11 +1571,11 @@ def _run_taint_cfg(
 
         if isinstance(tgt, (ast.Tuple, ast.List)):
             for e in tgt.elts:
-                _assign_target_ast(e, rhs, pc, bb, vt, vc, vty, ct, gt, cur_exc_acc, scope_id)
+                _assign_target_ast(e, rhs, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_acc, scope_id)
             return
 
         if isinstance(tgt, ast.Starred):
-            _assign_target_ast(tgt.value, rhs, pc, bb, vt, vc, vty, ct, gt, cur_exc_acc, scope_id)
+            _assign_target_ast(tgt.value, rhs, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_acc, scope_id)
 
     def _assign_unpack(
         utgt: UnpackTarget,
@@ -1467,6 +1586,7 @@ def _run_taint_cfg(
         vt: dict[str, frozenset[str]],
         vc: dict[str, frozenset[str]],
         vty: dict[str, str],
+        vst: dict[str, StaticType],
         ct: dict[str, frozenset[str]],
         gt: dict[str, frozenset[str]],
         cur_exc_acc: set[str],
@@ -1474,13 +1594,13 @@ def _run_taint_cfg(
         loc: SourceLocation,
     ) -> None:
         if utgt.kind == "name" and utgt.var is not None:
-            _bind_name(utgt.var.name, rhs_val, pc, vt, vc, vty, ct, gt, loc)
+            _bind_name(utgt.var.name, rhs_val, pc, vt, vc, vty, vst, ct, gt, loc)
             return
         if utgt.kind in ("subscript", "attr") and utgt.target_ast is not None:
-            _assign_target_ast(utgt.target_ast, rhs_val, pc, bb, vt, vc, vty, ct, gt, cur_exc_acc, scope_id)
+            _assign_target_ast(utgt.target_ast, rhs_val, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_acc, scope_id)
             return
         if utgt.kind == "starred" and utgt.children:
-            _assign_unpack(utgt.children[0], None, rhs_val, pc, bb, vt, vc, vty, ct, gt, cur_exc_acc, scope_id, loc)
+            _assign_unpack(utgt.children[0], None, rhs_val, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_acc, scope_id, loc)
             return
         if utgt.kind == "sequence":
             if (
@@ -1490,11 +1610,33 @@ def _run_taint_cfg(
                 and not any(c.kind == "starred" for c in utgt.children)
             ):
                 for c_tgt, c_expr in zip(utgt.children, rhs_expr.elts):
-                    c_val = _peek_expr(c_expr, pc, bb, vt, vc, vty, ct, gt, cur_exc_acc, scope_id)
-                    _assign_unpack(c_tgt, c_expr, c_val, pc, bb, vt, vc, vty, ct, gt, cur_exc_acc, scope_id, loc)
+                    c_val = _peek_expr(c_expr, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_acc, scope_id)
+                    _assign_unpack(c_tgt, c_expr, c_val, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_acc, scope_id, loc)
                 return
+            if (
+                isinstance(rhs_val.static_type, TupleType)
+                and not rhs_val.static_type.homogeneous
+                and len(utgt.children) == len(rhs_val.static_type.elems)
+                and not any(c.kind == "starred" for c in utgt.children)
+            ):
+                for c_tgt, elem_st in zip(utgt.children, rhs_val.static_type.elems):
+                    known_st = _known_static_type(elem_st)
+                    c_val = _TaintVal(rhs_val.taint, rhs_val.cells, _static_type_label(known_st), known_st)
+                    _assign_unpack(c_tgt, None, c_val, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_acc, scope_id, loc)
+                return
+            elem_tn, elem_st = _iter_elem_type(rhs_val)
+            elem_val = _TaintVal(rhs_val.taint, rhs_val.cells, elem_tn, elem_st)
             for c_tgt in utgt.children:
-                _assign_unpack(c_tgt, None, rhs_val, pc, bb, vt, vc, vty, ct, gt, cur_exc_acc, scope_id, loc)
+                if c_tgt.kind == "starred":
+                    star_val = _TaintVal(
+                        rhs_val.taint,
+                        rhs_val.cells,
+                        "list",
+                        ListType(elem_st) if elem_st is not None else None,
+                    )
+                    _assign_unpack(c_tgt, None, star_val, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_acc, scope_id, loc)
+                else:
+                    _assign_unpack(c_tgt, None, elem_val, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_acc, scope_id, loc)
 
     def _peek_expr(
         expr: ast.expr,
@@ -1503,16 +1645,18 @@ def _run_taint_cfg(
         vt: dict[str, frozenset[str]],
         vc: dict[str, frozenset[str]],
         vty: dict[str, str],
+        vst: dict[str, StaticType],
         ct: dict[str, frozenset[str]],
         gt: dict[str, frozenset[str]],
         cur_exc_acc: set[str],
         scope_id: int,
     ) -> _TaintVal:
         if isinstance(expr, ast.Constant):
-            return _TaintVal(frozenset(), frozenset(), _const_type_label(expr.value))
+            tn = _const_type_label(expr.value)
+            return _TaintVal(frozenset(), frozenset(), tn, _type_name_to_static_type(tn))
         if isinstance(expr, ast.Name):
-            return _lookup_name(expr.id, vt, vc, vty, ct, gt, scope_id)
-        return _eval_expr(expr, pc, bb, vt, vc, vty, ct, gt, cur_exc_acc, scope_id)
+            return _lookup_name(expr.id, vt, vc, vty, vst, ct, gt, scope_id)
+        return _eval_expr(expr, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_acc, scope_id)
 
     def _eval_lambda_cb(
         lam: ast.Lambda,
@@ -1522,6 +1666,7 @@ def _run_taint_cfg(
         vt: dict[str, frozenset[str]],
         vc: dict[str, frozenset[str]],
         vty: dict[str, str],
+        vst: dict[str, StaticType],
         ct: dict[str, frozenset[str]],
         gt: dict[str, frozenset[str]],
         cur_exc_acc: set[str],
@@ -1531,6 +1676,7 @@ def _run_taint_cfg(
         l_vt = dict(vt)
         l_vc = dict(vc)
         l_vty = dict(vty)
+        l_vst = dict(vst)
         for p in (*lam.args.posonlyargs, *lam.args.args, *lam.args.kwonlyargs):
             if elem_val.taint:
                 l_vt[p.arg] = elem_val.taint
@@ -1540,11 +1686,25 @@ def _run_taint_cfg(
                 l_vc[p.arg] = elem_val.cells
             else:
                 l_vc.pop(p.arg, None)
-        if lam.args.vararg is not None and elem_val.taint:
-            l_vt[lam.args.vararg.arg] = elem_val.taint
-        if lam.args.kwarg is not None and elem_val.taint:
-            l_vt[lam.args.kwarg.arg] = elem_val.taint
-        return _eval_expr(lam.body, pc, bb, l_vt, l_vc, l_vty, ct, gt, cur_exc_acc, lam_sid)
+            if elem_val.type_name is not None:
+                l_vty[p.arg] = elem_val.type_name
+            else:
+                l_vty.pop(p.arg, None)
+            if elem_val.static_type is not None:
+                l_vst[p.arg] = elem_val.static_type
+            else:
+                l_vst.pop(p.arg, None)
+        if lam.args.vararg is not None:
+            if elem_val.taint:
+                l_vt[lam.args.vararg.arg] = elem_val.taint
+            l_vty.pop(lam.args.vararg.arg, None)
+            l_vst.pop(lam.args.vararg.arg, None)
+        if lam.args.kwarg is not None:
+            if elem_val.taint:
+                l_vt[lam.args.kwarg.arg] = elem_val.taint
+            l_vty.pop(lam.args.kwarg.arg, None)
+            l_vst.pop(lam.args.kwarg.arg, None)
+        return _eval_expr(lam.body, pc, bb, l_vt, l_vc, l_vty, l_vst, ct, gt, cur_exc_acc, lam_sid)
 
     def _invoke_named_cb(
         cb_expr: ast.expr,
@@ -1554,6 +1714,7 @@ def _run_taint_cfg(
         vt: dict[str, frozenset[str]],
         vc: dict[str, frozenset[str]],
         vty: dict[str, str],
+        vst: dict[str, StaticType],
         ct: dict[str, frozenset[str]],
         gt: dict[str, frozenset[str]],
         cur_exc_acc: set[str],
@@ -1564,7 +1725,7 @@ def _run_taint_cfg(
         if isinstance(cb_expr, ast.Constant) and cb_expr.value is None:
             return
         if isinstance(cb_expr, ast.Lambda):
-            _eval_lambda_cb(cb_expr, elem_val, pc, bb, vt, vc, vty, ct, gt, cur_exc_acc, scope_id)
+            _eval_lambda_cb(cb_expr, elem_val, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_acc, scope_id)
             return
         cb_ref = scope.resolve_call(cb_expr, scope_id)
         cb_stub = ctx.stubs.lookup(cb_ref.canonical)
@@ -1628,7 +1789,7 @@ def _run_taint_cfg(
                 and (cfn.is_classmethod or not _is_unbound_method_call(synth_call, scope, scope_id))
             )
             if is_bound:
-                recv_v = _eval_expr(cb_expr.value, pc, bb, vt, vc, vty, ct, gt, cur_exc_acc, scope_id)
+                recv_v = _eval_expr(cb_expr.value, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_acc, scope_id)
                 c_taints = {
                     p: (recv_v.taint if i == 0 else (elem_val.taint if i == 1 else frozenset()))
                     for i, p in enumerate(c_params)
@@ -1665,6 +1826,7 @@ def _run_taint_cfg(
         vt: dict[str, frozenset[str]],
         vc: dict[str, frozenset[str]],
         vty: dict[str, str],
+        vst: dict[str, StaticType],
         ct: dict[str, frozenset[str]],
         gt: dict[str, frozenset[str]],
         cur_exc_acc: set[str],
@@ -1673,17 +1835,18 @@ def _run_taint_cfg(
         loc = SourceLocation.from_node(fn.filename, expr)
 
         if isinstance(expr, ast.Constant):
-            return _TaintVal(frozenset(), frozenset(), _const_type_label(expr.value))
+            tn = _const_type_label(expr.value)
+            return _TaintVal(frozenset(), frozenset(), tn, _type_name_to_static_type(tn))
 
         if isinstance(expr, ast.Name):
-            return _lookup_name(expr.id, vt, vc, vty, ct, gt, scope_id)
+            return _lookup_name(expr.id, vt, vc, vty, vst, ct, gt, scope_id)
 
         if isinstance(expr, ast.BoolOp):
             acc: set[str] = set()
             cells: set[str] = set()
             inner_pc = pc
             for i, val in enumerate(expr.values):
-                vv = _eval_expr(val, inner_pc, bb, vt, vc, vty, ct, gt, cur_exc_acc, scope_id)
+                vv = _eval_expr(val, inner_pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_acc, scope_id)
                 if ctx.mode == "constant_time" and vv.taint and i < len(expr.values) - 1:
                     ctx.add_finding(
                         TaintFinding(
@@ -1702,7 +1865,7 @@ def _run_taint_cfg(
             return _TaintVal(frozenset(acc), frozenset(cells))
 
         if isinstance(expr, ast.IfExp):
-            tv = _eval_expr(expr.test, pc, bb, vt, vc, vty, ct, gt, cur_exc_acc, scope_id)
+            tv = _eval_expr(expr.test, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_acc, scope_id)
             if ctx.mode == "constant_time" and tv.taint:
                 ctx.add_finding(
                     TaintFinding(
@@ -1714,19 +1877,20 @@ def _run_taint_cfg(
                         expr=expr.test if is_top_level else None,
                     )
                 )
-            bv = _eval_expr(expr.body, pc | tv.taint, bb, vt, vc, vty, ct, gt, cur_exc_acc, scope_id)
-            ev = _eval_expr(expr.orelse, pc | tv.taint, bb, vt, vc, vty, ct, gt, cur_exc_acc, scope_id)
+            bv = _eval_expr(expr.body, pc | tv.taint, bb, vt, vc, vty, vst, ct, gt, cur_exc_acc, scope_id)
+            ev = _eval_expr(expr.orelse, pc | tv.taint, bb, vt, vc, vty, vst, ct, gt, cur_exc_acc, scope_id)
             tn = bv.type_name if bv.type_name == ev.type_name else None
-            return _TaintVal(tv.taint | bv.taint | ev.taint, bv.cells | ev.cells, tn)
+            st = bv.static_type if bv.static_type == ev.static_type else None
+            return _TaintVal(tv.taint | bv.taint | ev.taint, bv.cells | ev.cells, tn, st)
 
         if isinstance(expr, ast.NamedExpr):
-            vv = _eval_expr(expr.value, pc, bb, vt, vc, vty, ct, gt, cur_exc_acc, scope_id)
-            _bind_name(expr.target.id, vv, pc, vt, vc, vty, ct, gt, SourceLocation.from_node(fn.filename, expr.target))
+            vv = _eval_expr(expr.value, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_acc, scope_id)
+            _bind_name(expr.target.id, vv, pc, vt, vc, vty, vst, ct, gt, SourceLocation.from_node(fn.filename, expr.target))
             return vv
 
         if isinstance(expr, ast.Subscript):
-            bv = _eval_expr(expr.value, pc, bb, vt, vc, vty, ct, gt, cur_exc_acc, scope_id)
-            sv = _eval_expr(expr.slice, pc, bb, vt, vc, vty, ct, gt, cur_exc_acc, scope_id)
+            bv = _eval_expr(expr.value, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_acc, scope_id)
+            sv = _eval_expr(expr.slice, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_acc, scope_id)
             if ctx.mode == "constant_time" and sv.taint:
                 ctx.add_finding(
                     TaintFinding(
@@ -1742,27 +1906,33 @@ def _run_taint_cfg(
                 _record_fault_channel(
                     bb, sv.taint | bv.taint, pc, ("IndexError", "KeyError", "TypeError"), loc, f"`{ast.unparse(expr)}`", cur_exc_acc, scope_id, smt_refinable=True
                 )
-            res_t = bv.type_name if isinstance(expr.slice, ast.Slice) else None
-            if bv.type_name == "str" and not isinstance(expr.slice, ast.Slice):
-                res_t = "str"
-            elif bv.type_name == "bytes" and not isinstance(expr.slice, ast.Slice):
-                res_t = "int"
-            return _TaintVal(bv.taint | sv.taint, bv.cells, res_t)
+            if isinstance(expr.slice, ast.Slice):
+                res_t = bv.type_name
+                res_st = bv.static_type
+                if isinstance(res_st, TupleType) and not res_st.homogeneous:
+                    if res_st.elems and all(e == res_st.elems[0] for e in res_st.elems):
+                        el = _known_static_type(res_st.elems[0])
+                        res_st = TupleType((el,), homogeneous=True) if el is not None else None
+                    else:
+                        res_st = None
+            else:
+                res_t, res_st = _subscript_elem_type(bv, expr.slice)
+            return _TaintVal(bv.taint | sv.taint, bv.cells, res_t, res_st)
 
         if isinstance(expr, ast.Slice):
             acc_s: set[str] = set()
             for part in (expr.lower, expr.upper, expr.step):
                 if part is not None:
-                    acc_s.update(_eval_expr(part, pc, bb, vt, vc, vty, ct, gt, cur_exc_acc, scope_id).taint)
+                    acc_s.update(_eval_expr(part, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_acc, scope_id).taint)
             return _TaintVal(frozenset(acc_s))
 
         if isinstance(expr, ast.Attribute):
-            bv = _eval_expr(expr.value, pc, bb, vt, vc, vty, ct, gt, cur_exc_acc, scope_id)
+            bv = _eval_expr(expr.value, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_acc, scope_id)
             return _TaintVal(bv.taint, bv.cells)
 
         if isinstance(expr, ast.BinOp):
-            lv = _eval_expr(expr.left, pc, bb, vt, vc, vty, ct, gt, cur_exc_acc, scope_id)
-            rv = _eval_expr(expr.right, pc, bb, vt, vc, vty, ct, gt, cur_exc_acc, scope_id)
+            lv = _eval_expr(expr.left, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_acc, scope_id)
+            rv = _eval_expr(expr.right, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_acc, scope_id)
             both_scalar = (
                 lv.type_name in _SCALAR_TYPE_NAMES
                 and rv.type_name in _SCALAR_TYPE_NAMES
@@ -1876,22 +2046,43 @@ def _run_taint_cfg(
                 expr.op, lv, rv, pc, bb, loc, f"`{ast.unparse(expr)}`", cur_exc_acc, scope_id
             )
             res_t: str | None = None
+            res_st: StaticType | None = None
             if lv.type_name in _SCALAR_TYPE_NAMES and rv.type_name in _SCALAR_TYPE_NAMES:
                 res_t = "float" if ("float" in (lv.type_name, rv.type_name) or isinstance(expr.op, ast.Div)) else "int"
+                res_st = _type_name_to_static_type(res_t)
             elif lv.type_name in _SEQUENCE_TYPE_NAMES:
                 res_t = lv.type_name
+                if (
+                    (isinstance(expr.op, ast.Mult) and rv.type_name in ("int", "bool"))
+                    or (isinstance(expr.op, ast.Add) and lv.static_type is not None and lv.static_type == rv.static_type)
+                ):
+                    res_st = lv.static_type
+                elif (
+                    isinstance(expr.op, ast.Add)
+                    and isinstance(lv.static_type, TupleType)
+                    and isinstance(rv.static_type, TupleType)
+                ):
+                    if not lv.static_type.homogeneous and not rv.static_type.homogeneous:
+                        res_st = TupleType(lv.static_type.elems + rv.static_type.elems, homogeneous=False)
+                    else:
+                        _, l_el = _iter_elem_type(lv)
+                        _, r_el = _iter_elem_type(rv)
+                        if l_el is not None and l_el == r_el:
+                            res_st = TupleType((l_el,), homogeneous=True)
             elif rv.type_name in _SEQUENCE_TYPE_NAMES:
                 res_t = rv.type_name
-            return _TaintVal(lv.taint | rv.taint, lv.cells | rv.cells, res_t)
+                if isinstance(expr.op, ast.Mult) and lv.type_name in ("int", "bool"):
+                    res_st = rv.static_type
+            return _TaintVal(lv.taint | rv.taint, lv.cells | rv.cells, res_t, res_st)
 
         if isinstance(expr, ast.Compare):
-            left_v = _eval_expr(expr.left, pc, bb, vt, vc, vty, ct, gt, cur_exc_acc, scope_id)
+            left_v = _eval_expr(expr.left, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_acc, scope_id)
             acc_cmp = set(left_v.taint)
             prev_v = left_v
             is_chained = len(expr.ops) >= 2
             inner_pc = pc
             for idx, (op, comp) in enumerate(zip(expr.ops, expr.comparators)):
-                cv = _eval_expr(comp, inner_pc, bb, vt, vc, vty, ct, gt, cur_exc_acc, scope_id)
+                cv = _eval_expr(comp, inner_pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_acc, scope_id)
                 pair_taint = prev_v.taint | cv.taint
                 if ctx.mode == "constant_time":
                     if isinstance(op, (ast.In, ast.NotIn)) and pair_taint:
@@ -1941,20 +2132,20 @@ def _run_taint_cfg(
                 acc_cmp.update(cv.taint)
                 inner_pc = inner_pc | pair_taint
                 prev_v = cv
-            return _TaintVal(frozenset(acc_cmp), frozenset(), "bool")
+            return _TaintVal(frozenset(acc_cmp), frozenset(), "bool", BoolType())
 
         if isinstance(expr, ast.JoinedStr):
             acc_j: set[str] = set()
             for v in expr.values:
-                acc_j.update(_eval_expr(v, pc, bb, vt, vc, vty, ct, gt, cur_exc_acc, scope_id).taint)
-            return _TaintVal(frozenset(acc_j), frozenset(), "str")
+                acc_j.update(_eval_expr(v, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_acc, scope_id).taint)
+            return _TaintVal(frozenset(acc_j), frozenset(), "str", StrType())
 
         if isinstance(expr, ast.FormattedValue):
-            fv = _eval_expr(expr.value, pc, bb, vt, vc, vty, ct, gt, cur_exc_acc, scope_id)
+            fv = _eval_expr(expr.value, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_acc, scope_id)
             acc_f = set(fv.taint)
             if expr.format_spec is not None:
                 acc_f.update(
-                    _eval_expr(expr.format_spec, pc, bb, vt, vc, vty, ct, gt, cur_exc_acc, scope_id).taint
+                    _eval_expr(expr.format_spec, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_acc, scope_id).taint
                 )
             if ctx.mode == "constant_time" and acc_f:
                 ctx.add_finding(
@@ -1967,43 +2158,85 @@ def _run_taint_cfg(
                         expr=None,
                     )
                 )
-            return _TaintVal(frozenset(acc_f), frozenset(), "str")
+            return _TaintVal(frozenset(acc_f), frozenset(), "str", StrType())
 
         if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
             cid = f"local:{id(expr)}"
             acc_l: set[str] = set()
             cells_l: set[str] = {cid}
+            elem_sts: list[StaticType | None] = []
+            has_starred = False
             for e in expr.elts:
-                ev = _eval_expr(
-                    e.value if isinstance(e, ast.Starred) else e,
-                    pc, bb, vt, vc, vty, ct, gt, cur_exc_acc, scope_id,
-                )
+                if isinstance(e, ast.Starred):
+                    has_starred = True
+                    ev = _eval_expr(e.value, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_acc, scope_id)
+                    _, el_st = _iter_elem_type(ev)
+                    elem_sts.append(el_st)
+                else:
+                    ev = _eval_expr(e, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_acc, scope_id)
+                    el_st = _known_static_type(ev.static_type) or _type_name_to_static_type(ev.type_name)
+                    elem_sts.append(el_st)
                 acc_l.update(ev.taint)
                 cells_l.update(ev.cells)
             if acc_l:
                 ct[cid] = ct.get(cid, frozenset()) | frozenset(acc_l)
             tn = "list" if isinstance(expr, ast.List) else ("set" if isinstance(expr, ast.Set) else "tuple")
-            return _TaintVal(frozenset(acc_l), frozenset(cells_l), tn)
+            col_st: StaticType | None = None
+            if elem_sts and all(s is not None for s in elem_sts):
+                first_st = elem_sts[0]
+                assert first_st is not None
+                if isinstance(expr, ast.Tuple):
+                    if has_starred:
+                        if all(s == first_st for s in elem_sts):
+                            col_st = TupleType((first_st,), homogeneous=True)
+                    else:
+                        col_st = TupleType(tuple(s for s in elem_sts if s is not None), homogeneous=False)
+                elif all(s == first_st for s in elem_sts):
+                    col_st = ListType(first_st) if isinstance(expr, ast.List) else SetType(first_st)
+            return _TaintVal(frozenset(acc_l), frozenset(cells_l), tn, col_st)
 
         if isinstance(expr, ast.Dict):
             cid = f"local:{id(expr)}"
             acc_d: set[str] = set()
             cells_d: set[str] = {cid}
+            key_sts: list[StaticType | None] = []
+            val_sts: list[StaticType | None] = []
             for k, v in zip(expr.keys, expr.values):
                 if k is not None:
-                    kv = _eval_expr(k, pc, bb, vt, vc, vty, ct, gt, cur_exc_acc, scope_id)
+                    kv = _eval_expr(k, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_acc, scope_id)
                     acc_d.update(kv.taint)
                     cells_d.update(kv.cells)
-                vv = _eval_expr(v, pc, bb, vt, vc, vty, ct, gt, cur_exc_acc, scope_id)
+                    key_sts.append(_known_static_type(kv.static_type) or _type_name_to_static_type(kv.type_name))
+                vv = _eval_expr(v, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_acc, scope_id)
                 acc_d.update(vv.taint)
                 cells_d.update(vv.cells)
+                if k is None:
+                    if isinstance(vv.static_type, DictType):
+                        key_sts.append(_known_static_type(vv.static_type.key))
+                        val_sts.append(_known_static_type(vv.static_type.val))
+                    else:
+                        key_sts.append(None)
+                        val_sts.append(None)
+                else:
+                    val_sts.append(_known_static_type(vv.static_type) or _type_name_to_static_type(vv.type_name))
             if acc_d:
                 ct[cid] = ct.get(cid, frozenset()) | frozenset(acc_d)
-            return _TaintVal(frozenset(acc_d), frozenset(cells_d), "dict")
+            dict_st: StaticType | None = None
+            if (
+                key_sts
+                and val_sts
+                and all(s is not None for s in key_sts)
+                and all(s is not None for s in val_sts)
+                and all(s == key_sts[0] for s in key_sts)
+                and all(s == val_sts[0] for s in val_sts)
+            ):
+                assert key_sts[0] is not None and val_sts[0] is not None
+                dict_st = DictType(key_sts[0], val_sts[0])
+            return _TaintVal(frozenset(acc_d), frozenset(cells_d), "dict", dict_st)
 
         if isinstance(expr, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
             child_sid = id(expr) if id(expr) in scope.scopes else scope_id
-            c_vt, c_vc, c_vty = dict(vt), dict(vc), dict(vty)
+            c_vt, c_vc, c_vty, c_vst = dict(vt), dict(vc), dict(vty), dict(vst)
             comp_pc = pc
             bound_targets: set[str] = set()
             for gi, gen in enumerate(expr.generators):
@@ -2015,6 +2248,7 @@ def _run_taint_cfg(
                     vt if gi == 0 else c_vt,
                     vc if gi == 0 else c_vc,
                     vty if gi == 0 else c_vty,
+                    vst if gi == 0 else c_vst,
                     ct,
                     gt,
                     cur_exc_acc,
@@ -2032,14 +2266,27 @@ def _run_taint_cfg(
                         )
                     )
                 comp_pc = comp_pc | iv.taint
+                elem_tn, elem_st = _iter_elem_type(iv)
                 for tname, _ in collect_target_names(gen.target):
                     bound_targets.add(tname)
                     if iv.taint | comp_pc:
                         c_vt[tname] = iv.taint | comp_pc
                     if iv.cells:
                         c_vc[tname] = iv.cells
+                    if isinstance(gen.target, ast.Name):
+                        if elem_tn is not None:
+                            c_vty[tname] = elem_tn
+                        else:
+                            c_vty.pop(tname, None)
+                        if elem_st is not None:
+                            c_vst[tname] = elem_st
+                        else:
+                            c_vst.pop(tname, None)
+                    else:
+                        c_vty.pop(tname, None)
+                        c_vst.pop(tname, None)
                 for cond in gen.ifs:
-                    cv = _eval_expr(cond, comp_pc, bb, c_vt, c_vc, c_vty, ct, gt, cur_exc_acc, child_sid)
+                    cv = _eval_expr(cond, comp_pc, bb, c_vt, c_vc, c_vty, c_vst, ct, gt, cur_exc_acc, child_sid)
                     if ctx.mode == "constant_time" and cv.taint:
                         ctx.add_finding(
                             TaintFinding(
@@ -2053,17 +2300,28 @@ def _run_taint_cfg(
                         )
                     comp_pc = comp_pc | cv.taint
             cid = f"local:{id(expr)}"
+            comp_st: StaticType | None = None
             if isinstance(expr, ast.DictComp):
-                kv = _eval_expr(expr.key, comp_pc, bb, c_vt, c_vc, c_vty, ct, gt, cur_exc_acc, child_sid)
-                vv = _eval_expr(expr.value, comp_pc, bb, c_vt, c_vc, c_vty, ct, gt, cur_exc_acc, child_sid)
+                kv = _eval_expr(expr.key, comp_pc, bb, c_vt, c_vc, c_vty, c_vst, ct, gt, cur_exc_acc, child_sid)
+                vv = _eval_expr(expr.value, comp_pc, bb, c_vt, c_vc, c_vty, c_vst, ct, gt, cur_exc_acc, child_sid)
                 res_taint = kv.taint | vv.taint | comp_pc
                 res_cells = kv.cells | vv.cells | {cid}
                 tn = "dict"
+                k_st = _known_static_type(kv.static_type) or _type_name_to_static_type(kv.type_name)
+                v_st = _known_static_type(vv.static_type) or _type_name_to_static_type(vv.type_name)
+                if k_st is not None and v_st is not None:
+                    comp_st = DictType(k_st, v_st)
             else:
-                ev = _eval_expr(expr.elt, comp_pc, bb, c_vt, c_vc, c_vty, ct, gt, cur_exc_acc, child_sid)
+                ev = _eval_expr(expr.elt, comp_pc, bb, c_vt, c_vc, c_vty, c_vst, ct, gt, cur_exc_acc, child_sid)
                 res_taint = ev.taint | comp_pc
                 res_cells = ev.cells | {cid}
                 tn = "list" if isinstance(expr, ast.ListComp) else ("set" if isinstance(expr, ast.SetComp) else "generator")
+                e_st = _known_static_type(ev.static_type) or _type_name_to_static_type(ev.type_name)
+                if e_st is not None:
+                    if isinstance(expr, ast.ListComp):
+                        comp_st = ListType(e_st)
+                    elif isinstance(expr, ast.SetComp):
+                        comp_st = SetType(e_st)
             # Propagate PEP 572 walrus writes back to enclosing function scope.
             for k, tv_w in c_vt.items():
                 if k not in bound_targets:
@@ -2073,29 +2331,30 @@ def _run_taint_cfg(
                     vc[k] = vc.get(k, frozenset()) | vc_w
             if res_taint:
                 ct[cid] = ct.get(cid, frozenset()) | res_taint
-            return _TaintVal(res_taint, frozenset(res_cells), tn)
+            return _TaintVal(res_taint, frozenset(res_cells), tn, comp_st)
 
         if isinstance(expr, ast.Lambda):
             for d in expr.args.defaults:
-                _eval_expr(d, pc, bb, vt, vc, vty, ct, gt, cur_exc_acc, scope_id)
+                _eval_expr(d, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_acc, scope_id)
             for d in expr.args.kw_defaults:
                 if d is not None:
-                    _eval_expr(d, pc, bb, vt, vc, vty, ct, gt, cur_exc_acc, scope_id)
+                    _eval_expr(d, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_acc, scope_id)
             return _TaintVal(frozenset())
 
         if isinstance(expr, ast.UnaryOp):
-            ov = _eval_expr(expr.operand, pc, bb, vt, vc, vty, ct, gt, cur_exc_acc, scope_id)
-            tn = "bool" if isinstance(expr.op, ast.Not) else ov.type_name
-            return _TaintVal(ov.taint, frozenset(), tn)
+            ov = _eval_expr(expr.operand, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_acc, scope_id)
+            if isinstance(expr.op, ast.Not):
+                return _TaintVal(ov.taint, frozenset(), "bool", BoolType())
+            return _TaintVal(ov.taint, frozenset(), ov.type_name, ov.static_type)
 
         if isinstance(expr, ast.Call):
-            return _eval_call(expr, pc, bb, vt, vc, vty, ct, gt, cur_exc_acc, scope_id)
+            return _eval_call(expr, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_acc, scope_id)
 
         acc_o: set[str] = set()
         cells_o: set[str] = set()
         for child in ast.iter_child_nodes(expr):
             if isinstance(child, ast.expr):
-                sub = _eval_expr(child, pc, bb, vt, vc, vty, ct, gt, cur_exc_acc, scope_id)
+                sub = _eval_expr(child, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_acc, scope_id)
                 acc_o.update(sub.taint)
                 cells_o.update(sub.cells)
         return _TaintVal(frozenset(acc_o), frozenset(cells_o))
@@ -2107,6 +2366,7 @@ def _run_taint_cfg(
         vt: dict[str, frozenset[str]],
         vc: dict[str, frozenset[str]],
         vty: dict[str, str],
+        vst: dict[str, StaticType],
         ct: dict[str, frozenset[str]],
         gt: dict[str, frozenset[str]],
         cur_exc_acc: set[str],
@@ -2117,38 +2377,38 @@ def _run_taint_cfg(
 
         if isinstance(call.func, ast.Lambda):
             for d in call.func.args.defaults:
-                _eval_expr(d, pc, bb, vt, vc, vty, ct, gt, cur_exc_acc, scope_id)
+                _eval_expr(d, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_acc, scope_id)
             for d in call.func.args.kw_defaults:
                 if d is not None:
-                    _eval_expr(d, pc, bb, vt, vc, vty, ct, gt, cur_exc_acc, scope_id)
+                    _eval_expr(d, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_acc, scope_id)
             comb_t: set[str] = set()
             comb_c: set[str] = set()
             for a in call.args:
                 av = _eval_expr(
                     a.value if isinstance(a, ast.Starred) else a,
-                    pc, bb, vt, vc, vty, ct, gt, cur_exc_acc, scope_id,
+                    pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_acc, scope_id,
                 )
                 comb_t.update(av.taint)
                 comb_c.update(av.cells)
             for kw in call.keywords:
-                kv = _eval_expr(kw.value, pc, bb, vt, vc, vty, ct, gt, cur_exc_acc, scope_id)
+                kv = _eval_expr(kw.value, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_acc, scope_id)
                 comb_t.update(kv.taint)
                 comb_c.update(kv.cells)
             return _eval_lambda_cb(
                 call.func, _TaintVal(frozenset(comb_t), frozenset(comb_c)),
-                pc, bb, vt, vc, vty, ct, gt, cur_exc_acc, scope_id,
+                pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_acc, scope_id,
             )
 
         recv_val = _TaintVal(frozenset())
         if isinstance(call.func, ast.Attribute):
-            recv_val = _eval_expr(call.func.value, pc, bb, vt, vc, vty, ct, gt, cur_exc_acc, scope_id)
+            recv_val = _eval_expr(call.func.value, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_acc, scope_id)
         elif not isinstance(call.func, ast.Name):
-            _eval_expr(call.func, pc, bb, vt, vc, vty, ct, gt, cur_exc_acc, scope_id)
+            _eval_expr(call.func, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_acc, scope_id)
 
         arg_vals = [
             _eval_expr(
                 a.value if isinstance(a, ast.Starred) else a,
-                pc, bb, vt, vc, vty, ct, gt, cur_exc_acc, scope_id,
+                pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_acc, scope_id,
             )
             for a in call.args
         ]
@@ -2156,7 +2416,7 @@ def _run_taint_cfg(
         extra_kw_taint: set[str] = set()
         extra_kw_cells: set[str] = set()
         for kw in call.keywords:
-            kv = _eval_expr(kw.value, pc, bb, vt, vc, vty, ct, gt, cur_exc_acc, scope_id)
+            kv = _eval_expr(kw.value, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_acc, scope_id)
             if kw.arg is None:
                 extra_kw_taint.update(kv.taint)
                 extra_kw_cells.update(kv.cells)
@@ -2234,12 +2494,12 @@ def _run_taint_cfg(
         if cb_names is not None:
             for kw in call.keywords:
                 if kw.arg in cb_names:
-                    _invoke_named_cb(kw.value, elem_cb, pc, bb, vt, vc, vty, ct, gt, cur_exc_acc, scope_id, loc)
+                    _invoke_named_cb(kw.value, elem_cb, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_acc, scope_id, loc)
         if canonical in ("builtins.map", "builtins.filter", "functools.reduce") and len(call.args) >= 2:
-            _invoke_named_cb(call.args[0], arg_vals[1], pc, bb, vt, vc, vty, ct, gt, cur_exc_acc, scope_id, loc)
+            _invoke_named_cb(call.args[0], arg_vals[1], pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_acc, scope_id, loc)
         for a in call.args:
             if isinstance(a, ast.Lambda) and canonical not in ("builtins.map", "builtins.filter", "functools.reduce"):
-                _eval_lambda_cb(a, _TaintVal(combined, frozenset(all_c)), pc, bb, vt, vc, vty, ct, gt, cur_exc_acc, scope_id)
+                _eval_lambda_cb(a, _TaintVal(combined, frozenset(all_c)), pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_acc, scope_id)
 
         # 1. Stub I/O, @impure, @sink, and missing-effect checks.
         stub = ctx.stubs.lookup(canonical)
@@ -2418,8 +2678,13 @@ def _run_taint_cfg(
                 _record_fault_channel(
                     bb, sub.may_raise_taint, pc, None, loc, f"call `{callee_fn.qualname}()`", cur_exc_acc, scope_id
                 )
-            ret_type = _static_type_label(ctx.get_cfg(callee_key, callee_fn, callee_mod).return_type) if callee_mod.scope is not None else None
-            return _TaintVal(sub.ret_taint, frozenset(), ret_type)
+            ret_st = (
+                _known_static_type(ctx.get_cfg(callee_key, callee_fn, callee_mod).return_type)
+                if callee_mod.scope is not None
+                else None
+            )
+            ret_type = _static_type_label(ret_st)
+            return _TaintVal(sub.ret_taint, frozenset(), ret_type, ret_st)
 
         # 3. Variable-time builtin / stdlib calls under @constant_time.
         if ctx.mode == "constant_time" and combined:
@@ -2459,6 +2724,7 @@ def _run_taint_cfg(
             ctx.has_side_effects = True
 
         ret_tn: str | None = None
+        ret_st: StaticType | None = None
         if canonical in ("builtins.len", "builtins.int", "builtins.ord", "builtins.hash", "builtins.id"):
             ret_tn = "int"
         elif canonical in ("builtins.bool", "hmac.compare_digest", "secrets.compare_digest"):
@@ -2467,19 +2733,56 @@ def _run_taint_cfg(
             ret_tn = "float"
         elif canonical in ("builtins.str", "builtins.chr", "builtins.repr", "html.escape", "shlex.quote"):
             ret_tn = "str"
-        elif canonical in ("builtins.bytes",):
+        elif canonical == "builtins.range":
+            ret_tn = "range"
+        elif canonical == "builtins.bytes":
             ret_tn = "bytes"
+            ret_st = BytesType()
+        elif canonical == "builtins.bytearray":
+            ret_tn = "bytearray"
+            ret_st = BytesType()
         elif canonical in ("builtins.list", "builtins.sorted"):
             ret_tn = "list"
-        elif canonical in ("builtins.tuple",):
+            if len(arg_vals) == 1 and not isinstance(call.args[0], ast.Starred):
+                _, el = _iter_elem_type(arg_vals[0])
+                if el is not None:
+                    ret_st = ListType(el)
+        elif canonical == "builtins.reversed":
+            if len(arg_vals) == 1 and not isinstance(call.args[0], ast.Starred):
+                _, el = _iter_elem_type(arg_vals[0])
+                if el is not None:
+                    ret_st = ListType(el)
+        elif canonical == "builtins.tuple":
             ret_tn = "tuple"
-        elif canonical in ("builtins.dict",):
+            if len(arg_vals) == 1 and not isinstance(call.args[0], ast.Starred):
+                _, el = _iter_elem_type(arg_vals[0])
+                if el is not None:
+                    ret_st = TupleType((el,), homogeneous=True)
+        elif canonical == "builtins.dict":
             ret_tn = "dict"
-        elif canonical in ("builtins.set",):
+        elif canonical == "builtins.set":
             ret_tn = "set"
-        elif canonical in ("builtins.frozenset",):
+            if len(arg_vals) == 1 and not isinstance(call.args[0], ast.Starred):
+                _, el = _iter_elem_type(arg_vals[0])
+                if el is not None:
+                    ret_st = SetType(el)
+        elif canonical == "builtins.frozenset":
             ret_tn = "frozenset"
-        return _TaintVal(combined, frozenset(all_c), ret_tn)
+            if len(arg_vals) == 1 and not isinstance(call.args[0], ast.Starred):
+                _, el = _iter_elem_type(arg_vals[0])
+                if el is not None:
+                    ret_st = FrozenSetType(el)
+        elif (
+            canonical == "builtins.enumerate"
+            and len(arg_vals) >= 1
+            and not isinstance(call.args[0], ast.Starred)
+        ):
+            _, el = _iter_elem_type(arg_vals[0])
+            if el is not None:
+                ret_st = ListType(TupleType((IntType(), el), homogeneous=False))
+        if ret_st is None:
+            ret_st = _type_name_to_static_type(ret_tn)
+        return _TaintVal(combined, frozenset(all_c), ret_tn, ret_st)
 
     def _eval_pattern_taint(
         pattern: ast.pattern,
@@ -2488,6 +2791,7 @@ def _run_taint_cfg(
         vt: dict[str, frozenset[str]],
         vc: dict[str, frozenset[str]],
         vty: dict[str, str],
+        vst: dict[str, StaticType],
         ct: dict[str, frozenset[str]],
         gt: dict[str, frozenset[str]],
         cur_exc_acc: set[str],
@@ -2497,52 +2801,52 @@ def _run_taint_cfg(
         if isinstance(pattern, ast.MatchValue):
             acc.update(
                 _eval_expr(
-                    pattern.value, pc, bb, vt, vc, vty, ct, gt, cur_exc_acc, scope_id
+                    pattern.value, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_acc, scope_id
                 ).taint
             )
         elif isinstance(pattern, ast.MatchAs) and pattern.pattern is not None:
             acc.update(
                 _eval_pattern_taint(
-                    pattern.pattern, pc, bb, vt, vc, vty, ct, gt, cur_exc_acc, scope_id
+                    pattern.pattern, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_acc, scope_id
                 )
             )
         elif isinstance(pattern, ast.MatchSequence):
             for p in pattern.patterns:
                 acc.update(
                     _eval_pattern_taint(
-                        p, pc, bb, vt, vc, vty, ct, gt, cur_exc_acc, scope_id
+                        p, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_acc, scope_id
                     )
                 )
         elif isinstance(pattern, ast.MatchMapping):
             for k in pattern.keys:
                 acc.update(
                     _eval_expr(
-                        k, pc, bb, vt, vc, vty, ct, gt, cur_exc_acc, scope_id
+                        k, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_acc, scope_id
                     ).taint
                 )
             for p in pattern.patterns:
                 acc.update(
                     _eval_pattern_taint(
-                        p, pc, bb, vt, vc, vty, ct, gt, cur_exc_acc, scope_id
+                        p, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_acc, scope_id
                     )
                 )
         elif isinstance(pattern, ast.MatchClass):
             acc.update(
                 _eval_expr(
-                    pattern.cls, pc, bb, vt, vc, vty, ct, gt, cur_exc_acc, scope_id
+                    pattern.cls, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_acc, scope_id
                 ).taint
             )
             for p in (*pattern.patterns, *pattern.kwd_patterns):
                 acc.update(
                     _eval_pattern_taint(
-                        p, pc, bb, vt, vc, vty, ct, gt, cur_exc_acc, scope_id
+                        p, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_acc, scope_id
                     )
                 )
         elif isinstance(pattern, ast.MatchOr):
             for p in pattern.patterns:
                 acc.update(
                     _eval_pattern_taint(
-                        p, pc, bb, vt, vc, vty, ct, gt, cur_exc_acc, scope_id
+                        p, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_acc, scope_id
                     )
                 )
         return frozenset(acc)
@@ -2562,6 +2866,7 @@ def _run_taint_cfg(
         vt: dict[str, frozenset[str]] = dict(st_in.var_taint)
         vc: dict[str, frozenset[str]] = dict(st_in.var_cells)
         vty: dict[str, str] = dict(st_in.var_types)
+        vst: dict[str, StaticType] = dict(st_in.var_stypes)
         ct: dict[str, frozenset[str]] = dict(st_in.cell_taint)
         gt: dict[str, frozenset[str]] = dict(st_in.global_taint)
 
@@ -2572,6 +2877,7 @@ def _run_taint_cfg(
                 var_types=_pack_types(vty),
                 cell_taint=_pack_taint(ct),
                 global_taint=_pack_taint(gt),
+                var_stypes=_pack_stypes(vst),
             )
 
         exc_snap: _TaintBlockState | None = None
@@ -2608,36 +2914,42 @@ def _run_taint_cfg(
             if isinstance(ins, AssignInstr):
                 if ins.is_ann_only or ins.expr is None:
                     if ins.is_ann_only and ins.annotation is not None:
+                        st_ann = _known_static_type(ins.annotation)
                         tl = _static_type_label(ins.annotation)
                         if tl is not None:
                             vty[ins.target.name] = tl
+                        if st_ann is not None:
+                            vst[ins.target.name] = st_ann
                     continue
-                rv = _eval_expr(ins.expr, pc, bb, vt, vc, vty, ct, gt, cur_exc_taint, sid)
-                if ins.annotation is not None and rv.type_name is None:
+                rv = _eval_expr(ins.expr, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_taint, sid)
+                if ins.annotation is not None:
+                    st_ann = _known_static_type(ins.annotation)
                     tl = _static_type_label(ins.annotation)
-                    if tl is not None:
-                        rv = _TaintVal(rv.taint, rv.cells, tl)
+                    new_t = rv.type_name if rv.type_name is not None else tl
+                    new_st = rv.static_type if rv.static_type is not None else st_ann
+                    if new_t != rv.type_name or new_st != rv.static_type:
+                        rv = _TaintVal(rv.taint, rv.cells, new_t, new_st)
                 _bind_name(
-                    ins.target.name, rv, pc, vt, vc, vty, ct, gt, ins.location, is_synthetic=ins.is_synthetic
+                    ins.target.name, rv, pc, vt, vc, vty, vst, ct, gt, ins.location, is_synthetic=ins.is_synthetic
                 )
                 continue
             if isinstance(ins, UnpackAssignInstr):
-                rv = _eval_expr(ins.expr, pc, bb, vt, vc, vty, ct, gt, cur_exc_taint, sid)
-                _assign_unpack(ins.target, ins.expr, rv, pc, bb, vt, vc, vty, ct, gt, cur_exc_taint, sid, ins.location)
+                rv = _eval_expr(ins.expr, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_taint, sid)
+                _assign_unpack(ins.target, ins.expr, rv, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_taint, sid, ins.location)
                 continue
             if isinstance(ins, AugAssignInstr):
-                rv = _eval_expr(ins.value, pc, bb, vt, vc, vty, ct, gt, cur_exc_taint, sid)
+                rv = _eval_expr(ins.value, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_taint, sid)
                 _assign_target_ast(
-                    ins.target_ast, rv, pc, bb, vt, vc, vty, ct, gt, cur_exc_taint, sid, aug_op=ins.op
+                    ins.target_ast, rv, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_taint, sid, aug_op=ins.op
                 )
                 continue
             if isinstance(ins, IndexSetInstr):
-                rv = _eval_expr(ins.value, pc, bb, vt, vc, vty, ct, gt, cur_exc_taint, sid)
-                _assign_target_ast(ins.target_ast, rv, pc, bb, vt, vc, vty, ct, gt, cur_exc_taint, sid)
+                rv = _eval_expr(ins.value, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_taint, sid)
+                _assign_target_ast(ins.target_ast, rv, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_taint, sid)
                 continue
             if isinstance(ins, AttrSetInstr):
-                rv = _eval_expr(ins.value, pc, bb, vt, vc, vty, ct, gt, cur_exc_taint, sid)
-                _assign_target_ast(ins.target_ast, rv, pc, bb, vt, vc, vty, ct, gt, cur_exc_taint, sid)
+                rv = _eval_expr(ins.value, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_taint, sid)
+                _assign_target_ast(ins.target_ast, rv, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_taint, sid)
                 continue
             if isinstance(ins, DeleteInstr):
                 for tgt in ins.targets:
@@ -2659,9 +2971,10 @@ def _run_taint_cfg(
                             vt.pop(tgt.id, None)
                             vc.pop(tgt.id, None)
                             vty.pop(tgt.id, None)
+                            vst.pop(tgt.id, None)
                     elif isinstance(tgt, ast.Subscript):
-                        sv = _eval_expr(tgt.slice, pc, bb, vt, vc, vty, ct, gt, cur_exc_taint, sid)
-                        bv = _eval_expr(tgt.value, pc, bb, vt, vc, vty, ct, gt, cur_exc_taint, sid)
+                        sv = _eval_expr(tgt.slice, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_taint, sid)
+                        bv = _eval_expr(tgt.value, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_taint, sid)
                         if ctx.mode == "constant_time" and sv.taint:
                             ctx.add_finding(
                                 TaintFinding(
@@ -2679,18 +2992,20 @@ def _run_taint_cfg(
                                 bb, sv.taint | bv.taint, pc, ("IndexError", "KeyError"), ins.location, f"`del {ast.unparse(tgt)}`", cur_exc_taint, sid
                             )
                     elif isinstance(tgt, ast.Attribute):
-                        bv = _eval_expr(tgt.value, pc, bb, vt, vc, vty, ct, gt, cur_exc_taint, sid)
+                        bv = _eval_expr(tgt.value, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_taint, sid)
                         _mutate_cells(bv.cells, frozenset(), pc, ct, gt, ins.location, f"`del {ast.unparse(tgt)}`")
                 continue
             if isinstance(ins, ForIterStepInstr):
-                iv = _eval_expr(ins.iter_expr, pc, bb, vt, vc, vty, ct, gt, cur_exc_taint, sid)
-                _assign_unpack(ins.target, None, iv, pc, bb, vt, vc, vty, ct, gt, cur_exc_taint, sid, ins.location)
+                iv = _eval_expr(ins.iter_expr, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_taint, sid)
+                elem_tn, elem_st = _iter_elem_type(iv)
+                elem_val = _TaintVal(iv.taint, iv.cells, elem_tn, elem_st)
+                _assign_unpack(ins.target, None, elem_val, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_taint, sid, ins.location)
                 continue
             if isinstance(ins, ExprInstr):
-                _eval_expr(ins.expr, pc, bb, vt, vc, vty, ct, gt, cur_exc_taint, sid)
+                _eval_expr(ins.expr, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_taint, sid)
                 continue
             if isinstance(ins, AssertInstr):
-                tv = _eval_expr(ins.test, pc, bb, vt, vc, vty, ct, gt, cur_exc_taint, sid)
+                tv = _eval_expr(ins.test, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_taint, sid)
                 if ctx.mode == "constant_time" and tv.taint:
                     ctx.add_finding(
                         TaintFinding(
@@ -2704,25 +3019,25 @@ def _run_taint_cfg(
                     )
                 msg_t = frozenset[str]()
                 if ins.msg is not None:
-                    msg_t = _eval_expr(ins.msg, pc | tv.taint, bb, vt, vc, vty, ct, gt, cur_exc_taint, sid).taint
+                    msg_t = _eval_expr(ins.msg, pc | tv.taint, bb, vt, vc, vty, vst, ct, gt, cur_exc_taint, sid).taint
                 if tv.taint or msg_t or pc:
                     _record_fault_channel(
                         bb, tv.taint | msg_t, pc, ("AssertionError",), ins.location, f"`assert {ast.unparse(ins.test)}`", cur_exc_taint, sid
                     )
                 continue
             if isinstance(ins, WithEnterInstr):
-                cv = _eval_expr(ins.context_expr, pc, bb, vt, vc, vty, ct, gt, cur_exc_taint, sid)
+                cv = _eval_expr(ins.context_expr, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_taint, sid)
                 if ins.optional_var is not None:
-                    _assign_unpack(ins.optional_var, None, cv, pc, bb, vt, vc, vty, ct, gt, cur_exc_taint, sid, ins.location)
+                    _assign_unpack(ins.optional_var, None, cv, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_taint, sid, ins.location)
                 continue
             if isinstance(ins, ExceptMatchInstr):
                 if ins.exc_type is not None:
-                    _eval_expr(ins.exc_type, pc, bb, vt, vc, vty, ct, gt, cur_exc_taint, sid)
+                    _eval_expr(ins.exc_type, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_taint, sid)
                 if ins.alias_var is not None:
-                    _bind_name(ins.alias_var.name, _TaintVal(pc), pc, vt, vc, vty, ct, gt, ins.location)
+                    _bind_name(ins.alias_var.name, _TaintVal(pc), pc, vt, vc, vty, vst, ct, gt, ins.location)
                 continue
             if isinstance(ins, BranchInstr):
-                cv = _eval_expr(ins.cond, pc, bb, vt, vc, vty, ct, gt, cur_exc_taint, sid)
+                cv = _eval_expr(ins.cond, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_taint, sid)
                 is_loop_hdr = cfg.loop_by_header(bid) is not None
                 if ctx.mode == "constant_time" and cv.taint:
                     label = "loop header" if is_loop_hdr else "`if` condition"
@@ -2739,7 +3054,7 @@ def _run_taint_cfg(
                 cur_branch_taint.update(pc | cv.taint)
                 continue
             if isinstance(ins, MatchCaseInstr):
-                sv = _eval_expr(ins.subject, pc, bb, vt, vc, vty, ct, gt, cur_exc_taint, sid)
+                sv = _eval_expr(ins.subject, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_taint, sid)
                 if ctx.mode == "constant_time" and sv.taint:
                     ctx.add_finding(
                         TaintFinding(
@@ -2752,7 +3067,7 @@ def _run_taint_cfg(
                         )
                     )
                 pat_taint = _eval_pattern_taint(
-                    ins.pattern, pc, bb, vt, vc, vty, ct, gt, cur_exc_taint, sid
+                    ins.pattern, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_taint, sid
                 )
                 if ctx.mode == "constant_time" and pat_taint:
                     ctx.add_finding(
@@ -2765,14 +3080,14 @@ def _run_taint_cfg(
                             expr=None,
                         )
                     )
-                c_vt, c_vc, c_vty, c_ct, c_gt = dict(vt), dict(vc), dict(vty), dict(ct), dict(gt)
+                c_vt, c_vc, c_vty, c_vst, c_ct, c_gt = dict(vt), dict(vc), dict(vty), dict(vst), dict(ct), dict(gt)
                 case_pc = pc | sv.taint | pat_taint
                 for bv in ins.bound_vars:
-                    _bind_name(bv.name, sv, case_pc, c_vt, c_vc, c_vty, c_ct, c_gt, ins.location)
+                    _bind_name(bv.name, sv, case_pc, c_vt, c_vc, c_vty, c_vst, c_ct, c_gt, ins.location)
                 guard_t = frozenset[str]()
                 if ins.guard is not None:
                     guard_t = _eval_expr(
-                        ins.guard, case_pc, bb, c_vt, c_vc, c_vty, c_ct, c_gt, cur_exc_taint, sid
+                        ins.guard, case_pc, bb, c_vt, c_vc, c_vty, c_vst, c_ct, c_gt, cur_exc_taint, sid
                     ).taint
                     if ctx.mode == "constant_time" and guard_t:
                         ctx.add_finding(
@@ -2792,13 +3107,14 @@ def _run_taint_cfg(
                     var_types=_pack_types(c_vty),
                     cell_taint=_pack_taint(c_ct),
                     global_taint=_pack_taint(c_gt),
+                    var_stypes=_pack_stypes(c_vst),
                 )
                 if ins.false_bb != ins.true_bb:
                     edge_out[ins.false_bb] = _snap()
                 continue
             if isinstance(ins, ReturnInstr):
                 val_t = (
-                    _eval_expr(ins.value, pc, bb, vt, vc, vty, ct, gt, cur_exc_taint, sid).taint
+                    _eval_expr(ins.value, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_taint, sid).taint
                     if ins.value is not None
                     else frozenset()
                 )
@@ -2822,12 +3138,12 @@ def _run_taint_cfg(
                 continue
             if isinstance(ins, RaiseInstr):
                 exc_t = (
-                    _eval_expr(ins.exc, pc, bb, vt, vc, vty, ct, gt, cur_exc_taint, sid).taint
+                    _eval_expr(ins.exc, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_taint, sid).taint
                     if ins.exc is not None
                     else frozenset()
                 )
                 cause_t = (
-                    _eval_expr(ins.cause, pc, bb, vt, vc, vty, ct, gt, cur_exc_taint, sid).taint
+                    _eval_expr(ins.cause, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_taint, sid).taint
                     if ins.cause is not None
                     else frozenset()
                 )
@@ -2859,20 +3175,22 @@ def _run_taint_cfg(
                     vt.pop(bv.name, None)
                     vc.pop(bv.name, None)
                     vty.pop(bv.name, None)
+                    vst.pop(bv.name, None)
                 continue
             if isinstance(ins, FuncOrClassDefInstr):
                 stmt = ins.stmt
                 for dec in stmt.decorator_list:
-                    _eval_expr(dec, pc, bb, vt, vc, vty, ct, gt, cur_exc_taint, sid)
+                    _eval_expr(dec, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_taint, sid)
                 if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     for d in stmt.args.defaults:
-                        _eval_expr(d, pc, bb, vt, vc, vty, ct, gt, cur_exc_taint, sid)
+                        _eval_expr(d, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_taint, sid)
                     for d in stmt.args.kw_defaults:
                         if d is not None:
-                            _eval_expr(d, pc, bb, vt, vc, vty, ct, gt, cur_exc_taint, sid)
+                            _eval_expr(d, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_taint, sid)
                 vt.pop(ins.target.name, None)
                 vc.pop(ins.target.name, None)
                 vty.pop(ins.target.name, None)
+                vst.pop(ins.target.name, None)
 
         end_snap = _snap()
         if bb.exception_succs:

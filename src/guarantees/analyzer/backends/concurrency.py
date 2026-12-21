@@ -4609,6 +4609,7 @@ def _analyze_fn_concurrency(
 
         exc_out: dict[int, _LockState] = {}
         edge_out: dict[int, _LockState] = {}
+        skip_succs: set[int] = set()
 
         def _route_exception(
             exc_names: frozenset[str] | None, loc: SourceLocation, snap: _LockState
@@ -4913,20 +4914,27 @@ def _analyze_fn_concurrency(
                         shared_al.pop(ins.alias_var.name, None)
                     continue
                 if isinstance(ins, BranchInstr):
-                    # Recognize `if lock.acquire(blocking=False):` and `if not lock.acquire(blocking=False):`
-                    # so the branch where acquire succeeded holds the lock and the other does not.
+                    # Recognize `if lock.acquire(...):` and `if not lock.acquire(...):`.
+                    # Non-blocking/timed calls split acquired vs unacquired states across branches;
+                    # blocking calls on known mutexes always return True when unexceptional, so
+                    # only the acquired branch is reachable.
                     negated = (
                         isinstance(ins.cond, ast.UnaryOp)
                         and isinstance(ins.cond.op, ast.Not)
                         and isinstance(ins.cond.operand, ast.Call)
                     )
                     acq_call = ins.cond.operand if negated else ins.cond
-                    if (
+                    is_acq_branch = (
                         isinstance(acq_call, ast.Call)
                         and isinstance(acq_call.func, ast.Attribute)
                         and acq_call.func.attr == "acquire"
-                        and _is_nonblocking_or_timed_acquire(acq_call)
-                    ):
+                    )
+                    non_blk = (
+                        _is_nonblocking_or_timed_acquire(acq_call)
+                        if is_acq_branch
+                        else False
+                    )
+                    if is_acq_branch and non_blk:
                         if _scan_expr(
                             acq_call,
                             min_d,
@@ -4970,6 +4978,54 @@ def _analyze_fn_concurrency(
                         )
                         edge_out[ins.false_bb if negated else ins.true_bb] = acquired_snap
                         edge_out[ins.true_bb if negated else ins.false_bb] = false_snap
+                    elif is_acq_branch:
+                        lks = _resolve_lock_expr(
+                            acq_call.func.value, lock_al, fn, mod, scope, sid, mutex_index
+                        )
+                        if lks and _DYNAMIC_SENTINEL not in lks:
+                            if _scan_expr(
+                                acq_call,
+                                min_d,
+                                max_d,
+                                lock_al,
+                                shared_al,
+                                under_dyn,
+                                sid,
+                                skip_acquire_call_id=id(acq_call),
+                                route_exc=_route_expr_exc,
+                            ):
+                                dyn_acq = True
+                            t_min = dict(min_d)
+                            t_max = dict(max_d)
+                            _do_acquire(
+                                lks,
+                                ins.location,
+                                ast.unparse(acq_call.func.value),
+                                t_min,
+                                t_max,
+                                guaranteed=True,
+                                blocking=True,
+                            )
+                            acquired_snap = _LockState(
+                                min_depth=_pack_depths(t_min),
+                                max_depth=_pack_depths(t_max),
+                                lock_aliases=_pack_aliases(lock_al),
+                                shared_aliases=_pack_aliases(shared_al),
+                                with_locks=tuple(sorted(with_locks.items())),
+                                with_dyn=frozenset(with_dyn),
+                                dyn_acq=dyn_acq,
+                            )
+                            acquired_bb = ins.false_bb if negated else ins.true_bb
+                            unreachable_bb = ins.true_bb if negated else ins.false_bb
+                            edge_out[acquired_bb] = acquired_snap
+                            if unreachable_bb != acquired_bb:
+                                skip_succs.add(unreachable_bb)
+                        else:
+                            if _scan_expr(
+                                ins.cond, min_d, max_d, lock_al, shared_al, under_dyn, sid,
+                                route_exc=_route_expr_exc,
+                            ):
+                                dyn_acq = True
                     else:
                         if _scan_expr(
                             ins.cond, min_d, max_d, lock_al, shared_al, under_dyn, sid,
@@ -5113,6 +5169,8 @@ def _analyze_fn_concurrency(
                     worklist.append(dst)
 
         for dst in bb.normal_succs:
+            if dst in skip_succs:
+                continue
             _propagate(dst, edge_out.get(dst, end_snap))
         for dst, est in exc_out.items():
             _propagate(dst, est)

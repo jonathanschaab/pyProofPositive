@@ -216,7 +216,14 @@ def check_percentile_complexity(
     if req_err is not None:
         return _inconclusive_from_hint(fn, loc, req_err)
 
-    bundle, err_hint = _resolve_joint_distribution(fn, spec)
+    fn_key = callgraph.key_for_function(fn)
+    active_cfg = cfg
+    if active_cfg is None and cfgs is not None:
+        active_cfg = cfgs.get(fn_key) or cfgs.get(fn.canonical_name)
+    if active_cfg is None:
+        active_cfg = lower_to_ssa(fn, mod)
+
+    bundle, err_hint = _resolve_joint_distribution(fn, spec, param_types=active_cfg.param_types)
     if bundle is None:
         hint = err_hint or Hint(
             code=ReasonCode.MISSING_DISTRIBUTION,
@@ -227,12 +234,6 @@ def check_percentile_complexity(
         return _inconclusive_from_hint(fn, loc, hint)
 
     joint = bundle.joint
-    fn_key = callgraph.key_for_function(fn)
-    active_cfg = cfg
-    if active_cfg is None and cfgs is not None:
-        active_cfg = cfgs.get(fn_key) or cfgs.get(fn.canonical_name)
-    if active_cfg is None:
-        active_cfg = lower_to_ssa(fn, mod)
 
     size_map = build_size_var_map(fn, target_vars=target.variables())
     target_frac = _to_exact_fraction(percentile)
@@ -1087,6 +1088,7 @@ def _stmts_may_raise_at_runtime(
     fn_sid: int,
     callgraph: CallGraph,
     cfg: SSACFG,
+    joint: JointDist | None = None,
 ) -> bool:
     def _name_is_bound(name: str, ltypes: dict[str, StaticType], bound: set[str]) -> bool:
         if name in bound or name in ltypes:
@@ -1459,9 +1461,21 @@ def _stmts_may_raise_at_runtime(
             return True
         return False
 
-    initial_types: dict[str, StaticType] = {
-        name: typ for name, typ in cfg.param_types.items() if not isinstance(typ, OptionalType)
-    }
+    if joint is not None:
+        dmap = joint.as_dict()
+        initial_types: dict[str, StaticType] = {}
+        for name, typ in cfg.param_types.items():
+            base = name.split("$", 1)[0]
+            if base in dmap:
+                eff_t = _intersect_param_type(typ, dmap[base])
+                if eff_t is not None:
+                    initial_types[name] = eff_t
+            elif not isinstance(typ, OptionalType):
+                initial_types[name] = typ
+    else:
+        initial_types = {
+            name: typ for name, typ in cfg.param_types.items() if not isinstance(typ, OptionalType)
+        }
     initial_bound: set[str] = {name.split("$", 1)[0] for name in cfg.param_types}
     return _walk_stmts(stmts, initial_types, initial_bound)
 
@@ -1521,9 +1535,9 @@ def _try_exact_uniform_interval(
 
     fn_sid = id(fn.node)
     if (
-        _stmts_may_raise_at_runtime([ast.Expr(value=if_stmt.test)], mod, fn_sid, callgraph, active_cfg)
-        or _stmts_may_raise_at_runtime(t_stmts, mod, fn_sid, callgraph, active_cfg)
-        or _stmts_may_raise_at_runtime(f_stmts, mod, fn_sid, callgraph, active_cfg)
+        _stmts_may_raise_at_runtime([ast.Expr(value=if_stmt.test)], mod, fn_sid, callgraph, active_cfg, joint=joint)
+        or _stmts_may_raise_at_runtime(t_stmts, mod, fn_sid, callgraph, active_cfg, joint=joint)
+        or _stmts_may_raise_at_runtime(f_stmts, mod, fn_sid, callgraph, active_cfg, joint=joint)
     ):
         return None
 
@@ -2600,8 +2614,131 @@ def _validate_param_key_set(
     return None
 
 
+def _dist_value_static_type(dist: Distribution) -> StaticType:
+    """Return the static type of values sampled from ``dist``."""
+    if isinstance(dist, (DiscreteUniform, Geometric)):
+        return IntType()
+    if isinstance(dist, (Uniform, Normal)):
+        return FloatType()
+    if isinstance(dist, Bernoulli):
+        return BoolType()
+    if isinstance(dist, ListDist):
+        return ListType(_dist_value_static_type(dist.element))
+    if isinstance(dist, Categorical):
+        keys = [k for k, _ in dist.entries]
+        if not keys:
+            return UnknownType()
+        if all(type(k) is bool for k in keys):
+            return BoolType()
+        if all(type(k) is int for k in keys):
+            return IntType()
+        if all(type(k) is float for k in keys):
+            return FloatType()
+        if all(type(k) is str for k in keys):
+            return StrType()
+        if all(type(k) is bytes for k in keys):
+            return BytesType()
+        if all(k is None for k in keys):
+            return NoneType()
+        return UnknownType()
+    return UnknownType()
+
+
+def _categorical_key_compatible(key: Any, ann: StaticType) -> bool:
+    if isinstance(ann, (UnknownType, TopType)):
+        return True
+    if isinstance(ann, OptionalType):
+        return key is None or _categorical_key_compatible(key, ann.inner)
+    if key is None:
+        return isinstance(ann, NoneType)
+    if type(key) is bool:
+        return isinstance(ann, (BoolType, IntType))
+    if type(key) is int:
+        return isinstance(ann, (IntType, FloatType))
+    if type(key) is float:
+        return isinstance(ann, FloatType)
+    if type(key) is str:
+        return isinstance(ann, StrType)
+    if type(key) is bytes:
+        return isinstance(ann, BytesType)
+    return False
+
+
+def _dist_compatible_with_type(dist: Distribution, ann: StaticType | None) -> bool:
+    """Check whether values sampled from ``dist`` are compatible with ``ann``."""
+    if ann is None or isinstance(ann, (UnknownType, TopType)):
+        return True
+    if isinstance(ann, OptionalType):
+        if isinstance(dist, Categorical):
+            return all(
+                k is None or _categorical_key_compatible(k, ann.inner) for k, _ in dist.entries
+            )
+        return _dist_compatible_with_type(dist, ann.inner)
+    if isinstance(dist, Categorical):
+        return all(_categorical_key_compatible(k, ann) for k, _ in dist.entries)
+    if isinstance(dist, (DiscreteUniform, Geometric)):
+        return isinstance(ann, (IntType, FloatType))
+    if isinstance(dist, (Uniform, Normal)):
+        return isinstance(ann, FloatType)
+    if isinstance(dist, Bernoulli):
+        return isinstance(ann, (BoolType, IntType))
+    if isinstance(dist, ListDist):
+        return isinstance(ann, ListType) and _dist_compatible_with_type(dist.element, ann.elem)
+    return False
+
+
+def _intersect_param_type(ann: StaticType | None, dist: Distribution) -> StaticType | None:
+    """Return the narrower static type guaranteed by both ``ann`` and ``dist``, or ``None`` on mismatch."""
+    dt = _dist_value_static_type(dist)
+    if isinstance(dt, (UnknownType, TopType)):
+        return None
+    if ann is None or isinstance(ann, (UnknownType, TopType)):
+        return dt
+    if isinstance(ann, OptionalType):
+        if isinstance(dt, NoneType):
+            return None
+        ann = ann.inner
+    if ann == dt:
+        return dt
+    if isinstance(dt, IntType) and isinstance(ann, FloatType):
+        return dt
+    if isinstance(dt, BoolType) and isinstance(ann, IntType):
+        return dt
+    if isinstance(dt, ListType) and isinstance(ann, ListType) and isinstance(dist, ListDist):
+        inner = _intersect_param_type(ann.elem, dist.element)
+        return ListType(inner) if inner is not None else ListType(UnknownType())
+    return None
+
+
+def _validate_joint_param_types(
+    joint: JointDist,
+    param_types: Mapping[str, StaticType] | None,
+    loc: SourceLocation,
+) -> Hint | None:
+    if param_types is None:
+        return None
+    for pname, pdist in joint.as_dict().items():
+        ann = param_types.get(pname)
+        if not _dist_compatible_with_type(pdist, ann):
+            return Hint(
+                code=ReasonCode.INVALID_SPEC,
+                message=(
+                    f"Distribution `{type(pdist).__name__}` for parameter `{pname}` "
+                    f"is incompatible with type annotation `{ann}`."
+                ),
+                location=loc,
+                suggestion=(
+                    f"Use a distribution matching `{pname}`'s annotated type or update the annotation."
+                ),
+            )
+    return None
+
+
 def _resolve_joint_distribution(
-    fn: ParsedFunction, spec: ParsedGuarantee
+    fn: ParsedFunction,
+    spec: ParsedGuarantee,
+    *,
+    param_types: Mapping[str, StaticType] | None = None,
 ) -> tuple[_ParsedDistBundle | None, Hint | None]:
     loc = spec.location
     pnames = _expected_param_names(fn)
@@ -2676,7 +2813,11 @@ def _resolve_joint_distribution(
                     suggestion="Use `@complexity(...)` for zero-parameter functions.",
                 ),
             )
-        return (_ParsedDistBundle(JointDist(mapping), exact_cats), None)
+        joint = JointDist(mapping)
+        type_err = _validate_joint_param_types(joint, param_types, loc)
+        if type_err is not None:
+            return (None, type_err)
+        return (_ParsedDistBundle(joint, exact_cats), None)
 
     if spec.dist_ast is not None:
         d, parse_err = _parse_dist_ast(spec.dist_ast, exact_cats)
@@ -2711,9 +2852,16 @@ def _resolve_joint_distribution(
             key_err = _validate_param_key_set(pnames, d.as_dict(), loc, "`JointDist`")
             if key_err is not None:
                 return (None, key_err)
+            type_err = _validate_joint_param_types(d, param_types, loc)
+            if type_err is not None:
+                return (None, type_err)
             return (_ParsedDistBundle(d, exact_cats), None)
         if len(pnames) == 1:
-            return (_ParsedDistBundle(JointDist({pnames[0]: d}), exact_cats), None)
+            joint = JointDist({pnames[0]: d})
+            type_err = _validate_joint_param_types(joint, param_types, loc)
+            if type_err is not None:
+                return (None, type_err)
+            return (_ParsedDistBundle(joint, exact_cats), None)
         return (
             None,
             Hint(

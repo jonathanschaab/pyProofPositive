@@ -1302,7 +1302,7 @@ def ct_secret_stored_in_pub_branch_not_verified(pub: list[int], secret: int) -> 
     return 0
 """,
             Outcome.REFUTED,
-            ProofBasis.COUNTEREXAMPLE_STATIC,
+            ProofBasis.COUNTEREXAMPLE_SMT,
             ReasonCode.SECRET_BRANCH,
         ),
         (
