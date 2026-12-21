@@ -459,6 +459,18 @@ def _const_int_index(sl: ast.AST) -> int | None:
     return None
 
 
+def _is_dict_taint_val(tv: _TaintVal) -> bool:
+    return tv.type_name in ("dict", "Dict", "builtins.dict") or isinstance(tv.static_type, DictType)
+
+
+def _is_fixed_tuple_inbounds_index(bv: _TaintVal, sl: ast.expr) -> bool:
+    st = bv.static_type
+    if not isinstance(st, TupleType) or st.homogeneous:
+        return False
+    idx = _const_int_index(sl)
+    return idx is not None and -len(st.elems) <= idx < len(st.elems)
+
+
 def _subscript_elem_type(bv: _TaintVal, sl: ast.AST) -> tuple[str | None, StaticType | None]:
     if bv.type_name == "str" or isinstance(bv.static_type, StrType):
         return ("str", StrType())
@@ -788,7 +800,11 @@ def check_constant_time(
             location=spec.location,
         )
 
-    if findings and not inconclusives and all(f.expr is not None for f in findings):
+    if (
+        findings
+        and not inconclusives
+        and all(f.expr is not None or (f.kind == "exception" and f.smt_refinable) for f in findings)
+    ):
         from guarantees.analyzer.backends.smt_relational import refine_constant_time_smt
 
         refined = refine_constant_time_smt(
@@ -1220,6 +1236,7 @@ def _run_taint_cfg(
         scope_id: int,
         *,
         smt_refinable: bool = False,
+        expr: ast.expr | None = None,
     ) -> None:
         eff = fault_taint | pc
         if not eff:
@@ -1240,6 +1257,21 @@ def _run_taint_cfg(
                         smt_refinable=smt_refinable,
                     )
                 )
+        if ctx.mode == "constant_time":
+            ctx.add_finding(
+                TaintFinding(
+                    code=ReasonCode.SECRET_BRANCH,
+                    message=(
+                        f"secret {sorted(eff)} may cause timing-observable "
+                        f"{'caught ' if caught else ''}exception from {desc}"
+                    ),
+                    location=loc,
+                    kind="exception",
+                    secret_sources=eff,
+                    expr=expr if (is_top_level and smt_refinable) else None,
+                    smt_refinable=smt_refinable and is_top_level,
+                )
+            )
 
     def _record_mixed_float_overflow(
         op: ast.operator,
@@ -1518,9 +1550,29 @@ def _run_taint_cfg(
                         expr=tgt.slice if (is_top_level and isinstance(tgt.slice, ast.expr) and not isinstance(tgt.slice, ast.Slice)) else None,
                     )
                 )
-            if sl_val.taint or pc:
+            if ctx.mode == "constant_time" and base_val.taint and _is_dict_taint_val(base_val):
+                ctx.add_finding(
+                    TaintFinding(
+                        code=ReasonCode.SECRET_INDEX,
+                        message=f"dict store `{ast.unparse(tgt)}` accesses secret dict {sorted(base_val.taint)}",
+                        location=loc,
+                        kind="index",
+                        secret_sources=base_val.taint,
+                        expr=None,
+                    )
+                )
+            if (sl_val.taint or base_val.taint or pc) and not isinstance(tgt.slice, ast.Slice):
                 _record_fault_channel(
-                    bb, sl_val.taint, pc, ("IndexError", "KeyError", "TypeError"), loc, f"`{ast.unparse(tgt)}`", cur_exc_acc, scope_id, smt_refinable=True
+                    bb,
+                    sl_val.taint | base_val.taint,
+                    pc,
+                    ("IndexError", "KeyError", "TypeError"),
+                    loc,
+                    f"`{ast.unparse(tgt)}`",
+                    cur_exc_acc,
+                    scope_id,
+                    smt_refinable=True,
+                    expr=tgt,
                 )
             if aug_op is not None:
                 _check_ct_aug_op(aug_op, base_val.taint | sl_val.taint, None, rhs.taint, rhs.type_name, loc)
@@ -1902,9 +1954,33 @@ def _run_taint_cfg(
                         expr=expr.slice if (is_top_level and isinstance(expr.slice, ast.expr) and not isinstance(expr.slice, ast.Slice)) else None,
                     )
                 )
-            if (sv.taint or bv.taint or pc) and not isinstance(expr.slice, ast.Slice):
+            if ctx.mode == "constant_time" and bv.taint and _is_dict_taint_val(bv):
+                ctx.add_finding(
+                    TaintFinding(
+                        code=ReasonCode.SECRET_INDEX,
+                        message=f"dict lookup `{ast.unparse(expr)}` accesses secret dict {sorted(bv.taint)}",
+                        location=loc,
+                        kind="index",
+                        secret_sources=bv.taint,
+                        expr=None,
+                    )
+                )
+            if (
+                (sv.taint or bv.taint or pc)
+                and not isinstance(expr.slice, ast.Slice)
+                and (sv.taint or pc or not _is_fixed_tuple_inbounds_index(bv, expr.slice))
+            ):
                 _record_fault_channel(
-                    bb, sv.taint | bv.taint, pc, ("IndexError", "KeyError", "TypeError"), loc, f"`{ast.unparse(expr)}`", cur_exc_acc, scope_id, smt_refinable=True
+                    bb,
+                    sv.taint | bv.taint,
+                    pc,
+                    ("IndexError", "KeyError", "TypeError"),
+                    loc,
+                    f"`{ast.unparse(expr)}`",
+                    cur_exc_acc,
+                    scope_id,
+                    smt_refinable=True,
+                    expr=expr,
                 )
             if isinstance(expr.slice, ast.Slice):
                 res_t = bv.type_name
@@ -2987,10 +3063,30 @@ def _run_taint_cfg(
                                     expr=None,
                                 )
                             )
+                        if ctx.mode == "constant_time" and bv.taint and _is_dict_taint_val(bv):
+                            ctx.add_finding(
+                                TaintFinding(
+                                    code=ReasonCode.SECRET_INDEX,
+                                    message=f"dict delete `{ast.unparse(tgt)}` accesses secret dict {sorted(bv.taint)}",
+                                    location=ins.location,
+                                    kind="index",
+                                    secret_sources=bv.taint,
+                                    expr=None,
+                                )
+                            )
                         _mutate_cells(bv.cells, sv.taint, pc, ct, gt, ins.location, f"`del {ast.unparse(tgt)}`")
-                        if sv.taint or bv.taint or pc:
+                        if (sv.taint or bv.taint or pc) and not isinstance(tgt.slice, ast.Slice):
                             _record_fault_channel(
-                                bb, sv.taint | bv.taint, pc, ("IndexError", "KeyError"), ins.location, f"`del {ast.unparse(tgt)}`", cur_exc_taint, sid
+                                bb,
+                                sv.taint | bv.taint,
+                                pc,
+                                ("IndexError", "KeyError"),
+                                ins.location,
+                                f"`del {ast.unparse(tgt)}`",
+                                cur_exc_taint,
+                                sid,
+                                smt_refinable=True,
+                                expr=tgt,
                             )
                     elif isinstance(tgt, ast.Attribute):
                         bv = _eval_expr(tgt.value, pc, bb, vt, vc, vty, vst, ct, gt, cur_exc_taint, sid)

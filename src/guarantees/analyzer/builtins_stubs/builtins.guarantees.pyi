@@ -317,7 +317,7 @@ class list:
 
     @pure
     @terminates
-    @no_raise(allowed=(ValueError,))
+    @no_raise(allowed=(ValueError, TypeError))
     def index(self, item: object, start: int = 0, stop: int = 9223372036854775807, /) -> int: ...
 
 
@@ -496,17 +496,17 @@ class str:
 
     @pure
     @terminates
-    @no_raise
+    @no_raise(allowed=(TypeError,))
     def strip(self, chars: str | None = None, /) -> str: ...
 
     @pure
     @terminates
-    @no_raise
+    @no_raise(allowed=(TypeError,))
     def lstrip(self, chars: str | None = None, /) -> str: ...
 
     @pure
     @terminates
-    @no_raise
+    @no_raise(allowed=(TypeError,))
     def rstrip(self, chars: str | None = None, /) -> str: ...
 
     @pure
@@ -532,19 +532,19 @@ class str:
 
     @pure
     @terminates
-    @no_raise
+    @no_raise(allowed=(TypeError,))
     @complexity(O("n"))
     def startswith(self, prefix: str, start: int | None = None, end: int | None = None, /) -> bool: ...
 
     @pure
     @terminates
-    @no_raise
+    @no_raise(allowed=(TypeError,))
     @complexity(O("n"))
     def endswith(self, suffix: str, start: int | None = None, end: int | None = None, /) -> bool: ...
 
     @pure
     @terminates
-    @no_raise
+    @no_raise(allowed=(TypeError,))
     def find(self, sub: str, start: int | None = None, end: int | None = None, /) -> int: ...
 
     @pure

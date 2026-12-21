@@ -3332,8 +3332,8 @@ def _analyze_fn_concurrency(
         if isinstance(ins, AssignInstr) and ins.is_synthetic
     )
 
-    # Detect parameter-level threading.RLock annotations for reentrancy.
-    local_reentrant = set(extra_reentrant)
+    # Mark unaliased lock-annotated parameters as unknown dynamic locks across callers.
+    reentrant_set = extra_reentrant
     init_lock_aliases: dict[str, frozenset[str]] = dict(param_lock_aliases)
     for arg in fn.iter_arg_nodes():
         if arg.arg in init_lock_aliases:
@@ -3342,9 +3342,6 @@ def _analyze_fn_concurrency(
         if ak is not None:
             # An unaliased lock parameter passed from outside cannot be assumed equal across callers.
             init_lock_aliases[arg.arg] = frozenset({_DYNAMIC_SENTINEL})
-            if ak == "rlock":
-                local_reentrant.add(f"{fn_key}.param.{arg.arg}")
-    reentrant_set = frozenset(local_reentrant)
 
     init_state = _LockState(
         min_depth=_pack_depths(initial_min),
@@ -4817,6 +4814,9 @@ def _analyze_fn_concurrency(
         edge_out: dict[int, _LockState] = {}
         skip_succs: set[int] = set()
 
+        def _set_edge_out(dst: int, st: _LockState) -> None:
+            edge_out[dst] = _join_lock_state(edge_out[dst], st) if dst in edge_out else st
+
         def _route_exception(
             exc_names: frozenset[str] | None, loc: SourceLocation, snap: _LockState
         ) -> None:
@@ -5178,8 +5178,8 @@ def _analyze_fn_concurrency(
                             with_dyn=frozenset(with_dyn),
                             dyn_acq=t_dyn,
                         )
-                        edge_out[ins.false_bb if negated else ins.true_bb] = acquired_snap
-                        edge_out[ins.true_bb if negated else ins.false_bb] = false_snap
+                        _set_edge_out(ins.false_bb if negated else ins.true_bb, acquired_snap)
+                        _set_edge_out(ins.true_bb if negated else ins.false_bb, false_snap)
                     elif is_acq_branch:
                         lks = _resolve_lock_expr(
                             acq_call.func.value, lock_al, fn, mod, scope, sid, mutex_index
@@ -5219,7 +5219,7 @@ def _analyze_fn_concurrency(
                             )
                             acquired_bb = ins.false_bb if negated else ins.true_bb
                             unreachable_bb = ins.true_bb if negated else ins.false_bb
-                            edge_out[acquired_bb] = acquired_snap
+                            _set_edge_out(acquired_bb, acquired_snap)
                             if unreachable_bb != acquired_bb:
                                 skip_succs.add(unreachable_bb)
                         else:
@@ -5277,17 +5277,19 @@ def _analyze_fn_concurrency(
                             route_exc=_route_expr_exc,
                         ):
                             c_dyn = True
-                    edge_out[ins.true_bb] = _LockState(
-                        min_depth=_pack_depths(c_min),
-                        max_depth=_pack_depths(c_max),
-                        lock_aliases=_pack_aliases(c_la),
-                        shared_aliases=_pack_aliases(c_sa),
-                        with_locks=tuple(sorted(with_locks.items())),
-                        with_dyn=frozenset(with_dyn),
-                        dyn_acq=c_dyn,
+                    _set_edge_out(
+                        ins.true_bb,
+                        _LockState(
+                            min_depth=_pack_depths(c_min),
+                            max_depth=_pack_depths(c_max),
+                            lock_aliases=_pack_aliases(c_la),
+                            shared_aliases=_pack_aliases(c_sa),
+                            with_locks=tuple(sorted(with_locks.items())),
+                            with_dyn=frozenset(with_dyn),
+                            dyn_acq=c_dyn,
+                        ),
                     )
-                    if ins.false_bb != ins.true_bb:
-                        edge_out[ins.false_bb] = _snapshot()
+                    _set_edge_out(ins.false_bb, _snapshot())
                     continue
                 if isinstance(ins, ReturnInstr):
                     if ins.value is not None:

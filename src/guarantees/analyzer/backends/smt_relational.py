@@ -5012,7 +5012,7 @@ def _eval_constant_time_pass(
     mod: ParsedModule,
     spec: ParsedGuarantee,
     findings: Sequence[Any],
-    finding_spans: Sequence[_ExprSpan],
+    finding_spans: Sequence[_ExprSpan | None],
     idx: _ExprIndex,
     stubs: StubRegistry,
     cfg_1: SSACFG,
@@ -5034,6 +5034,9 @@ def _eval_constant_time_pass(
     special_items: list[tuple[Any, _ExprSpan]] = []
     has_match_finding = False
     for f, sp in zip(findings, finding_spans):
+        if f.kind == "exception" and sp is None:
+            continue
+        assert sp is not None
         fid = id(f.expr)
         if fid in idx.for_iter_ids or fid in idx.while_cond_ids or fid in idx.match_subject_map:
             special_items.append((f, sp))
@@ -5211,8 +5214,28 @@ def refine_constant_time_smt(
         return cfg_err
 
     idx = _build_expr_index(fn)
-    finding_spans: list[_ExprSpan] = []
+    finding_spans: list[_ExprSpan | None] = []
     for f in findings:
+        if f.kind == "exception" and f.smt_refinable:
+            if f.expr is not None and id(f.expr) not in idx.owned_expr_ids:
+                return _rel_inconclusive(
+                    fn,
+                    "constant_time",
+                    f.location,
+                    [
+                        Hint(
+                            code=ReasonCode.UNSUPPORTED_CONSTRUCT,
+                            message=(
+                                f"Cannot refine finding `{f.message}`: expression originates outside "
+                                f"`{fn.qualname}` (e.g. inside a callee helper or nested definition)."
+                            ),
+                            location=f.location,
+                            suggestion="Annotate the callee helper directly or eliminate secret dependence at the call site.",
+                        )
+                    ],
+                )
+            finding_spans.append(None)
+            continue
         if f.expr is None:
             return _rel_inconclusive(
                 fn,

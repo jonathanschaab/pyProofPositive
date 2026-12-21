@@ -1204,8 +1204,17 @@ def _check_postconditions(
         )
 
     for arg_name, before_shape in saved_shapes:
+        if before_shape is None:
+            raise GuaranteeViolationError(
+                function=qualname,
+                guarantee="preserves_shape",
+                detail=f"Input argument {arg_name!r} has no well-defined runtime shape.",
+                inputs=arg_map,
+                result=result,
+                redacted_keys=redacted,
+            )
         after_shape = get_runtime_shape(result)
-        if before_shape is not None and after_shape != before_shape:
+        if after_shape != before_shape:
             raise GuaranteeViolationError(
                 function=qualname,
                 guarantee="preserves_shape",

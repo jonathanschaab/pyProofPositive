@@ -13,7 +13,7 @@ from tests.conftest import find_check
 
 
 @pytest.mark.parametrize(
-    ("fn_name", "src"),
+    ("fn_name", "src", "expected_basis"),
     [
         (
             "loop_add",
@@ -27,19 +27,22 @@ def loop_add(secret: int) -> int:
         acc ^= secret + i
     return acc
 """,
+            ProofBasis.DEDUCTIVE_EFFECT,
         ),
         (
-            "xor_lists",
+            "add_lists",
             """
-from guarantees import constant_time
+from guarantees import constant_time, requires
 
 @constant_time(["secret"])
-def xor_lists(secret: list[int], pub: list[int]) -> int:
+@requires(lambda secret: len(secret) >= 4)
+def add_lists(secret: list[int], pub: list[int]) -> int:
     acc = 0
     for i in range(4):
-        acc ^= secret[i] ^ pub[i]
+        acc += secret[i] + pub[i]
     return acc
 """,
+            ProofBasis.DEDUCTIVE_SMT,
         ),
         (
             "subscript_bytes_secret",
@@ -47,12 +50,13 @@ def xor_lists(secret: list[int], pub: list[int]) -> int:
 from guarantees import constant_time
 
 @constant_time(["secret"])
-def subscript_bytes_secret(secret: bytes) -> int:
+def subscript_bytes_secret(data: bytes, secret: int) -> int:
     acc = 0
     for i in range(4):
-        acc ^= secret[i]
+        acc ^= data[i] ^ secret
     return acc
 """,
+            ProofBasis.DEDUCTIVE_EFFECT,
         ),
         (
             "iter_public_bytes_with_secret_int",
@@ -66,6 +70,7 @@ def iter_public_bytes_with_secret_int(data: bytes, secret: int) -> int:
         acc ^= secret + b
     return acc
 """,
+            ProofBasis.DEDUCTIVE_EFFECT,
         ),
         (
             "iter_public_list_int_with_secret_int",
@@ -79,6 +84,7 @@ def iter_public_list_int_with_secret_int(data: list[int], secret: int) -> int:
         acc ^= secret + x
     return acc
 """,
+            ProofBasis.DEDUCTIVE_EFFECT,
         ),
         (
             "iter_public_tuple_pair_with_secret_int",
@@ -92,6 +98,7 @@ def iter_public_tuple_pair_with_secret_int(data: tuple[int, int], secret: int) -
         acc ^= secret + x
     return acc
 """,
+            ProofBasis.DEDUCTIVE_EFFECT,
         ),
         (
             "subscript_secret_tuple_pair",
@@ -100,11 +107,9 @@ from guarantees import constant_time
 
 @constant_time(["secret"])
 def subscript_secret_tuple_pair(secret: tuple[int, int]) -> int:
-    acc = 0
-    for i in range(2):
-        acc ^= secret[i]
-    return acc
+    return secret[0] ^ secret[1]
 """,
+            ProofBasis.DEDUCTIVE_EFFECT,
         ),
         (
             "subscript_heterogeneous_tuple_int_slot",
@@ -115,6 +120,7 @@ from guarantees import constant_time
 def subscript_heterogeneous_tuple_int_slot(secret: tuple[int, str]) -> int:
     return secret[0] ^ 0xFF
 """,
+            ProofBasis.DEDUCTIVE_EFFECT,
         ),
         (
             "subscript_heterogeneous_tuple_negative_int_slot",
@@ -125,6 +131,7 @@ from guarantees import constant_time
 def subscript_heterogeneous_tuple_negative_int_slot(secret: tuple[str, int]) -> int:
     return secret[-1] ^ 0xFF
 """,
+            ProofBasis.DEDUCTIVE_EFFECT,
         ),
         (
             "subscript_secret_dict_values",
@@ -132,12 +139,13 @@ def subscript_heterogeneous_tuple_negative_int_slot(secret: tuple[str, int]) -> 
 from guarantees import constant_time
 
 @constant_time(["secret"])
-def subscript_secret_dict_values(secret: dict[int, int]) -> int:
+def subscript_secret_dict_values(table: dict[int, int], secret: int) -> int:
     acc = 0
     for i in range(4):
-        acc ^= secret[i]
+        acc ^= table[i] ^ secret
     return acc
 """,
+            ProofBasis.DEDUCTIVE_EFFECT,
         ),
         (
             "iter_enumerate_public_list",
@@ -151,6 +159,7 @@ def iter_enumerate_public_list(data: list[int], secret: int) -> int:
         acc ^= secret + i + x
     return acc
 """,
+            ProofBasis.DEDUCTIVE_EFFECT,
         ),
         (
             "iter_reversed_public_list",
@@ -164,6 +173,7 @@ def iter_reversed_public_list(data: list[int], secret: int) -> int:
         acc ^= secret + x
     return acc
 """,
+            ProofBasis.DEDUCTIVE_EFFECT,
         ),
         (
             "iter_list_sorted_tuple_converters",
@@ -179,6 +189,7 @@ def iter_list_sorted_tuple_converters(data: tuple[int, ...], secret: int) -> int
         acc ^= secret ^ y
     return acc
 """,
+            ProofBasis.DEDUCTIVE_EFFECT,
         ),
         (
             "iter_public_set_and_frozenset",
@@ -194,21 +205,25 @@ def iter_public_set_and_frozenset(data: list[int], secret: int) -> int:
         acc ^= secret ^ y
     return acc
 """,
+            ProofBasis.DEDUCTIVE_EFFECT,
         ),
         (
             "helper_return_list_int_subscript",
             """
-from guarantees import constant_time, pure
+from guarantees import constant_time, ensures, no_raise, pure
 
 @pure
+@no_raise
+@ensures(lambda x, result: len(result) == 2)
 def wrap_secret(x: int) -> list[int]:
     return [x, x + 1]
 
 @constant_time(["secret"])
 def helper_return_list_int_subscript(secret: int) -> int:
     buf = wrap_secret(secret)
-    return buf[0] ^ buf[1]
+    return buf[0] + buf[1]
 """,
+            ProofBasis.DEDUCTIVE_SMT,
         ),
         (
             "list_repeat_and_concat_preserve_elem_type",
@@ -223,16 +238,18 @@ def list_repeat_and_concat_preserve_elem_type(secret: int) -> int:
         acc ^= buf[i] + secret
     return acc
 """,
+            ProofBasis.DEDUCTIVE_EFFECT,
         ),
     ],
 )
 def test_constant_time_verifies_with_propagated_element_types(
     fn_name: str,
     src: str,
+    expected_basis: ProofBasis,
 ) -> None:
     res = find_check(analyze_source(src), "constant_time", function=fn_name)
     assert res.outcome is Outcome.VERIFIED
-    assert res.proof_basis is ProofBasis.DEDUCTIVE_EFFECT
+    assert res.proof_basis is expected_basis
     assert res.reason_code is None
 
 

@@ -1168,13 +1168,11 @@ def _align_function_decreases(
         first_stmt_idx = 1
     if first_stmt_idx < len(fn.body):
         end_ln = fn.body[first_stmt_idx].lineno
-        first_is_loop = isinstance(fn.body[first_stmt_idx], (ast.While, ast.For, ast.AsyncFor))
-        if not first_is_loop:
-            for ln in range(scan_start, end_ln):
-                c = comments_by_line.get(ln)
-                if c is not None and c.is_standalone and c.kind == "decreases" and ln not in claimed:
-                    found.append(c)
-                    claimed.add(ln)
+        for ln in range(scan_start, end_ln):
+            c = comments_by_line.get(ln)
+            if c is not None and c.is_standalone and c.kind == "decreases" and ln not in claimed:
+                found.append(c)
+                claimed.add(ln)
     return tuple(found)
 
 

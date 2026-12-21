@@ -242,7 +242,7 @@ def load_names(node: ast.AST) -> set[str]:
 
 
 def has_loop_exit(stmts: Sequence[ast.stmt]) -> bool:
-    """Return True if ``stmts`` contains a ``break``, ``return``, or ``raise`` for the current loop."""
+    """Return True if ``stmts`` contains a ``break``, ``return``, ``raise``, or ``assert`` for the current loop."""
     stack: list[ast.AST] = list(stmts)
     while stack:
         node = stack.pop()
@@ -250,7 +250,7 @@ def has_loop_exit(stmts: Sequence[ast.stmt]) -> bool:
             node, (ast.While, ast.For, ast.AsyncFor, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
         ):
             continue
-        if isinstance(node, (ast.Break, ast.Return, ast.Raise)):
+        if isinstance(node, (ast.Break, ast.Return, ast.Raise, ast.Assert)):
             return True
         stack.extend(ast.iter_child_nodes(node))
     return False

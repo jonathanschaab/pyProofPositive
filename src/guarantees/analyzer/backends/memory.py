@@ -2415,7 +2415,7 @@ def _stmts_alloc_impl(
                 _add_alloc(
                     iters * per_iter_up + concat_extra_up,
                     iters * (tgt_b.lower + br.bound.lower)
-                    if not has_loop_exit(stmt.body)
+                    if not has_loop_exit(stmt.body) and br.exact_alive and z3.is_true(br.alive_cond)
                     else zero,
                 )
 
@@ -2432,7 +2432,9 @@ def _stmts_alloc_impl(
                     return None
                 _add_alloc(
                     orr.bound.upper,
-                    orr.bound.lower if not has_loop_exit(stmt.body) else zero,
+                    orr.bound.lower
+                    if not has_loop_exit(stmt.body) and br.exact_alive and z3.is_true(br.alive_cond)
+                    else zero,
                 )
                 if (
                     orr.must_term
@@ -3556,8 +3558,11 @@ def _expr_result_len_z3(
                 else (expr.func.value if (not unbound and not expr.args) else None)
             )
             if recv is not None:
-                if expr.func.attr in ("copy", "keys", "values", "items", "lower", "strip", "lstrip", "rstrip"):
+                if expr.func.attr in ("copy", "keys", "values", "items", "strip", "lstrip", "rstrip"):
                     return _expr_result_len_z3(recv, state, path_cond, ctx, mod, scope_id)
+                if expr.func.attr == "lower":
+                    rl = _expr_result_len_z3(recv, state, path_cond, ctx, mod, scope_id)
+                    return rl * 2 if rl is not None else None
                 if expr.func.attr == "upper":
                     rl = _expr_result_len_z3(recv, state, path_cond, ctx, mod, scope_id)
                     return rl * 3 if rl is not None else None
@@ -4576,11 +4581,16 @@ def _expr_alloc_bytes(
                     add = _BYTEARRAY_HEADER_BYTES + rlen
                     return _AllocBound(tu + add, tl + add)
                 return None
-            if short_canon in ("str.lower", "str.strip", "str.lstrip", "str.rstrip") and recv is not None:
+            if short_canon in ("str.strip", "str.lstrip", "str.rstrip") and recv is not None:
                 rlen = _expr_result_len_z3(recv, st, pc, ctx, mod, sid)
                 if rlen is None:
                     return None
                 return _AllocBound(tu + mem.str_header_bytes + rlen * mem.str_char_bytes, tl)
+            if short_canon == "str.lower" and recv is not None:
+                rlen = _expr_result_len_z3(recv, st, pc, ctx, mod, sid)
+                if rlen is None:
+                    return None
+                return _AllocBound(tu + mem.str_header_bytes + 2 * rlen * mem.str_char_bytes, tl)
             if short_canon == "str.upper" and recv is not None:
                 rlen = _expr_result_len_z3(recv, st, pc, ctx, mod, sid)
                 if rlen is None:
