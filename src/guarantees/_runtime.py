@@ -1013,7 +1013,7 @@ def _check_numeric_bound(
     pending_cmp_err: GuaranteeViolationError | None = None
     try:
         ok = bool(cmp_fn(result, bound))
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, decimal.InvalidOperation) as exc:
         if redacted:
             pending_cmp_err = GuaranteeViolationError(
                 function=qualname,

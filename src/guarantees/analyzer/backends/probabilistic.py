@@ -760,13 +760,14 @@ def _is_total_call(
                 return False
             if any(kw.arg != "reverse" for kw in call.keywords):
                 return False
-            if any(
-                not isinstance(
-                    _infer_expr_type_flow(kw.value, mod, fn_sid, cfg, local_types),
-                    _INT_LIKE_TYPES,
-                )
-                for kw in call.keywords
-            ):
+            for kw in call.keywords:
+                kw_t = _infer_expr_type_flow(kw.value, mod, fn_sid, cfg, local_types)
+                if isinstance(kw_t, BoolType):
+                    continue
+                if isinstance(kw_t, IntType):
+                    kw_val = eval_numeric_literal(kw.value)
+                    if type(kw_val) is int and -(1 << 31) <= kw_val < (1 << 31):
+                        continue
                 return False
             if len(call.args) != 1:
                 return False
@@ -1390,54 +1391,59 @@ def _stmts_may_raise_at_runtime(
                 mod_names = _collect_assigned_names(stmt.body)
                 mod_names.discard(target_name)
                 assigns = _collect_assign_stmts(stmt.body)
-                for mname in mod_names:
-                    if mname in non_assign_mod_names:
-                        body_types.pop(mname, None)
-                        continue
-                    cur_t = body_types.get(mname)
-                    if cur_t is None:
-                        continue
-                    preserved = True
-                    matched_any = False
-                    for asgn in assigns:
-                        if isinstance(asgn, ast.Assign):
-                            if any(
-                                isinstance(s, ast.Name) and isinstance(s.ctx, ast.Store) and s.id == mname
-                                for t in asgn.targets
-                                for s in ast.walk(t)
-                            ):
-                                matched_any = True
-                                if not (
-                                    len(asgn.targets) == 1
-                                    and isinstance(asgn.targets[0], ast.Name)
-                                    and _infer_expr_type_flow(asgn.value, mod, fn_sid, cfg, body_types) == cur_t
+                changed = True
+                while changed:
+                    changed = False
+                    for mname in sorted(mod_names):
+                        if mname in non_assign_mod_names:
+                            if body_types.pop(mname, None) is not None:
+                                changed = True
+                            continue
+                        cur_t = body_types.get(mname)
+                        if cur_t is None:
+                            continue
+                        preserved = True
+                        matched_any = False
+                        for asgn in assigns:
+                            if isinstance(asgn, ast.Assign):
+                                if any(
+                                    isinstance(s, ast.Name) and isinstance(s.ctx, ast.Store) and s.id == mname
+                                    for t in asgn.targets
+                                    for s in ast.walk(t)
                                 ):
-                                    preserved = False
-                                    break
-                        elif isinstance(asgn, ast.AnnAssign):
-                            if isinstance(asgn.target, ast.Name) and asgn.target.id == mname:
-                                matched_any = True
-                                if (
-                                    asgn.value is None
-                                    or _infer_expr_type_flow(asgn.value, mod, fn_sid, cfg, body_types) != cur_t
-                                ):
-                                    preserved = False
-                                    break
-                        elif isinstance(asgn, ast.AugAssign):
-                            if isinstance(asgn.target, ast.Name) and asgn.target.id == mname:
-                                matched_any = True
-                                res_t = _infer_expr_type_flow(
-                                    ast.BinOp(left=asgn.target, op=asgn.op, right=asgn.value),
-                                    mod,
-                                    fn_sid,
-                                    cfg,
-                                    body_types,
-                                )
-                                if res_t != cur_t:
-                                    preserved = False
-                                    break
-                    if not preserved or not matched_any:
-                        body_types.pop(mname, None)
+                                    matched_any = True
+                                    if not (
+                                        len(asgn.targets) == 1
+                                        and isinstance(asgn.targets[0], ast.Name)
+                                        and _infer_expr_type_flow(asgn.value, mod, fn_sid, cfg, body_types) == cur_t
+                                    ):
+                                        preserved = False
+                                        break
+                            elif isinstance(asgn, ast.AnnAssign):
+                                if isinstance(asgn.target, ast.Name) and asgn.target.id == mname:
+                                    matched_any = True
+                                    if (
+                                        asgn.value is None
+                                        or _infer_expr_type_flow(asgn.value, mod, fn_sid, cfg, body_types) != cur_t
+                                    ):
+                                        preserved = False
+                                        break
+                            elif isinstance(asgn, ast.AugAssign):
+                                if isinstance(asgn.target, ast.Name) and asgn.target.id == mname:
+                                    matched_any = True
+                                    res_t = _infer_expr_type_flow(
+                                        ast.BinOp(left=asgn.target, op=asgn.op, right=asgn.value),
+                                        mod,
+                                        fn_sid,
+                                        cfg,
+                                        body_types,
+                                    )
+                                    if res_t != cur_t:
+                                        preserved = False
+                                        break
+                        if not preserved or not matched_any:
+                            body_types.pop(mname, None)
+                            changed = True
                 if _walk_stmts(stmt.body, body_types, body_bound):
                     return True
                 orelse_types = dict(ltypes)

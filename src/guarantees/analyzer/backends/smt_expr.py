@@ -3118,8 +3118,8 @@ def encode_returns_bounds(
     """
     z3 = require_z3()
     checks: list[Any] = []
+    ret_typ = flatten_optional_type(ret_sv.typ)
     if bounds:
-        ret_typ = flatten_optional_type(ret_sv.typ)
         if isinstance(ret_typ, OptionalType) and isinstance(
             ret_typ.inner, (IntType, FloatType)
         ):
@@ -3175,13 +3175,14 @@ def encode_returns_bounds(
                     if esv is None:
                         had_unencodable = True
                         continue
-                    if isinstance(ret_sv.typ, OptionalType) and not isinstance(
-                        esv.typ, OptionalType
+                    elt_typ = flatten_optional_type(esv.typ)
+                    if isinstance(ret_typ, OptionalType) and not isinstance(
+                        elt_typ, OptionalType
                     ):
-                        if isinstance(esv.typ, NoneType):
+                        if isinstance(elt_typ, NoneType):
                             arms.append(ret_sv.is_none)
                             continue
-                        if not _types_strictly_equal(ret_sv.typ.inner, esv.typ):
+                        if not _types_strictly_equal(ret_typ.inner, elt_typ):
                             arms.append(z3.BoolVal(False))
                             continue
                         inner_eq = single_compare(
@@ -3199,7 +3200,7 @@ def encode_returns_bounds(
                             continue
                         arms.append(z3.And(z3.Not(ret_sv.is_none), inner_eq))
                         continue
-                    if not _types_strictly_equal(ret_sv.typ, esv.typ):
+                    if not _types_strictly_equal(ret_typ, elt_typ):
                         arms.append(z3.BoolVal(False))
                         continue
                     eq = single_compare(

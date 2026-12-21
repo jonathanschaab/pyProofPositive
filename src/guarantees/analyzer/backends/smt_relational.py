@@ -3176,6 +3176,41 @@ def _eval_no_leak_pass(
                     if allow_defer and (used_ind or r1.from_inductive_loop or r2.from_inductive_loop):
                         need_bmc = True
                         continue
+                    if nl_abs:
+                        mp_cand_pairs = [
+                            (
+                                r1_j,
+                                r2_k,
+                                _sym_eq(r1_j.end_env[k1], r2_k.end_env[k2], shared_ctx, observational=True),
+                            )
+                            for r1_j in run1.returns
+                            for r2_k in run2.returns
+                            if (
+                                r1_j.end_env is not None
+                                and r2_k.end_env is not None
+                                and k1 in r1_j.end_env
+                                and k2 in r2_k.end_env
+                            )
+                        ]
+                        val_res = _verify_relational_pair_violation(
+                            axioms=shared_ctx.axioms,
+                            violating_clauses=(r1.path_cond, r2.path_cond, same_pub, z3.Not(peq)),
+                            model=pm,
+                            pin_params=nl_pin_params,
+                            abstract_sources=nl_abs,
+                            may_raise_flags=[*run1.may_raise_flags, *run2.may_raise_flags],
+                            timeout_ms=timeout_ms,
+                            location=r1.location,
+                            guarantee="no_leak",
+                            z3=z3,
+                            candidate_pairs=mp_cand_pairs,
+                            has_unsupported=nl_unsup,
+                            bmc_truncated=nl_trunc,
+                        )
+                        if val_res.status is WitnessValidationStatus.OVERAPPROXIMATED:
+                            if val_res.hint is not None:
+                                hints.append(val_res.hint)
+                            continue
                     ov1 = _safe_extract_val(pm, ev1, z3)
                     ov2 = _safe_extract_val(pm, ev2, z3)
                     witness = _secret_witness_pair(
@@ -4565,6 +4600,10 @@ def _eval_special_header_finding(
         sum1.precondition, sum2.precondition,
         shared_ctx, cfg_1.rename_suffix, cfg_2.rename_suffix, mod, fn,
         timeout_ms, z3, allow_bmc_defer=allow_defer, used_induction=used_ind,
+        abstract_sources=tuple(shared_ctx.abstract_sources),
+        may_raise_flags=tuple(shared_ctx.may_raise_flags),
+        has_unsupported=bool(sum1.unsupported or sum2.unsupported or shared_ctx.unsupported),
+        bmc_truncated=sum1.bmc_truncated or sum2.bmc_truncated,
     )
     if res is not None:
         return (res, False, [], None, used_ind)

@@ -3363,13 +3363,7 @@ class _SSAInterpreter:
         is_unbound_type_method = (
             isinstance(node.func, ast.Attribute)
             and not (isinstance(node.func.value, ast.Name) and node.func.value.id in env)
-            and (
-                is_unbound_container_call(node, self.mod, sid)
-                or (
-                    isinstance(node.func.value, ast.Name)
-                    and node.func.value.id in _SAFE_BUILTIN_TYPES
-                )
-            )
+            and is_unbound_container_call(node, self.mod, sid)
         )
         if (
             isinstance(node.func, ast.Attribute)

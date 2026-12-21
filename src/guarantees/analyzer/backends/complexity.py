@@ -45,7 +45,7 @@ from guarantees.analyzer.backends.termination import (
     verify_callee_requires_at_site,
     verify_while_invariants_sound,
 )
-from guarantees.analyzer.callgraph import CallGraph
+from guarantees.analyzer.callgraph import CallGraph, CallSite
 from guarantees.analyzer.cost_model import (
     RESOURCE_NUMERIC_KINDS as _NUMERIC_KINDS,
     RESOURCE_SEQ_KINDS as _SEQ_KINDS,
@@ -103,7 +103,7 @@ from guarantees.analyzer.results import (
     ReasonCode,
     SourceLocation,
 )
-from guarantees.analyzer.scope import collect_pattern_names, collect_target_names
+from guarantees.analyzer.scope import ResolvedRef, collect_pattern_names, collect_target_names
 from guarantees.analyzer.stubs import StubRegistry
 from guarantees.complexity import BigO, Term
 from guarantees.exceptions import InvalidSpecError
@@ -2189,6 +2189,7 @@ def infer_expr_complexity(
     timeout_ms: int = 2_000,
     bmc_depth: int = 8,
     cfgs: Mapping[str, SSACFG] | None = None,
+    callee_req_sites: dict[int, tuple[ast.Call, ParsedFunction, ParsedModule]] | None = None,
 ) -> CostBound | None:
     """Recursively compute sound asymptotic upper and lower costs of evaluating ``expr``.
 
@@ -3057,6 +3058,8 @@ def infer_expr_complexity(
                         "Pass statically sized non-variadic arguments matching the callee's complexity variables.",
                     )
                     return None
+                if callee_req_sites is not None and callee_fn.get_guarantees(GuaranteeKind.REQUIRES):
+                    callee_req_sites[id(node)] = (node, callee_fn, callee_mod)
                 return CostBound(up.add(mapped), lo)
 
             if callee_fn.is_private and callee_mod.filename == mod.filename and callee_mod.scope is not None:
@@ -3111,6 +3114,8 @@ def infer_expr_complexity(
                 )
                 if mapped_up is None:
                     return None
+                if callee_req_sites is not None and callee_fn.get_guarantees(GuaranteeKind.REQUIRES):
+                    callee_req_sites[id(node)] = (node, callee_fn, callee_mod)
                 return CostBound(up.add(mapped_up), lo)
 
             _note(
@@ -3129,6 +3134,8 @@ def infer_expr_complexity(
             )
             if sbound is not None:
                 if sbound == BigO.constant():
+                    if callee_req_sites is not None and stub.function.get_guarantees(GuaranteeKind.REQUIRES):
+                        callee_req_sites[id(node)] = (node, stub.function, mod)
                     return CostBound(up, lo)
                 mapped = _substitute_stub_bound(
                     node, stub.function, sbound, mod, cur_sid, size_map, cur_sizes
@@ -3141,6 +3148,8 @@ def infer_expr_complexity(
                         "Ensure call arguments are statically sized.",
                     )
                     return None
+                if callee_req_sites is not None and stub.function.get_guarantees(GuaranteeKind.REQUIRES):
+                    callee_req_sites[id(node)] = (node, stub.function, mod)
                 return CostBound(up.add(mapped), lo)
             _note(
                 ReasonCode.MISSING_CALLEE_SPEC,
@@ -4811,6 +4820,92 @@ class _StmtFlowResult:
     exit_unbounded: AbstractSet[str] | None = None
 
 
+def _verify_complexity_callee_requires(
+    *,
+    fn: ParsedFunction,
+    mod: ParsedModule,
+    sites: Mapping[int, tuple[ast.Call, ParsedFunction, ParsedModule]],
+    callgraph: CallGraph,
+    stubs: StubRegistry,
+    timeout_ms: int,
+    hints: list[Hint],
+) -> bool:
+    """Verify callee ``@requires`` predicates at recorded non-recursive ``@complexity`` call sites."""
+    if not sites:
+        return True
+    ctx_pre = make_encode_context(fn, mod, stubs, callgraph)
+    ps_p, pr_p, sh_p = build_param_pre(fn, ctx_pre)
+    if sh_p:
+        hints.extend(sh_p)
+        return False
+
+    fn_key = callgraph.key_for_function(fn)
+    cg_sites_by_id = {id(s.call_node): s for s in callgraph.call_sites(fn_key)}
+    target_sites: dict[int, CallSite] = {}
+    for cid, (call_node, c_fn, _c_mod) in sites.items():
+        cg_site = cg_sites_by_id.get(cid)
+        if cg_site is not None and cg_site.callee_key is not None:
+            target_sites[cid] = cg_site
+        else:
+            fallback_key = c_fn.canonical_name or c_fn.qualname
+            target_sites[cid] = CallSite(
+                caller_key=fn_key,
+                callee_key=fallback_key,
+                call_node=call_node,
+                location=SourceLocation.from_node(fn.filename, call_node),
+                is_awaited=False,
+                resolved=ResolvedRef(kind="unknown", canonical=fallback_key),
+            )
+
+    guarded, g_hints = collect_guarded_calls(
+        fn=fn,
+        mod=mod,
+        target_sites=target_sites,
+        param_syms=ps_p,
+        pre=pr_p,
+        ctx=ctx_pre,
+        callgraph=callgraph,
+        stubs=stubs,
+    )
+    if g_hints:
+        hints.extend(g_hints)
+        return False
+
+    fn_sid = id(fn.node)
+    for gc in guarded:
+        _, c_fn, c_mod = sites[id(gc.call_node)]
+        bound, b_err = bind_call_args_smt(
+            gc.call_node, c_fn, c_mod, mod, fn_sid, gc.env, ctx_pre, gc.path_cond
+        )
+        if bound is None:
+            hints.append(
+                Hint(
+                    code=ReasonCode.COMPLEXITY_UNPROVEN,
+                    message=(
+                        f"Could not bind arguments to check `@requires` of `{c_fn.qualname}` "
+                        f"on line {gc.call_node.lineno}: {b_err}."
+                    ),
+                    location=SourceLocation.from_node(fn.filename, gc.call_node),
+                    suggestion="Pass SMT-encodable non-variadic arguments at this call site.",
+                )
+            )
+            return False
+        req_err = verify_callee_requires_at_site(
+            callee_fn=c_fn,
+            callee_mod=c_mod,
+            bound=bound,
+            call_node=gc.call_node,
+            call_pc=gc.path_cond,
+            ctx=ctx_pre,
+            caller_fn=fn,
+            timeout_ms=timeout_ms,
+        )
+        if req_err is not None:
+            hints.append(req_err)
+            return False
+    return True
+
+
 def infer_stmts_complexity(
     stmts: Sequence[ast.stmt],
     *,
@@ -4834,6 +4929,7 @@ def infer_stmts_complexity(
     pre_ctx: EncodeContext | None = None,
     param_syms: Mapping[str, SymVal] | None = None,
     pre: Any = None,
+    callee_req_sites: dict[int, tuple[ast.Call, ParsedFunction, ParsedModule]] | None = None,
 ) -> CostBound | None:
     """Compute sound worst-case upper and lower asymptotic complexity for ``stmts``."""
     if mod.scope is None:
@@ -4851,6 +4947,11 @@ def infer_stmts_complexity(
         else _initial_var_static_types(fn, mod, active_cfg)
     )
     out_hints = hints if hints is not None else []
+    local_req_sites: dict[int, tuple[ast.Call, ParsedFunction, ParsedModule]] | None = None
+    eff_req_sites = callee_req_sites
+    if eff_req_sites is None:
+        local_req_sites = {}
+        eff_req_sites = local_req_sites
     res = _infer_stmts_impl(
         stmts=stmts,
         fn=fn,
@@ -4873,8 +4974,21 @@ def infer_stmts_complexity(
         pre_ctx=pre_ctx,
         param_syms=param_syms,
         pre=pre,
+        callee_req_sites=eff_req_sites,
     )
-    return res.bound if res is not None else None
+    if res is None:
+        return None
+    if local_req_sites and not _verify_complexity_callee_requires(
+        fn=fn,
+        mod=mod,
+        sites=local_req_sites,
+        callgraph=callgraph,
+        stubs=stubs,
+        timeout_ms=timeout_ms,
+        hints=out_hints,
+    ):
+        return None
+    return res.bound
 
 
 def _collect_walrus_targets(node: ast.AST) -> set[str]:
@@ -5103,6 +5217,7 @@ def _infer_stmts_impl(
     param_syms: Mapping[str, SymVal] | None,
     pre: Any,
     modified_vars: AbstractSet[str] = frozenset(),
+    callee_req_sites: dict[int, tuple[ast.Call, ParsedFunction, ParsedModule]] | None = None,
 ) -> _StmtFlowResult | None:
     fn_sid = id(fn.node)
     alias_map = build_alias_map({}, fn.node.body, include_syntactic=True)
@@ -5174,6 +5289,7 @@ def _infer_stmts_impl(
             timeout_ms=min(timeout_ms, 2_000),
             bmc_depth=min(bmc_depth, 8),
             cfgs=cfgs,
+            callee_req_sites=callee_req_sites,
         )
 
     def _target_cost(tgt: ast.AST, rhs: ast.expr | None = None) -> CostBound | None:
@@ -5319,6 +5435,7 @@ def _infer_stmts_impl(
             param_syms=param_syms,
             pre=cur_pre,
             modified_vars=modified_names | extra_modified if extra_modified else modified_names,
+            callee_req_sites=callee_req_sites,
         )
 
     for stmt in stmts:
@@ -5909,6 +6026,7 @@ def _infer_stmts_impl(
                 target_vars=target_vars,
                 unbounded_vars=cur_unbounded,
                 cfgs=cfgs,
+                callee_req_sites=callee_req_sites,
             )
             loop_mod = collect_modified_vars([stmt], alias_map=alias_map, callee_mutates_arg=callee_mut)
             br = _sub(stmt.body, dict(loop_sizes), dict(loop_types), dict(loop_st), extra_modified=loop_mod)
@@ -6001,6 +6119,7 @@ def _infer_stmts_impl(
                 target_vars=target_vars,
                 unbounded_vars=cur_unbounded,
                 cfgs=cfgs,
+                callee_req_sites=callee_req_sites,
             )
             _apply_named_exprs(
                 stmt.test,
@@ -6249,6 +6368,7 @@ def _infer_stmts_impl(
                         target_vars=target_vars,
                         unbounded_vars=cur_unbounded,
                         cfgs=cfgs,
+                        callee_req_sites=callee_req_sites,
                     )
                     if gc is None:
                         return None
@@ -7283,6 +7403,7 @@ def _infer_recursive_complexity(
     # Compute full non-recursive local work via `infer_stmts_complexity` (handles nested loops, helpers, etc.).
     init_sizes = _initial_var_sizes(fn, size_map, ps, pr, ctx.axioms, timeout_ms)
     init_types = _initial_var_types(fn, mod, cfg)
+    rec_callee_req_sites: dict[int, tuple[ast.Call, ParsedFunction, ParsedModule]] = {}
     work_cb = infer_stmts_complexity(
         fn.node.body,
         fn=fn,
@@ -7304,8 +7425,19 @@ def _infer_recursive_complexity(
         pre_ctx=ctx,
         param_syms=ps,
         pre=pr,
+        callee_req_sites=rec_callee_req_sites,
     )
     if work_cb is None:
+        return None
+    if rec_callee_req_sites and not _verify_complexity_callee_requires(
+        fn=fn,
+        mod=mod,
+        sites=rec_callee_req_sites,
+        callgraph=callgraph,
+        stubs=stubs,
+        timeout_ms=timeout_ms,
+        hints=hints,
+    ):
         return None
     work = work_cb.upper
 

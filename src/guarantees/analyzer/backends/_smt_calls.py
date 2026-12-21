@@ -1610,17 +1610,19 @@ def _encode_special_builtin(
                     ctx, path_cond, loc, f"TypeError: len() takes exactly 1 argument", branch_path, env
                 )
             return None
+        before = len(ctx.obligations)
         arg_sv = encode_expr(
             node.args[0], env, ctx, path_cond, branch_path=branch_path, record_checks=record_checks, inline_fn_cb=inline_fn_cb
         )
         if arg_sv is None:
             return None
+        cur_path = gate_path_after_obligations(path_cond, ctx.obligations[before:])
         atyp = flatten_optional_type(arg_sv.typ)
         if isinstance(atyp, NoneType):
             if record_checks:
                 _record_type_error(
                     ctx,
-                    path_cond,
+                    cur_path,
                     loc,
                     f"TypeError: object of type NoneType has no len() at line {loc.line}",
                     branch_path,
@@ -1634,7 +1636,7 @@ def _encode_special_builtin(
                 if record_checks:
                     _record_type_error(
                         ctx,
-                        path_cond,
+                        cur_path,
                         loc,
                         f"TypeError: object has no len() at line {loc.line}",
                         branch_path,
@@ -1645,7 +1647,7 @@ def _encode_special_builtin(
                 if record_checks:
                     _record_type_error(
                         ctx,
-                        path_cond,
+                        cur_path,
                         loc,
                         f"TypeError: object of type None has no len() at line {loc.line}",
                         branch_path,
@@ -1662,7 +1664,7 @@ def _encode_special_builtin(
             if record_checks:
                 _record_type_error(
                     ctx,
-                    path_cond,
+                    cur_path,
                     loc,
                     f"TypeError: object of type `{type(atyp).__name__}` has no len() at line {loc.line}",
                     branch_path,
@@ -2084,11 +2086,13 @@ def _encode_special_builtin(
                     ctx, path_cond, loc, "TypeError: list() takes at most 1 argument", branch_path, env
                 )
             return None
+        before = len(ctx.obligations)
         lsv = encode_expr(
             node.args[0], env, ctx, path_cond, branch_path=branch_path, record_checks=record_checks, inline_fn_cb=inline_fn_cb
         )
         if lsv is None:
             return None
+        cur_path = gate_path_after_obligations(path_cond, ctx.obligations[before:])
         ltyp = flatten_optional_type(lsv.typ)
         if isinstance(ltyp, EmptyListType):
             return SymVal(
@@ -2108,7 +2112,7 @@ def _encode_special_builtin(
             if record_checks:
                 _record_type_error(
                     ctx,
-                    path_cond,
+                    cur_path,
                     loc,
                     f"TypeError: object is not iterable in `{ast.unparse(node)}`",
                     branch_path,

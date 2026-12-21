@@ -669,6 +669,38 @@ def _is_unsized_expr(node: ast.expr, canonical_call: str | None) -> bool:
     return False
 
 
+def _collect_used_names(fn_node: ast.AST) -> set[str]:
+    """Collect all user-referenced and bound identifiers inside ``fn_node``."""
+    used: set[str] = set()
+    for node in ast.walk(fn_node):
+        if isinstance(node, ast.Name):
+            used.add(node.id)
+        elif isinstance(node, ast.arg):
+            used.add(node.arg)
+        elif isinstance(node, ast.ExceptHandler):
+            if node.name is not None:
+                used.add(node.name)
+        elif isinstance(node, (ast.MatchAs, ast.MatchStar)):
+            if node.name is not None:
+                used.add(node.name)
+        elif isinstance(node, ast.MatchMapping):
+            if node.rest is not None:
+                used.add(node.rest)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            used.add(node.name)
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            used.update(node.names)
+        elif isinstance(node, ast.alias):
+            bound = node.asname or node.name.split(".", 1)[0]
+            if bound and bound != "*":
+                used.add(bound)
+        elif _TYPE_ALIAS_NODE is not None and isinstance(node, _TYPE_ALIAS_NODE):
+            alias_name = getattr(node, "name", None)
+            if isinstance(alias_name, ast.Name):
+                used.add(alias_name.id)
+    return used
+
+
 class _SSABuilder:
     def __init__(self, fn: ParsedFunction, mod: ParsedModule, mem: MemoryModel) -> None:
         self.fn = fn
@@ -683,6 +715,7 @@ class _SSABuilder:
         self._blocks: dict[int, _MutableBlock] = {}
         self._loops: list[LoopIR] = []
         self._trys: list[TryIR] = []
+        self._used_names: set[str] = _collect_used_names(fn.node)
         self._local_names: set[str] = set()
         self._cleanups: list[_CleanupFrame] = []
         self._active_handlers: list[tuple[_MutableBlock, ...]] = []
@@ -740,10 +773,13 @@ class _SSABuilder:
         )
 
     def _fresh_temp_name(self, prefix: str) -> str:
-        name = f"__{prefix}_{self._next_temp}"
-        self._next_temp += 1
-        self._local_names.add(name)
-        return name
+        while True:
+            name = f"__{prefix}_{self._next_temp}"
+            self._next_temp += 1
+            if name not in self._used_names:
+                self._used_names.add(name)
+                self._local_names.add(name)
+                return name
 
     def _connect(
         self,
