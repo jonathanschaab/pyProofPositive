@@ -999,6 +999,82 @@ def _instr_exprs(ins: object) -> tuple[ast.expr, ...]:
     return ()
 
 
+def _unpack_target_exprs(target: UnpackTarget | None) -> list[ast.expr]:
+    """Return subscript and attribute target ASTs inside an ``UnpackTarget`` tree."""
+    if target is None:
+        return []
+    out: list[ast.expr] = []
+    if target.kind in ("subscript", "attr") and target.target_ast is not None:
+        out.append(target.target_ast)
+    for child in target.children:
+        out.extend(_unpack_target_exprs(child))
+    return out
+
+
+def _pattern_exprs(pattern: ast.pattern) -> list[ast.expr]:
+    """Return expression subtrees evaluated while matching ``pattern``."""
+    out: list[ast.expr] = []
+    if isinstance(pattern, ast.MatchValue):
+        out.append(pattern.value)
+    elif isinstance(pattern, ast.MatchMapping):
+        out.extend(pattern.keys)
+        for sub in pattern.patterns:
+            out.extend(_pattern_exprs(sub))
+    elif isinstance(pattern, ast.MatchClass):
+        out.append(pattern.cls)
+        for sub in pattern.patterns:
+            out.extend(_pattern_exprs(sub))
+        for sub in pattern.kwd_patterns:
+            out.extend(_pattern_exprs(sub))
+    elif isinstance(pattern, (ast.MatchSequence, ast.MatchOr)):
+        for sub in pattern.patterns:
+            out.extend(_pattern_exprs(sub))
+    elif isinstance(pattern, ast.MatchAs) and pattern.pattern is not None:
+        out.extend(_pattern_exprs(pattern.pattern))
+    return out
+
+
+def _def_header_exprs(
+    stmt: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef,
+) -> list[ast.expr]:
+    """Return header expressions evaluated when defining a nested function or class."""
+    out: list[ast.expr] = list(stmt.decorator_list)
+    if isinstance(stmt, ast.ClassDef):
+        out.extend(stmt.bases)
+        out.extend(kw.value for kw in stmt.keywords)
+    else:
+        out.extend(stmt.args.defaults)
+        out.extend(d for d in stmt.args.kw_defaults if d is not None)
+    return out
+
+
+def _instr_all_exprs(ins: object) -> tuple[ast.expr, ...]:
+    """Return all expression ASTs that may be evaluated by a single IR instruction."""
+    if isinstance(ins, UnpackAssignInstr):
+        return (ins.expr, *_unpack_target_exprs(ins.target))
+    if isinstance(ins, AugAssignInstr):
+        return (ins.target_ast, ins.value)
+    if isinstance(ins, DeleteInstr):
+        return ins.targets
+    if isinstance(ins, ForIterStepInstr):
+        return (ins.iter_expr, *_unpack_target_exprs(ins.target))
+    if isinstance(ins, AssertInstr):
+        return (ins.test, ins.msg) if ins.msg is not None else (ins.test,)
+    if isinstance(ins, WithEnterInstr):
+        return (ins.context_expr, *_unpack_target_exprs(ins.optional_var))
+    if isinstance(ins, ExceptMatchInstr):
+        return (ins.exc_type,) if ins.exc_type is not None else ()
+    if isinstance(ins, FuncOrClassDefInstr):
+        return tuple(_def_header_exprs(ins.stmt))
+    if isinstance(ins, MatchCaseInstr):
+        parts: list[ast.expr] = [ins.subject]
+        parts.extend(_pattern_exprs(ins.pattern))
+        if ins.guard is not None:
+            parts.append(ins.guard)
+        return tuple(parts)
+    return _instr_exprs(ins)
+
+
 def _all_paths_hit_yielding_await(
     cfg: SSACFG,
     *,
@@ -1042,9 +1118,9 @@ def _all_paths_hit_yielding_await(
         bb = cfg.blocks[bid]
         yielded = False
         for ins in bb.instrs:
-            exprs = _instr_exprs(ins)
+            all_exprs = _instr_all_exprs(ins) if forbidden_call_ids else ()
             if forbidden_call_ids and any(
-                _expr_contains_any_call(e, forbidden_call_ids) for e in exprs
+                _expr_contains_any_call(e, forbidden_call_ids) for e in all_exprs
             ):
                 return False
             if stop_on_exit and isinstance(
@@ -1059,6 +1135,7 @@ def _all_paths_hit_yielding_await(
                 for exc_nxt in bb.exception_succs:
                     if not _enqueue_or_reject(exc_nxt):
                         return False
+            exprs = _instr_exprs(ins)
             if any(_expr_has_unconditional_yielding_await(e, yield_call_ids) for e in exprs):
                 yielded = True
                 break

@@ -209,10 +209,10 @@ def test_thread_safe_multi_item_with_raising_second_context_no_unmatched_lock(
     stub = tmp_path / "contextlib.guarantees.pyi"
     stub.write_text(
         """\
-from guarantees import pure, raises
+from guarantees import no_raise, pure
 
 @pure
-@raises(ValueError)
+@no_raise(allowed=(ValueError,))
 def nullcontext(enter_result: object = None) -> object: ...
 """,
         encoding="utf-8",
@@ -232,6 +232,7 @@ def update() -> None:
         SHARED += 1
 """
     report = analyze_source(src, config=AnalyzerConfig(stub_paths=(tmp_path,)))
+    assert not report.warnings
     res = find_check(report, "thread_safe", function="update")
     # The exception from the second context manager unwinds through LOCK_A's exit block
     # (no UNMATCHED_LOCK); concurrency still flags non-lock context managers as DYNAMIC_LOCK.
@@ -246,10 +247,10 @@ def test_thread_safe_multi_item_with_caught_exception_unsynchronized_write_refut
     stub = tmp_path / "contextlib.guarantees.pyi"
     stub.write_text(
         """\
-from guarantees import pure, raises
+from guarantees import no_raise, pure
 
 @pure
-@raises(ValueError)
+@no_raise(allowed=(ValueError,))
 def nullcontext(enter_result: object = None) -> object: ...
 """,
         encoding="utf-8",
@@ -272,6 +273,7 @@ def update() -> None:
         SHARED += 1
 """
     report = analyze_source(src, config=AnalyzerConfig(stub_paths=(tmp_path,)))
+    assert not report.warnings
     res = find_check(report, "thread_safe", function="update")
     assert res.outcome is Outcome.REFUTED
     assert res.reason_code is ReasonCode.UNSYNCHRONIZED_STATE

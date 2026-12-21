@@ -104,7 +104,7 @@ from guarantees.analyzer.results import (
     SourceLocation,
 )
 from guarantees.analyzer.scope import ResolvedRef, collect_pattern_names, collect_target_names
-from guarantees.analyzer.stubs import StubRegistry
+from guarantees.analyzer.stubs import StubEntry, StubRegistry
 from guarantees.complexity import BigO, Term
 from guarantees.exceptions import InvalidSpecError
 from guarantees.specs import GuaranteeKind
@@ -2890,6 +2890,35 @@ def infer_expr_complexity(
             )
             return None
 
+        def _apply_stub_complexity(stub_entry: StubEntry, sbound: BigO) -> CostBound | None:
+            if sbound == BigO.constant():
+                if callee_req_sites is not None and stub_entry.function.get_guarantees(GuaranteeKind.REQUIRES):
+                    callee_req_sites[id(node)] = (node, stub_entry.function, mod)
+                return CostBound(up, lo)
+            mapped = _substitute_stub_bound(
+                node, stub_entry.function, sbound, mod, cur_sid, size_map, cur_sizes
+            )
+            if mapped is None:
+                _note(
+                    ReasonCode.COMPLEXITY_UNPROVEN,
+                    f"Could not map argument sizes for stubbed call `{stub_entry.canonical_name}` on line {node.lineno}.",
+                    node,
+                    "Ensure call arguments are statically sized.",
+                )
+                return None
+            if callee_req_sites is not None and stub_entry.function.get_guarantees(GuaranteeKind.REQUIRES):
+                callee_req_sites[id(node)] = (node, stub_entry.function, mod)
+            return CostBound(up.add(mapped), lo)
+
+        # 0. Non-builtin user stubs declaring `@complexity` override primitive specs.
+        user_stub = stubs.lookup(canon) if (stubs is not None and canon is not None) else None
+        if user_stub is not None and user_stub.precedence_tier != "builtin":
+            user_sbound = select_strictest_complexity(
+                user_stub.get(GuaranteeKind.COMPLEXITY), target_vars=target_vars
+            )
+            if user_sbound is not None:
+                return _apply_stub_complexity(user_stub, user_sbound)
+
         # 1. Built-in / stdlib primitive table from `cost_model.py` (receiver-aware).
         pspec = lookup_primitive_cost_spec(canon)
         if pspec is not None and canon is not None:
@@ -3127,35 +3156,17 @@ def infer_expr_complexity(
             return None
 
         # 3. External stub lookup (supporting stacked `@complexity` specs + arg substitution).
-        stub = stubs.lookup(canon) if canon is not None else None
-        if stub is not None:
+        if user_stub is not None:
             sbound = select_strictest_complexity(
-                stub.get(GuaranteeKind.COMPLEXITY), target_vars=target_vars
+                user_stub.get(GuaranteeKind.COMPLEXITY), target_vars=target_vars
             )
             if sbound is not None:
-                if sbound == BigO.constant():
-                    if callee_req_sites is not None and stub.function.get_guarantees(GuaranteeKind.REQUIRES):
-                        callee_req_sites[id(node)] = (node, stub.function, mod)
-                    return CostBound(up, lo)
-                mapped = _substitute_stub_bound(
-                    node, stub.function, sbound, mod, cur_sid, size_map, cur_sizes
-                )
-                if mapped is None:
-                    _note(
-                        ReasonCode.COMPLEXITY_UNPROVEN,
-                        f"Could not map argument sizes for stubbed call `{stub.canonical_name}` on line {node.lineno}.",
-                        node,
-                        "Ensure call arguments are statically sized.",
-                    )
-                    return None
-                if callee_req_sites is not None and stub.function.get_guarantees(GuaranteeKind.REQUIRES):
-                    callee_req_sites[id(node)] = (node, stub.function, mod)
-                return CostBound(up.add(mapped), lo)
+                return _apply_stub_complexity(user_stub, sbound)
             _note(
                 ReasonCode.MISSING_CALLEE_SPEC,
-                f"Stub `{stub.canonical_name}` lacks a `@complexity` annotation.",
+                f"Stub `{user_stub.canonical_name}` lacks a `@complexity` annotation.",
                 node,
-                f"Add `@complexity(...)` to `{stub.canonical_name}` in its `.guarantees.pyi` stub.",
+                f"Add `@complexity(...)` to `{user_stub.canonical_name}` in its `.guarantees.pyi` stub.",
             )
             return None
 

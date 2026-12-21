@@ -4856,9 +4856,24 @@ def _find_unbounded_bigint_growth(
     fn_sid = id(fn.node)
 
     param_names = {a.arg for a in fn.iter_arg_nodes()}
+    init_types = _effective_types(state)
 
-    def _is_float_expr(e: ast.expr) -> bool:
-        return _infer_kind(e, state, mod, fn_sid) == "float"
+    def _mem_state_for_types(
+        cur_types: Mapping[str, str], assigned_vars: AbstractSet[str]
+    ) -> _MemState:
+        return _MemState(
+            env={k: v for k, v in state.env.items() if k not in assigned_vars},
+            lengths=state.lengths,
+            types=dict(cur_types),
+            compact_dicts=state.compact_dicts,
+            fresh_containers=state.fresh_containers,
+            static_types={k: v for k, v in state.static_types.items() if k not in assigned_vars},
+        )
+
+    def _is_float_expr(
+        e: ast.expr, cur_types: Mapping[str, str], assigned_vars: AbstractSet[str]
+    ) -> bool:
+        return _infer_kind(e, _mem_state_for_types(cur_types, assigned_vars), mod, fn_sid) == "float"
 
     def _is_non_int_param(base: ast.expr, assigned_vars: AbstractSet[str]) -> bool:
         return (
@@ -4955,14 +4970,15 @@ def _find_unbounded_bigint_growth(
         pc: Any,
         const_init_bits: Mapping[str, int | None],
         const_init_vals: Mapping[str, int | None],
+        cur_types: Mapping[str, str],
         assigned_vars: AbstractSet[str],
     ) -> Hint | None:
         if isinstance(expr, ast.Lambda):
             return None
         if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Pow):
             if (
-                not _is_float_expr(expr.left)
-                and not _is_float_expr(expr.right)
+                not _is_float_expr(expr.left, cur_types, assigned_vars)
+                and not _is_float_expr(expr.right, cur_types, assigned_vars)
                 and not _is_non_int_param(expr.left, assigned_vars)
             ):
                 if not _pow_is_bounded(
@@ -4985,8 +5001,8 @@ def _find_unbounded_bigint_growth(
                     return _bigint_hint(fn, expr, f"Modular `pow` with unbounded modulus `{ast.unparse(expr)}`", mem)
                 if (
                     len(expr.args) >= 2
-                    and not _is_float_expr(expr.args[0])
-                    and not _is_float_expr(expr.args[1])
+                    and not _is_float_expr(expr.args[0], cur_types, assigned_vars)
+                    and not _is_float_expr(expr.args[1], cur_types, assigned_vars)
                     and not _is_non_int_param(expr.args[0], assigned_vars)
                 ):
                     if not _pow_is_bounded(
@@ -4994,7 +5010,9 @@ def _find_unbounded_bigint_growth(
                     ):
                         return _bigint_hint(fn, expr, f"Call `{ast.unparse(expr)}`", mem)
         for ch in ast.iter_child_nodes(expr):
-            hit = _check_non_loop_expr(ch, pc, const_init_bits, const_init_vals, assigned_vars)
+            hit = _check_non_loop_expr(
+                ch, pc, const_init_bits, const_init_vals, cur_types, assigned_vars
+            )
             if hit is not None:
                 return hit
         return None
@@ -5025,9 +5043,87 @@ def _find_unbounded_bigint_growth(
                     out.update(nm for nm, _ in collect_target_names(tgt))
         return out
 
+    def _compute_loop_types(
+        loop: ast.While | ast.For | ast.AsyncFor,
+        entry_types: Mapping[str, str],
+        entry_assigned: AbstractSet[str],
+    ) -> tuple[dict[str, str], set[str]]:
+        assign_pairs: list[tuple[str, ast.expr]] = []
+        invalidated: set[str] = set()
+        if isinstance(loop, (ast.For, ast.AsyncFor)):
+            invalidated.update(nm for nm, _ in collect_target_names(loop.target))
+        hdr = loop.test if isinstance(loop, ast.While) else loop.iter
+        invalidated.update(sub.target.id for sub in ast.walk(hdr) if isinstance(sub, ast.NamedExpr))
+        for sub in iter_body_nodes(loop.body):
+            if isinstance(sub, ast.AugAssign):
+                if isinstance(sub.target, ast.Name):
+                    synth = ast.BinOp(
+                        left=ast.Name(id=sub.target.id, ctx=ast.Load()), op=sub.op, right=sub.value
+                    )
+                    assign_pairs.append((sub.target.id, synth))
+                else:
+                    invalidated.update(nm for nm, _ in collect_target_names(sub.target))
+            elif isinstance(sub, ast.Assign):
+                for tgt in sub.targets:
+                    if isinstance(tgt, ast.Name):
+                        assign_pairs.append((tgt.id, sub.value))
+                    elif (
+                        isinstance(tgt, (ast.Tuple, ast.List))
+                        and isinstance(sub.value, (ast.Tuple, ast.List))
+                        and len(tgt.elts) == len(sub.value.elts)
+                    ):
+                        for te, ve in zip(tgt.elts, sub.value.elts):
+                            if isinstance(te, ast.Name):
+                                assign_pairs.append((te.id, ve))
+                            else:
+                                invalidated.update(nm for nm, _ in collect_target_names(te))
+                    else:
+                        invalidated.update(nm for nm, _ in collect_target_names(tgt))
+            elif isinstance(sub, ast.AnnAssign) and sub.value is not None:
+                if isinstance(sub.target, ast.Name):
+                    assign_pairs.append((sub.target.id, sub.value))
+                else:
+                    invalidated.update(nm for nm, _ in collect_target_names(sub.target))
+            elif isinstance(sub, (ast.For, ast.AsyncFor)):
+                invalidated.update(nm for nm, _ in collect_target_names(sub.target))
+            elif isinstance(sub, (ast.With, ast.AsyncWith)):
+                for item in sub.items:
+                    if item.optional_vars is not None:
+                        invalidated.update(nm for nm, _ in collect_target_names(item.optional_vars))
+            elif isinstance(sub, ast.Match):
+                for case in sub.cases:
+                    invalidated.update(nm for nm, _ in collect_pattern_names(case.pattern))
+            elif isinstance(sub, ast.ExceptHandler) and sub.name:
+                invalidated.add(sub.name)
+            elif isinstance(sub, ast.NamedExpr):
+                assign_pairs.append((sub.target.id, sub.value))
+            elif isinstance(sub, ast.Delete):
+                for tgt in sub.targets:
+                    invalidated.update(nm for nm, _ in collect_target_names(tgt))
+        loop_types = dict(entry_types)
+        loop_asgn = set(entry_assigned)
+        for nm in invalidated:
+            loop_types.pop(nm, None)
+            loop_asgn.add(nm)
+        changed = True
+        while changed:
+            changed = False
+            loop_state = _mem_state_for_types(loop_types, loop_asgn)
+            for tname, val in assign_pairs:
+                if tname not in loop_types:
+                    continue
+                vk = _infer_kind(val, loop_state, mod, fn_sid)
+                if vk != loop_types[tname]:
+                    loop_types.pop(tname, None)
+                    loop_asgn.add(tname)
+                    changed = True
+        return (loop_types, loop_asgn)
+
     def _check_loop_cycle(
         loop: ast.While | ast.For | ast.AsyncFor,
         const_init_bits: Mapping[str, int | None],
+        loop_types: Mapping[str, str],
+        loop_asgn: AbstractSet[str],
     ) -> tuple[Hint | None, dict[str, int], dict[str, int]]:
         const_iters = _const_range_count(loop, mod, fn_sid)
         if const_iters == 0:
@@ -5038,6 +5134,7 @@ def _find_unbounded_bigint_growth(
         edges: dict[str, list[tuple[str, str, int | None, ast.AST]]] = {}
         assign_exprs: dict[str, list[ast.expr]] = {}
         loop_assigned_names = _collected_assigned_names([loop])
+        loop_state = _mem_state_for_types(loop_types, loop_asgn)
         loop_var_bits: dict[str, int] = {}
         if (
             isinstance(loop, ast.For)
@@ -5265,7 +5362,7 @@ def _find_unbounded_bigint_growth(
             return []
 
         def _record_assign(tname: str, val: ast.expr, node: ast.AST) -> None:
-            tk = state.types.get(tname) or _infer_kind(val, state, mod, fn_sid)
+            tk = loop_types.get(tname) or _infer_kind(val, loop_state, mod, fn_sid)
             if tk == "float":
                 return
             if tk in _SEQ_KINDS:
@@ -5506,20 +5603,49 @@ def _find_unbounded_bigint_growth(
             else:
                 dst[k] = None
 
+    def _merge_types(
+        dst: dict[str, str], a: Mapping[str, str], b: Mapping[str, str]
+    ) -> None:
+        common = {k: av for k, av in a.items() if b.get(k) == av}
+        dst.clear()
+        dst.update(common)
+
+    def _invalidate_walrus(
+        expr: ast.AST,
+        const_init_bits: dict[str, int | None],
+        const_init_vals: dict[str, int | None],
+        cur_types: dict[str, str],
+        assigned_vars: set[str],
+    ) -> None:
+        for sub in ast.walk(expr):
+            if isinstance(sub, ast.NamedExpr):
+                nm = sub.target.id
+                const_init_bits[nm] = None
+                const_init_vals[nm] = None
+                cur_types.pop(nm, None)
+                assigned_vars.add(nm)
+
     def _walk_stmts(
         seq: Sequence[ast.stmt],
         pc: Any,
         const_init_bits: dict[str, int | None],
         const_init_vals: dict[str, int | None],
+        cur_types: dict[str, str],
         assigned_vars: set[str],
     ) -> Hint | None:
         for stmt in seq:
             if isinstance(stmt, ast.If):
-                hit = _check_non_loop_expr(stmt.test, pc, const_init_bits, const_init_vals, assigned_vars)
+                hit = _check_non_loop_expr(
+                    stmt.test, pc, const_init_bits, const_init_vals, cur_types, assigned_vars
+                )
                 if hit is not None:
                     return hit
+                _invalidate_walrus(
+                    stmt.test, const_init_bits, const_init_vals, cur_types, assigned_vars
+                )
+                cur_env = _mem_state_for_types(cur_types, assigned_vars).env
                 unsup_b = len(ctx.unsupported)
-                tsv = encode_expr(stmt.test, state.env, ctx, pc, record_checks=False)
+                tsv = encode_expr(stmt.test, cur_env, ctx, pc, record_checks=False)
                 ok = tsv is not None and len(ctx.unsupported) == unsup_b
                 del ctx.unsupported[unsup_b:]
                 cb = truthy_bool(tsv) if (ok and tsv is not None) else None
@@ -5532,53 +5658,68 @@ def _find_unbounded_bigint_growth(
                     f_bits = dict(const_init_bits)
                     t_vals = dict(const_init_vals)
                     f_vals = dict(const_init_vals)
+                    t_types = dict(cur_types)
+                    f_types = dict(cur_types)
                     t_asgn = set(assigned_vars)
                     f_asgn = set(assigned_vars)
                     if t_sat:
-                        hit = _walk_stmts(stmt.body, t_pc, t_bits, t_vals, t_asgn)
+                        hit = _walk_stmts(stmt.body, t_pc, t_bits, t_vals, t_types, t_asgn)
                         if hit is not None:
                             return hit
                     if f_sat:
-                        hit = _walk_stmts(stmt.orelse, f_pc, f_bits, f_vals, f_asgn)
+                        hit = _walk_stmts(stmt.orelse, f_pc, f_bits, f_vals, f_types, f_asgn)
                         if hit is not None:
                             return hit
                     if t_sat and f_sat:
                         _merge_bits(const_init_bits, t_bits, f_bits)
                         _merge_bits(const_init_vals, t_vals, f_vals)
+                        _merge_types(cur_types, t_types, f_types)
                         assigned_vars |= t_asgn | f_asgn
                     elif t_sat:
                         const_init_bits.clear()
                         const_init_bits.update(t_bits)
                         const_init_vals.clear()
                         const_init_vals.update(t_vals)
+                        cur_types.clear()
+                        cur_types.update(t_types)
                         assigned_vars |= t_asgn
                     elif f_sat:
                         const_init_bits.clear()
                         const_init_bits.update(f_bits)
                         const_init_vals.clear()
                         const_init_vals.update(f_vals)
+                        cur_types.clear()
+                        cur_types.update(f_types)
                         assigned_vars |= f_asgn
                 else:
                     t_bits = dict(const_init_bits)
                     f_bits = dict(const_init_bits)
                     t_vals = dict(const_init_vals)
                     f_vals = dict(const_init_vals)
+                    t_types = dict(cur_types)
+                    f_types = dict(cur_types)
                     t_asgn = set(assigned_vars)
                     f_asgn = set(assigned_vars)
-                    hit = _walk_stmts(stmt.body, pc, t_bits, t_vals, t_asgn) or _walk_stmts(
-                        stmt.orelse, pc, f_bits, f_vals, f_asgn
+                    hit = _walk_stmts(stmt.body, pc, t_bits, t_vals, t_types, t_asgn) or _walk_stmts(
+                        stmt.orelse, pc, f_bits, f_vals, f_types, f_asgn
                     )
                     if hit is not None:
                         return hit
                     _merge_bits(const_init_bits, t_bits, f_bits)
                     _merge_bits(const_init_vals, t_vals, f_vals)
+                    _merge_types(cur_types, t_types, f_types)
                     assigned_vars |= t_asgn | f_asgn
             elif isinstance(stmt, (ast.While, ast.For, ast.AsyncFor)):
                 hdr_expr = stmt.test if isinstance(stmt, ast.While) else stmt.iter
-                hit = _check_non_loop_expr(hdr_expr, pc, const_init_bits, const_init_vals, assigned_vars)
+                hit = _check_non_loop_expr(
+                    hdr_expr, pc, const_init_bits, const_init_vals, cur_types, assigned_vars
+                )
                 if hit is not None:
                     return hit
-                hit, pre_last_bits, post_loop_bits = _check_loop_cycle(stmt, const_init_bits)
+                loop_types, loop_asgn = _compute_loop_types(stmt, cur_types, assigned_vars)
+                hit, pre_last_bits, post_loop_bits = _check_loop_cycle(
+                    stmt, const_init_bits, loop_types, loop_asgn
+                )
                 if hit is not None:
                     return hit
                 assigned = _collected_assigned_names([stmt])
@@ -5592,108 +5733,154 @@ def _find_unbounded_bigint_growth(
                 else_bits = dict(const_init_bits)
                 body_vals = dict(const_init_vals)
                 else_vals = dict(const_init_vals)
-                hit = _walk_stmts(stmt.body, pc, body_bits, body_vals, set(inner_asgn)) or _walk_stmts(
-                    stmt.orelse, pc, else_bits, else_vals, set(inner_asgn)
+                hit = _walk_stmts(
+                    stmt.body, pc, body_bits, body_vals, dict(loop_types), set(inner_asgn)
+                ) or _walk_stmts(
+                    stmt.orelse, pc, else_bits, else_vals, dict(loop_types), set(inner_asgn)
                 )
                 if hit is not None:
                     return hit
                 for nm in assigned:
                     const_init_bits[nm] = post_loop_bits.get(nm)
                     const_init_vals[nm] = None
+                    cur_types.pop(nm, None)
                 assigned_vars |= assigned
             elif isinstance(stmt, (ast.With, ast.AsyncWith)):
                 for item in stmt.items:
                     hit = _check_non_loop_expr(
-                        item.context_expr, pc, const_init_bits, const_init_vals, assigned_vars
+                        item.context_expr,
+                        pc,
+                        const_init_bits,
+                        const_init_vals,
+                        cur_types,
+                        assigned_vars,
                     )
                     if hit is not None:
                         return hit
+                    _invalidate_walrus(
+                        item.context_expr, const_init_bits, const_init_vals, cur_types, assigned_vars
+                    )
                     if item.optional_vars is not None:
                         for nm, _ in collect_target_names(item.optional_vars):
                             const_init_bits[nm] = None
                             const_init_vals[nm] = None
+                            cur_types.pop(nm, None)
                             assigned_vars.add(nm)
-                hit = _walk_stmts(stmt.body, pc, const_init_bits, const_init_vals, assigned_vars)
+                hit = _walk_stmts(
+                    stmt.body, pc, const_init_bits, const_init_vals, cur_types, assigned_vars
+                )
                 if hit is not None:
                     return hit
             elif isinstance(stmt, (ast.Try, ast.TryStar)):
                 assigned = _collected_assigned_names([stmt])
                 body_bits = dict(const_init_bits)
                 body_vals = dict(const_init_vals)
+                body_types = dict(cur_types)
                 body_asgn = set(assigned_vars)
-                hit = _walk_stmts(stmt.body, pc, body_bits, body_vals, body_asgn)
+                hit = _walk_stmts(stmt.body, pc, body_bits, body_vals, body_types, body_asgn)
                 if hit is not None:
                     return hit
                 for h in stmt.handlers:
                     h_bits = dict(const_init_bits)
                     h_vals = dict(const_init_vals)
+                    h_types = {k: v for k, v in cur_types.items() if k not in assigned}
                     h_asgn = set(assigned_vars) | assigned
                     if h.name:
                         h_bits[h.name] = None
                         h_vals[h.name] = None
+                        h_types.pop(h.name, None)
                         h_asgn.add(h.name)
-                    hit = _walk_stmts(h.body, pc, h_bits, h_vals, h_asgn)
+                    hit = _walk_stmts(h.body, pc, h_bits, h_vals, h_types, h_asgn)
                     if hit is not None:
                         return hit
                 fin_bits = {**const_init_bits, **dict.fromkeys(assigned, None)}
                 fin_vals = {**const_init_vals, **dict.fromkeys(assigned, None)}
+                fin_types = {k: v for k, v in cur_types.items() if k not in assigned}
                 hit = _walk_stmts(
-                    stmt.orelse, pc, dict(body_bits), dict(body_vals), set(body_asgn)
+                    stmt.orelse,
+                    pc,
+                    dict(body_bits),
+                    dict(body_vals),
+                    dict(body_types),
+                    set(body_asgn),
                 ) or _walk_stmts(
-                    stmt.finalbody, pc, fin_bits, fin_vals, assigned_vars | assigned
+                    stmt.finalbody, pc, fin_bits, fin_vals, fin_types, assigned_vars | assigned
                 )
                 if hit is not None:
                     return hit
                 for nm in assigned:
                     const_init_bits[nm] = None
                     const_init_vals[nm] = None
+                    cur_types.pop(nm, None)
                 assigned_vars |= assigned
             elif isinstance(stmt, ast.Match):
-                hit = _check_non_loop_expr(stmt.subject, pc, const_init_bits, const_init_vals, assigned_vars)
+                hit = _check_non_loop_expr(
+                    stmt.subject, pc, const_init_bits, const_init_vals, cur_types, assigned_vars
+                )
                 if hit is not None:
                     return hit
+                _invalidate_walrus(
+                    stmt.subject, const_init_bits, const_init_vals, cur_types, assigned_vars
+                )
                 assigned = _collected_assigned_names([stmt])
                 for case in stmt.cases:
-                    if case.guard is not None:
-                        hit = _check_non_loop_expr(
-                            case.guard, pc, const_init_bits, const_init_vals, assigned_vars
-                        )
-                        if hit is not None:
-                            return hit
                     c_bits = dict(const_init_bits)
                     c_vals = dict(const_init_vals)
+                    c_types = dict(cur_types)
                     c_asgn = set(assigned_vars)
                     for nm, _ in collect_pattern_names(case.pattern):
                         c_bits[nm] = None
                         c_vals[nm] = None
+                        c_types.pop(nm, None)
                         c_asgn.add(nm)
-                    hit = _walk_stmts(case.body, pc, c_bits, c_vals, c_asgn)
+                    if case.guard is not None:
+                        hit = _check_non_loop_expr(
+                            case.guard, pc, c_bits, c_vals, c_types, c_asgn
+                        )
+                        if hit is not None:
+                            return hit
+                        _invalidate_walrus(case.guard, c_bits, c_vals, c_types, c_asgn)
+                    hit = _walk_stmts(case.body, pc, c_bits, c_vals, c_types, c_asgn)
                     if hit is not None:
                         return hit
                 for nm in assigned:
                     const_init_bits[nm] = None
                     const_init_vals[nm] = None
+                    cur_types.pop(nm, None)
                 assigned_vars |= assigned
             elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 continue
             elif isinstance(stmt, (ast.Return, ast.Raise)):
                 for ch in ast.iter_child_nodes(stmt):
-                    hit = _check_non_loop_expr(ch, pc, const_init_bits, const_init_vals, assigned_vars)
+                    hit = _check_non_loop_expr(
+                        ch, pc, const_init_bits, const_init_vals, cur_types, assigned_vars
+                    )
                     if hit is not None:
                         return hit
                 return None
             elif isinstance(stmt, ast.Assign):
-                hit = _check_non_loop_expr(stmt.value, pc, const_init_bits, const_init_vals, assigned_vars)
+                hit = _check_non_loop_expr(
+                    stmt.value, pc, const_init_bits, const_init_vals, cur_types, assigned_vars
+                )
                 if hit is not None:
                     return hit
+                _invalidate_walrus(
+                    stmt.value, const_init_bits, const_init_vals, cur_types, assigned_vars
+                )
                 snap_bits = dict(const_init_bits)
                 snap_vals = dict(const_init_vals)
+                snap_state = _mem_state_for_types(cur_types, assigned_vars)
                 for tgt in stmt.targets:
                     if isinstance(tgt, ast.Name):
                         const_init_bits[tgt.id] = _const_expr_bits(
                             stmt.value, snap_bits, const_init_vals=snap_vals
                         )
                         const_init_vals[tgt.id] = _const_expr_val(stmt.value, snap_vals)
+                        vk = _infer_kind(stmt.value, snap_state, mod, fn_sid)
+                        if vk is not None:
+                            cur_types[tgt.id] = vk
+                        else:
+                            cur_types.pop(tgt.id, None)
                         assigned_vars.add(tgt.id)
                     elif (
                         isinstance(tgt, (ast.Tuple, ast.List))
@@ -5706,72 +5893,116 @@ def _find_unbounded_bigint_growth(
                                     ve, snap_bits, const_init_vals=snap_vals
                                 )
                                 const_init_vals[te.id] = _const_expr_val(ve, snap_vals)
+                                vk = _infer_kind(ve, snap_state, mod, fn_sid)
+                                if vk is not None:
+                                    cur_types[te.id] = vk
+                                else:
+                                    cur_types.pop(te.id, None)
                                 assigned_vars.add(te.id)
                             else:
                                 for nm, _ in collect_target_names(te):
                                     const_init_bits[nm] = None
                                     const_init_vals[nm] = None
+                                    cur_types.pop(nm, None)
                                     assigned_vars.add(nm)
                     else:
                         for nm, _ in collect_target_names(tgt):
                             const_init_bits[nm] = None
                             const_init_vals[nm] = None
+                            cur_types.pop(nm, None)
                             assigned_vars.add(nm)
             elif isinstance(stmt, ast.AnnAssign):
                 if stmt.value is not None:
                     hit = _check_non_loop_expr(
-                        stmt.value, pc, const_init_bits, const_init_vals, assigned_vars
+                        stmt.value, pc, const_init_bits, const_init_vals, cur_types, assigned_vars
                     )
                     if hit is not None:
                         return hit
+                    _invalidate_walrus(
+                        stmt.value, const_init_bits, const_init_vals, cur_types, assigned_vars
+                    )
                     if isinstance(stmt.target, ast.Name):
                         const_init_bits[stmt.target.id] = _const_expr_bits(
                             stmt.value, const_init_bits, const_init_vals=const_init_vals
                         )
                         const_init_vals[stmt.target.id] = _const_expr_val(stmt.value, const_init_vals)
+                        vk = _infer_kind(
+                            stmt.value,
+                            _mem_state_for_types(cur_types, assigned_vars),
+                            mod,
+                            fn_sid,
+                        )
+                        if vk is not None:
+                            cur_types[stmt.target.id] = vk
+                        else:
+                            cur_types.pop(stmt.target.id, None)
                         assigned_vars.add(stmt.target.id)
                     else:
                         for nm, _ in collect_target_names(stmt.target):
                             const_init_bits[nm] = None
                             const_init_vals[nm] = None
+                            cur_types.pop(nm, None)
                             assigned_vars.add(nm)
             elif isinstance(stmt, ast.AugAssign):
                 synth = ast.BinOp(left=stmt.target, op=stmt.op, right=stmt.value)
                 ast.copy_location(synth, stmt)
-                hit = _check_non_loop_expr(synth, pc, const_init_bits, const_init_vals, assigned_vars)
+                hit = _check_non_loop_expr(
+                    synth, pc, const_init_bits, const_init_vals, cur_types, assigned_vars
+                )
                 if hit is not None:
                     return hit
-                if isinstance(stmt.target, ast.Name) and isinstance(stmt.op, ast.LShift):
-                    prev_b = const_init_bits.get(stmt.target.id)
-                    sc = _const_expr_val(stmt.value, const_init_vals)
-                    if prev_b is not None and sc is not None and sc >= 0 and prev_b + sc <= 60:
-                        const_init_bits[stmt.target.id] = prev_b + sc
-                        const_init_vals[stmt.target.id] = None
-                        assigned_vars.add(stmt.target.id)
-                        continue
-                for nm, _ in collect_target_names(stmt.target):
-                    const_init_bits[nm] = None
-                    const_init_vals[nm] = None
-                    assigned_vars.add(nm)
+                _invalidate_walrus(
+                    stmt.value, const_init_bits, const_init_vals, cur_types, assigned_vars
+                )
+                if isinstance(stmt.target, ast.Name):
+                    new_k = _infer_kind(
+                        synth, _mem_state_for_types(cur_types, assigned_vars), mod, fn_sid
+                    )
+                    if isinstance(stmt.op, ast.LShift):
+                        prev_b = const_init_bits.get(stmt.target.id)
+                        sc = _const_expr_val(stmt.value, const_init_vals)
+                        if prev_b is not None and sc is not None and sc >= 0 and prev_b + sc <= 60:
+                            const_init_bits[stmt.target.id] = prev_b + sc
+                            const_init_vals[stmt.target.id] = None
+                            if new_k is not None:
+                                cur_types[stmt.target.id] = new_k
+                            else:
+                                cur_types.pop(stmt.target.id, None)
+                            assigned_vars.add(stmt.target.id)
+                            continue
+                    const_init_bits[stmt.target.id] = None
+                    const_init_vals[stmt.target.id] = None
+                    if new_k is not None:
+                        cur_types[stmt.target.id] = new_k
+                    else:
+                        cur_types.pop(stmt.target.id, None)
+                    assigned_vars.add(stmt.target.id)
+                else:
+                    for nm, _ in collect_target_names(stmt.target):
+                        const_init_bits[nm] = None
+                        const_init_vals[nm] = None
+                        cur_types.pop(nm, None)
+                        assigned_vars.add(nm)
             elif isinstance(stmt, ast.Delete):
                 for tgt in stmt.targets:
                     for nm, _ in collect_target_names(tgt):
                         const_init_bits[nm] = None
                         const_init_vals[nm] = None
+                        cur_types.pop(nm, None)
                         assigned_vars.add(nm)
             else:
                 for ch in ast.iter_child_nodes(stmt):
-                    hit = _check_non_loop_expr(ch, pc, const_init_bits, const_init_vals, assigned_vars)
+                    hit = _check_non_loop_expr(
+                        ch, pc, const_init_bits, const_init_vals, cur_types, assigned_vars
+                    )
                     if hit is not None:
                         return hit
-                for sub in ast.walk(stmt):
-                    if isinstance(sub, ast.NamedExpr):
-                        const_init_bits[sub.target.id] = None
-                        const_init_vals[sub.target.id] = None
-                        assigned_vars.add(sub.target.id)
+                _invalidate_walrus(
+                    stmt, const_init_bits, const_init_vals, cur_types, assigned_vars
+                )
         return None
 
-    return _walk_stmts(stmts, path_cond, {}, {}, set())
+    return _walk_stmts(stmts, path_cond, {}, {}, dict(init_types), set())
 
 
 def _const_expr_val(

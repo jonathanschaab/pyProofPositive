@@ -399,9 +399,8 @@ def _lookup_or_lower_cfg(
 def _bind_lambda_env(
     lam: ast.Lambda,
     inputs: Mapping[str, Any],
-    fn: ParsedFunction,
 ) -> dict[str, Any]:
-    """Bind ``@requires`` lambda parameters respecting positional-only and keyword-only rules."""
+    """Bind ``@requires`` lambda parameters by exact name, respecting defaults."""
     copied = {k: copy.deepcopy(v) for k, v in inputs.items()}
     largs = lam.args
     if largs.vararg is not None or largs.kwarg is not None:
@@ -413,7 +412,6 @@ def _bind_lambda_env(
     if not all_params:
         return copied
 
-    fn_ordered = [a.arg for a in _explicit_non_receiver_args(fn)]
     pos_defaults_start = len(pos_params) - len(largs.defaults)
     env: dict[str, Any] = {}
 
@@ -425,8 +423,6 @@ def _bind_lambda_env(
     for idx, arg in enumerate(pos_params):
         if arg.arg in copied:
             env[arg.arg] = copied[arg.arg]
-        elif idx < len(fn_ordered) and fn_ordered[idx] in copied:
-            env[arg.arg] = copied[fn_ordered[idx]]
         elif idx >= pos_defaults_start:
             dnode = largs.defaults[idx - pos_defaults_start]
             lit = _eval_immutable_const_literal(dnode)
@@ -606,7 +602,7 @@ def eval_predicate_safe(
         root_scc=frozenset(),
         while_cache={},
     )
-    env = _bind_lambda_env(lam, inputs, fn)
+    env = _bind_lambda_env(lam, inputs)
     runner._load_flat_env(env)
     lam_sid = id(lam) if id(lam) in mod.scope.scopes else id(fn.node)
     try:
@@ -630,7 +626,7 @@ def eval_predicate_exec(
 
     Returns ``None`` if the predicate raises a runtime Python exception.
     """
-    env = _bind_lambda_env(lam, inputs, fn)
+    env = _bind_lambda_env(lam, inputs)
     expr_mod = ast.Expression(body=copy.deepcopy(lam.body))
     ast.fix_missing_locations(expr_mod)
     code = compile(expr_mod, fn.filename, "eval")

@@ -1149,9 +1149,14 @@ def _stmts_may_raise_at_runtime(
                     if not compat:
                         return True
                 elif isinstance(op, (ast.In, ast.NotIn)):
+                    byte_lhs_ok = isinstance(lt, (BoolType, BytesType)) or (
+                        isinstance(lt, IntType)
+                        and type(lval := eval_numeric_literal(left_expr)) is int
+                        and 0 <= lval <= 255
+                    )
                     compat = (
                         (isinstance(rt, StrType) and isinstance(lt, StrType))
-                        or (isinstance(rt, BytesType) and isinstance(lt, (IntType, BoolType, BytesType)))
+                        or (isinstance(rt, BytesType) and byte_lhs_ok)
                         or isinstance(rt, (ListType, TupleType, EmptyListType))
                         or (
                             isinstance(rt, (SetType, FrozenSetType, DictType, EmptyDictType))

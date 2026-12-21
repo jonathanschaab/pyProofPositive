@@ -2158,11 +2158,13 @@ def _encode_special_builtin(
                     ctx, path_cond, loc, "TypeError: dict() expected at most 1 argument", branch_path, env
                 )
             return None
+        before = len(ctx.obligations)
         dsv = encode_expr(
             node.args[0], env, ctx, path_cond, branch_path=branch_path, record_checks=record_checks, inline_fn_cb=inline_fn_cb
         )
         if dsv is None:
             return None
+        cur_path = gate_path_after_obligations(path_cond, ctx.obligations[before:])
         dtyp = flatten_optional_type(dsv.typ)
         if isinstance(dtyp, EmptyDictType):
             return SymVal(
@@ -2180,6 +2182,22 @@ def _encode_special_builtin(
                 length=dsv.length,
                 alias_origins=ctx.fresh_alloc_origin("copy"),
             )
+        if isinstance(dtyp, (NoneType, IntType, FloatType, BoolType)):
+            if record_checks:
+                _record_type_error(
+                    ctx,
+                    cur_path,
+                    loc,
+                    f"TypeError: object is not iterable in `{ast.unparse(node)}`",
+                    branch_path,
+                    env,
+                    reason_code=(
+                        ReasonCode.NONE_DEREFERENCE
+                        if isinstance(dtyp, NoneType)
+                        else ReasonCode.UNHANDLED_RAISE
+                    ),
+                )
+            return None
         ctx.add_unsupported(
             ReasonCode.UNSUPPORTED_CONSTRUCT,
             f"`dict(...)` conversion on `{ast.unparse(node.args[0])}` is outside SMT encoding.",

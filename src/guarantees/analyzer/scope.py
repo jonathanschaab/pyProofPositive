@@ -23,6 +23,9 @@ from guarantees.specs import GuaranteeKind
 
 GUARANTEE_DECORATOR_NAMES: frozenset[str] = frozenset(k.value for k in GuaranteeKind)
 _AMBIGUOUS_TYPE = "<ambiguous>"
+_BUILTIN_CTOR_TYPES: frozenset[str] = frozenset(
+    {"list", "dict", "set", "frozenset", "tuple", "str", "bytes", "int", "float", "bool"}
+)
 _TYPE_ALIAS_NODE: type[ast.AST] | None = getattr(ast, "TypeAlias", None)
 
 SHADOWABLE_BUILTINS: frozenset[str] = (
@@ -973,6 +976,7 @@ class _ScopeBuilder:
         self.reentrant_self_attrs: dict[str, set[str]] = {}
         self._non_reentrant_self_attrs: dict[str, set[str]] = {}
         self._attr_mutation_candidates: list[tuple[tuple[str, ...], str, int, SourceLocation]] = []
+        self._builtin_ctor_deps: dict[tuple[int, str], set[str]] = {}
 
     def _record_attr_mutations(self, target: ast.AST, scope: _MutableScope) -> None:
         if isinstance(target, ast.Attribute):
@@ -1102,9 +1106,31 @@ class _ScopeBuilder:
     ) -> None:
         bare = isinstance(target, ast.Name)
         inferred = ann_type
+        ctor_deps: frozenset[str] = frozenset()
         if bare and inferred is None and value_node is not None:
-            inferred = _infer_literal_or_ctor_type(value_node, scope)
+            inferred = _infer_literal_or_ctor_type(value_node, scope, self.scopes)
+            if inferred is not None:
+                if (
+                    isinstance(value_node, ast.Call)
+                    and isinstance(value_node.func, ast.Name)
+                    and value_node.func.id == inferred
+                ):
+                    ctor_deps = frozenset({inferred})
+                elif isinstance(value_node, ast.Name):
+                    prev_deps = self._builtin_ctor_deps.get((scope.node_id, value_node.id))
+                    if prev_deps:
+                        ctor_deps = frozenset(prev_deps)
+                elif (
+                    isinstance(value_node, ast.Subscript)
+                    and isinstance(value_node.slice, ast.Slice)
+                    and isinstance(value_node.value, ast.Name)
+                ):
+                    prev_deps = self._builtin_ctor_deps.get((scope.node_id, value_node.value.id))
+                    if prev_deps:
+                        ctor_deps = frozenset(prev_deps)
         for name, node in collect_target_names(target):
+            if bare and ctor_deps:
+                self._builtin_ctor_deps.setdefault((scope.node_id, name), set()).update(ctor_deps)
             self._bind_name(
                 name,
                 kind,
@@ -1495,6 +1521,12 @@ class _ScopeBuilder:
         return cand if cand in self.class_scope_ids else None
 
     def finalize(self, tree: ast.Module) -> ModuleScope:
+        for (sid, var_name), ctor_names in self._builtin_ctor_deps.items():
+            sc = self.scopes[sid]
+            if var_name in sc.var_types and any(
+                _is_builtin_shadowed_in_scopes(cname, sc, self.scopes) for cname in ctor_names
+            ):
+                sc.var_types[var_name] = _AMBIGUOUS_TYPE
         frozen = MappingProxyType({sid: sc.freeze() for sid, sc in self.scopes.items()})
         immut = frozenset(
             name
@@ -1583,7 +1615,31 @@ def _annotation_elem_base_str(node: ast.AST | None) -> str | None:
     return None
 
 
-def _infer_literal_or_ctor_type(node: ast.AST, scope: _MutableScope | None = None) -> str | None:
+def _is_builtin_shadowed_in_scopes(
+    name: str,
+    scope: _MutableScope,
+    scopes: Mapping[int, _MutableScope],
+) -> bool:
+    if name not in SHADOWABLE_BUILTINS:
+        return False
+    cur: _MutableScope | None = scope
+    while cur is not None:
+        if cur.scope_type == "class" and cur.node_id != scope.node_id:
+            cur = scopes[cur.parent_id] if cur.parent_id is not None else None
+            continue
+        for rec in cur.bindings.get(name, ()):
+            if rec.kind is BindingKind.IMPORT_FROM and rec.import_target == f"builtins.{name}":
+                continue
+            return True
+        cur = scopes[cur.parent_id] if cur.parent_id is not None else None
+    return False
+
+
+def _infer_literal_or_ctor_type(
+    node: ast.AST,
+    scope: _MutableScope,
+    scopes: Mapping[int, _MutableScope],
+) -> str | None:
     if isinstance(node, (ast.List, ast.ListComp)):
         return "list"
     if isinstance(node, (ast.Dict, ast.DictComp)):
@@ -1592,12 +1648,12 @@ def _infer_literal_or_ctor_type(node: ast.AST, scope: _MutableScope | None = Non
         return "set"
     if isinstance(node, ast.Tuple):
         return "tuple"
-    if isinstance(node, ast.Name) and scope is not None:
+    if isinstance(node, ast.Name):
         vt = scope.var_types.get(node.id)
         if vt == _AMBIGUOUS_TYPE:
             return None
         return vt or scope.param_types.get(node.id)
-    if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) and scope is not None:
+    if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name):
         if isinstance(node.slice, ast.Slice):
             vt = scope.var_types.get(node.value.id)
             return None if vt == _AMBIGUOUS_TYPE else (vt or scope.param_types.get(node.value.id))
@@ -1614,7 +1670,8 @@ def _infer_literal_or_ctor_type(node: ast.AST, scope: _MutableScope | None = Non
         if isinstance(node.value, bytes):
             return "bytes"
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-        if node.func.id in ("list", "dict", "set", "frozenset", "tuple", "str", "bytes", "int", "float", "bool"):
-            if scope is None or node.func.id not in scope.bindings:
-                return node.func.id
+        if node.func.id in _BUILTIN_CTOR_TYPES and not _is_builtin_shadowed_in_scopes(
+            node.func.id, scope, scopes
+        ):
+            return node.func.id
     return None
