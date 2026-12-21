@@ -113,6 +113,7 @@ class _ShapePathState:
     bound_locals: frozenset[str]
     const_ints: dict[str, int]
     int_like_vars: frozenset[str] = frozenset()
+    const_bools: dict[str, bool] = field(default_factory=dict)
 
 
 @dataclass
@@ -725,7 +726,7 @@ def _analyze_shapes(
                 param_shapes[pkey] = tup
         elif isinstance(pt, (IntType, FloatType, BoolType)):
             env[pkey] = ()  # Scalar broadcasts with any shape
-            if isinstance(pt, (IntType, BoolType)):
+            if isinstance(pt, IntType):
                 init_int_like.add(pkey)
 
     # Encode @requires predicates ONLY when every referenced identifier is a known
@@ -770,13 +771,15 @@ def _state_signature(
     tuple[tuple[str, tuple[str, ...]], ...],
     tuple[tuple[str, int], ...],
     tuple[str, ...],
+    tuple[tuple[str, bool], ...],
 ]:
     env_sig = tuple(
         (k, tuple(str(d) for d in v)) for k, v in sorted(st.env.items())
     )
     ci_sig = tuple(sorted(st.const_ints.items()))
     il_sig = tuple(sorted(st.int_like_vars))
-    return (bb_id, env_sig, ci_sig, il_sig)
+    cb_sig = tuple(sorted(st.const_bools.items()))
+    return (bb_id, env_sig, ci_sig, il_sig, cb_sig)
 
 
 def _is_builtin_range_call(expr: ast.expr, ctx: _ShapeContext) -> bool:
@@ -838,17 +841,18 @@ def _walk_shape_cfg(
         cur_env = dict(st.env)
         bound = set(st.bound_locals)
         consts = dict(st.const_ints)
+        const_bools = dict(st.const_bools)
         int_like = set(st.int_like_vars)
-        cur_st = _ShapePathState(cur_env, frozenset(bound), consts, frozenset(int_like))
+        cur_st = _ShapePathState(cur_env, frozenset(bound), consts, frozenset(int_like), const_bools)
 
         for ins in bb.instrs:
             if isinstance(ins, PhiInstr):
                 tname = ins.target.name
                 if len(cur_env.get(tname, ())) > 0 or not isinstance(
-                    ins.target.typ, (IntType, BoolType)
+                    ins.target.typ, IntType
                 ):
                     int_like.discard(tname)
-                cur_st = _ShapePathState(cur_env, frozenset(bound), consts, frozenset(int_like))
+                cur_st = _ShapePathState(cur_env, frozenset(bound), consts, frozenset(int_like), const_bools)
                 continue
 
             if isinstance(ins, (GhostTick, GhostAlloc, GhostTaint, TryPopInstr, ExceptMatchInstr)):
@@ -997,42 +1001,50 @@ def _walk_shape_cfg(
                 tname = ins.target.name
                 bound.add(tname)
                 cval = _eval_const_int(ins.expr, consts)
-                if cval is None and (
-                    isinstance(ins.expr, ast.Compare)
-                    or (isinstance(ins.expr, ast.UnaryOp) and isinstance(ins.expr.op, ast.Not))
-                ):
-                    bval = _eval_const_bool(ins.expr, consts)
-                    if bval is not None:
-                        cval = int(bval)
                 if cval is not None:
                     consts[tname] = cval
+                    const_bools.pop(tname, None)
                     int_like.add(tname)
                     cur_env[tname] = ()
                 else:
                     consts.pop(tname, None)
-                    shp = _eval_shape(ins.expr, cur_st, ctx)
-                    if shp is not None:
-                        cur_env[tname] = shp
-                    else:
-                        cur_env.pop(tname, None)
+                    bval: bool | None = None
                     if (
-                        (shp is not None and len(shp) > 0)
-                        or isinstance(ins.target.typ, (TensorType, FloatType))
+                        (isinstance(ins.expr, ast.Constant) and type(ins.expr.value) is bool)
+                        or (isinstance(ins.expr, ast.Name) and ins.expr.id in const_bools)
+                        or isinstance(ins.expr, ast.Compare)
+                        or (isinstance(ins.expr, ast.UnaryOp) and isinstance(ins.expr.op, ast.Not))
                     ):
+                        bval = _eval_const_bool(ins.expr, consts, const_bools)
+                    if bval is not None:
+                        const_bools[tname] = bval
                         int_like.discard(tname)
-                        consts.pop(tname, None)
-                    elif isinstance(ins.expr, ast.Name):
-                        if ins.expr.id in int_like:
+                        cur_env[tname] = ()
+                    else:
+                        const_bools.pop(tname, None)
+                        shp = _eval_shape(ins.expr, cur_st, ctx)
+                        if shp is not None:
+                            cur_env[tname] = shp
+                        else:
+                            cur_env.pop(tname, None)
+                        if (
+                            (shp is not None and len(shp) > 0)
+                            or isinstance(ins.target.typ, (TensorType, FloatType))
+                        ):
+                            int_like.discard(tname)
+                            consts.pop(tname, None)
+                        elif isinstance(ins.expr, ast.Name):
+                            if ins.expr.id in int_like:
+                                int_like.add(tname)
+                            else:
+                                int_like.discard(tname)
+                        elif isinstance(ins.target.typ, IntType) and (
+                            tname not in cur_env or cur_env[tname] == ()
+                        ):
                             int_like.add(tname)
                         else:
                             int_like.discard(tname)
-                    elif isinstance(ins.target.typ, (IntType, BoolType)) and (
-                        tname not in cur_env or cur_env[tname] == ()
-                    ):
-                        int_like.add(tname)
-                    else:
-                        int_like.discard(tname)
-                cur_st = _ShapePathState(cur_env, frozenset(bound), consts, frozenset(int_like))
+                cur_st = _ShapePathState(cur_env, frozenset(bound), consts, frozenset(int_like), const_bools)
                 continue
 
             if isinstance(ins, AugAssignInstr):
@@ -1060,8 +1072,9 @@ def _walk_shape_cfg(
                 ):
                     int_like.discard(tname)
                 consts.pop(tname, None)
+                const_bools.pop(tname, None)
                 bound.add(tname)
-                cur_st = _ShapePathState(cur_env, frozenset(bound), consts, frozenset(int_like))
+                cur_st = _ShapePathState(cur_env, frozenset(bound), consts, frozenset(int_like), const_bools)
                 l_shp = cur_env.get(tname)
                 r_shp = _eval_shape(ins.value, cur_st, ctx)
                 if l_shp is None:
@@ -1116,7 +1129,7 @@ def _walk_shape_cfg(
 
             if isinstance(ins, BranchInstr):
                 _check_cond_expr(ins.cond, cur_st, ctx)
-                cb = _eval_const_bool(ins.cond, consts)
+                cb = _eval_const_bool(ins.cond, consts, const_bools)
                 true_consts, false_consts = _refine_branch_consts(
                     ins.cond, consts, int_like_vars=int_like, tensor_env=cur_env
                 )
@@ -1125,7 +1138,11 @@ def _walk_shape_cfg(
                         (
                             ins.true_bb,
                             _ShapePathState(
-                                dict(cur_env), frozenset(bound), true_consts, frozenset(int_like)
+                                dict(cur_env),
+                                frozenset(bound),
+                                true_consts,
+                                frozenset(int_like),
+                                dict(const_bools),
                             ),
                         )
                     )
@@ -1134,7 +1151,11 @@ def _walk_shape_cfg(
                         (
                             ins.false_bb,
                             _ShapePathState(
-                                dict(cur_env), frozenset(bound), false_consts, frozenset(int_like)
+                                dict(cur_env),
+                                frozenset(bound),
+                                false_consts,
+                                frozenset(int_like),
+                                dict(const_bools),
                             ),
                         )
                     )
@@ -1145,7 +1166,11 @@ def _walk_shape_cfg(
                     (
                         ins.target_bb,
                         _ShapePathState(
-                            dict(cur_env), frozenset(bound), dict(consts), frozenset(int_like)
+                            dict(cur_env),
+                            frozenset(bound),
+                            dict(consts),
+                            frozenset(int_like),
+                            dict(const_bools),
                         ),
                     )
                 )
@@ -1164,8 +1189,8 @@ def _check_expr_for_side_shapes(
 
 
 def _eval_const_int(expr: ast.expr, const_ints: Mapping[str, int]) -> int | None:
-    if isinstance(expr, ast.Constant) and type(expr.value) in (int, bool):
-        return int(expr.value)
+    if isinstance(expr, ast.Constant) and type(expr.value) is int:
+        return expr.value
     if isinstance(expr, ast.Name):
         return const_ints.get(expr.id)
     if isinstance(expr, ast.UnaryOp):
@@ -1259,21 +1284,27 @@ def _refine_branch_consts(
     return (true_consts, false_consts)
 
 
-def _eval_const_bool(expr: ast.expr, const_ints: Mapping[str, int]) -> bool | None:
+def _eval_const_bool(
+    expr: ast.expr,
+    const_ints: Mapping[str, int],
+    const_bools: Mapping[str, bool] | None = None,
+) -> bool | None:
     if isinstance(expr, ast.Constant):
         return bool(expr.value)
     if isinstance(expr, ast.Name):
+        if const_bools and expr.id in const_bools:
+            return const_bools[expr.id]
         if expr.id in const_ints:
             return bool(const_ints[expr.id])
         return None
     if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.Not):
-        inner = _eval_const_bool(expr.operand, const_ints)
+        inner = _eval_const_bool(expr.operand, const_ints, const_bools)
         return None if inner is None else (not inner)
     if isinstance(expr, ast.BoolOp):
         if isinstance(expr.op, ast.And):
             saw_unknown = False
             for v in expr.values:
-                bv = _eval_const_bool(v, const_ints)
+                bv = _eval_const_bool(v, const_ints, const_bools)
                 if bv is False:
                     return False
                 if bv is None:
@@ -1282,7 +1313,7 @@ def _eval_const_bool(expr: ast.expr, const_ints: Mapping[str, int]) -> bool | No
         if isinstance(expr.op, ast.Or):
             saw_unknown = False
             for v in expr.values:
-                bv = _eval_const_bool(v, const_ints)
+                bv = _eval_const_bool(v, const_ints, const_bools)
                 if bv is True:
                     return True
                 if bv is None:

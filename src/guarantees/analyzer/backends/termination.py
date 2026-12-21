@@ -29,7 +29,7 @@ from guarantees.analyzer.backends.smt_expr import (
 )
 from guarantees.analyzer.backends.smt_single import _PathState, _SymRunner
 from guarantees.analyzer.callgraph import CallGraph, CallSite
-from guarantees.analyzer.cost_model import CALLBACK_KWARGS, DEFAULT_MEMORY_MODEL, MemoryModel
+from guarantees.analyzer.cost_model import DEFAULT_MEMORY_MODEL, MemoryModel, callback_kwargs_for
 from guarantees.analyzer.exceptions_hierarchy import BUILTIN_EXCEPTION_NAMES, normalize_exc_name
 from guarantees.analyzer.ir import (
     AssignInstr,
@@ -2447,11 +2447,10 @@ def _verify_non_scc_callees(
             continue
 
         # Check callback/hook kwargs (e.g. `key=fn`, `cls=CustomDecoder`) for unverified callables.
-        cb_names = CALLBACK_KWARGS.get(site.callee_key or "")
+        cb_names = callback_kwargs_for(site.callee_key)
         for kw in site.call_node.keywords:
             if (
-                cb_names is not None
-                and kw.arg in cb_names
+                kw.arg in cb_names
                 and not isinstance(kw.value, ast.Lambda)
                 and not (isinstance(kw.value, ast.Constant) and kw.value.value is None)
             ):

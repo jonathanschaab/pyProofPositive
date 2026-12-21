@@ -572,6 +572,8 @@ class ModuleScope:
             return False
         for i in range(1, len(parts)):
             parent_qual = ".".join(parts[:i])
+            if (parent_qual, parts[i]) in self.mutated_class_attr_locs:
+                return False
             parent_sid = self.class_scope_ids.get(parent_qual)
             if parent_sid is None:
                 return False

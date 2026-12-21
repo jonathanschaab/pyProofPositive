@@ -1461,6 +1461,64 @@ def _find_class_def(body: Sequence[ast.stmt], qual_name: str) -> ast.ClassDef | 
     return found
 
 
+def _iter_direct_ast_nodes(stmts: Sequence[ast.stmt]) -> Iterator[ast.AST]:
+    """Yield AST nodes executing directly in the enclosing lexical scope.
+
+    Stops before descending into nested ``FunctionDef``, ``AsyncFunctionDef``,
+    and ``ClassDef`` bodies while still yielding their header expressions
+    (decorators, defaults, bases, and class keywords).
+    """
+    stack: list[ast.AST] = list(stmts)
+    while stack:
+        node = stack.pop()
+        yield node
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            stack.extend(node.decorator_list)
+            stack.extend(node.args.defaults)
+            stack.extend(d for d in node.args.kw_defaults if d is not None)
+            continue
+        if isinstance(node, ast.ClassDef):
+            stack.extend(node.decorator_list)
+            stack.extend(node.bases)
+            stack.extend(kw.value for kw in node.keywords)
+            continue
+        stack.extend(ast.iter_child_nodes(node))
+
+
+def _is_self_attr_binop_update(
+    target: ast.Attribute,
+    value: ast.expr,
+    attr: str,
+    local_imm: frozenset[str],
+    *,
+    scope: ModuleScope | None,
+    scope_id: int | None,
+) -> bool:
+    """Return True for ``self.<attr> = self.<attr> <op> <imm>`` (or commuted operands)."""
+    if not (isinstance(target.value, ast.Name) and target.value.id == "self"):
+        return False
+    if not (isinstance(value, ast.BinOp) and isinstance(value.op, _IMMUTABLE_BINOPS)):
+        return False
+
+    def _is_self_attr(node: ast.expr) -> bool:
+        return (
+            isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and node.value.id == "self"
+            and node.attr == attr
+        )
+
+    if _is_self_attr(value.left) and _is_immutable_rebind_expr(
+        value.right, "", local_imm, scope=scope, scope_id=scope_id
+    ):
+        return True
+    if _is_self_attr(value.right) and _is_immutable_rebind_expr(
+        value.left, "", local_imm, scope=scope, scope_id=scope_id
+    ):
+        return True
+    return False
+
+
 def _is_class_attr_immutable(
     cls_pair: tuple[str, str],
     attr: str,
@@ -1480,7 +1538,117 @@ def _is_class_attr_immutable(
         else (cmod_scope.module_scope_id if cmod_scope is not None else None)
     )
     saw_evidence = False
-    for member in cls_node.body:
+
+    def _check_fn_attr_writes(
+        fn_node: ast.FunctionDef | ast.AsyncFunctionDef, *, fn_sid: int | None
+    ) -> bool:
+        nonlocal saw_evidence
+        local_imm = _collect_local_immutable_names(
+            fn_node, scope=cmod_scope, scope_id=fn_sid
+        )
+        vetted_attr_ids: set[int] = set()
+        for sub in _iter_direct_scope_stmts(fn_node.body):
+            if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                nested_sid = (
+                    id(sub)
+                    if cmod_scope is not None and id(sub) in cmod_scope.scopes
+                    else fn_sid
+                )
+                if not _check_fn_attr_writes(sub, fn_sid=nested_sid):
+                    return False
+                continue
+            if isinstance(sub, ast.ClassDef):
+                if any(
+                    isinstance(n, ast.Attribute)
+                    and n.attr == attr
+                    and isinstance(n.ctx, (ast.Store, ast.Del))
+                    for n in ast.walk(sub)
+                ):
+                    return False
+                continue
+            if isinstance(sub, ast.Assign):
+                if (
+                    len(sub.targets) == 1
+                    and isinstance(sub.targets[0], ast.Attribute)
+                    and sub.targets[0].attr == attr
+                ):
+                    t = sub.targets[0]
+                    if not _is_immutable_rebind_expr(
+                        sub.value, "", local_imm, scope=cmod_scope, scope_id=fn_sid
+                    ) and not _is_self_attr_binop_update(
+                        t,
+                        sub.value,
+                        attr,
+                        local_imm,
+                        scope=cmod_scope,
+                        scope_id=fn_sid,
+                    ):
+                        return False
+                    saw_evidence = True
+                    vetted_attr_ids.add(id(t))
+            elif (
+                isinstance(sub, ast.AnnAssign)
+                and isinstance(sub.target, ast.Attribute)
+                and sub.target.attr == attr
+            ):
+                if _is_known_immutable_type(ast.unparse(sub.annotation)):
+                    saw_evidence = True
+                elif sub.value is None:
+                    return False
+                if sub.value is not None:
+                    if not _is_immutable_rebind_expr(
+                        sub.value, "", local_imm, scope=cmod_scope, scope_id=fn_sid
+                    ):
+                        return False
+                    saw_evidence = True
+                vetted_attr_ids.add(id(sub.target))
+            elif (
+                isinstance(sub, ast.AugAssign)
+                and isinstance(sub.target, ast.Attribute)
+                and sub.target.attr == attr
+            ):
+                if not isinstance(sub.op, _IMMUTABLE_BINOPS) or not _is_immutable_rebind_expr(
+                    sub.value, "", local_imm, scope=cmod_scope, scope_id=fn_sid
+                ):
+                    return False
+                saw_evidence = True
+                vetted_attr_ids.add(id(sub.target))
+        for node in _iter_direct_ast_nodes(fn_node.body):
+            if (
+                isinstance(node, ast.Attribute)
+                and node.attr == attr
+                and isinstance(node.ctx, (ast.Store, ast.Del))
+                and id(node) not in vetted_attr_ids
+            ):
+                return False
+        return True
+
+    for member in _iter_direct_scope_stmts(cls_node.body):
+        if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if member.name == attr:
+                return False
+            m_sid = (
+                id(member)
+                if cmod_scope is not None and id(member) in cmod_scope.scopes
+                else cls_sid
+            )
+            if not _check_fn_attr_writes(member, fn_sid=m_sid):
+                return False
+            continue
+        if isinstance(member, ast.ClassDef):
+            if member.name == attr:
+                return False
+            if any(
+                isinstance(n, ast.Attribute)
+                and n.attr == attr
+                and isinstance(n.ctx, (ast.Store, ast.Del))
+                for n in ast.walk(member)
+            ):
+                return False
+            continue
+        for ne in _iter_direct_stmt_walrus(member):
+            if ne.target.id == attr:
+                return False
         if isinstance(member, ast.AnnAssign) and isinstance(member.target, ast.Name) and member.target.id == attr:
             if _is_known_immutable_type(ast.unparse(member.annotation)):
                 saw_evidence = True
@@ -1502,72 +1670,46 @@ def _is_class_attr_immutable(
                     saw_evidence = True
                 elif any(tname == attr for tname, _ in collect_target_names(t)):
                     return False
-        elif isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            m_sid = (
-                id(member)
-                if cmod_scope is not None and id(member) in cmod_scope.scopes
-                else cls_sid
-            )
-            local_imm = _collect_local_immutable_names(
-                member, scope=cmod_scope, scope_id=m_sid
-            )
-            for sub in ast.walk(member):
-                if isinstance(sub, ast.Assign):
-                    for t in sub.targets:
-                        if isinstance(t, ast.Attribute) and t.attr == attr:
-                            if not _is_immutable_rebind_expr(
-                                sub.value, "", local_imm, scope=cmod_scope, scope_id=m_sid
-                            ):
-                                # Allow `self.attr = self.attr + x` / `other.attr = other.attr + x`
-                                recv_id = t.value.id if isinstance(t.value, ast.Name) else None
-                                if not (
-                                    recv_id is not None
-                                    and isinstance(sub.value, ast.BinOp)
-                                    and isinstance(sub.value.op, _IMMUTABLE_BINOPS)
-                                    and (
-                                        (
-                                            isinstance(sub.value.left, ast.Attribute)
-                                            and sub.value.left.attr == attr
-                                            and _is_immutable_rebind_expr(
-                                                sub.value.right,
-                                                "",
-                                                local_imm,
-                                                scope=cmod_scope,
-                                                scope_id=m_sid,
-                                            )
-                                        )
-                                        or (
-                                            isinstance(sub.value.right, ast.Attribute)
-                                            and sub.value.right.attr == attr
-                                            and _is_immutable_rebind_expr(
-                                                sub.value.left,
-                                                "",
-                                                local_imm,
-                                                scope=cmod_scope,
-                                                scope_id=m_sid,
-                                            )
-                                        )
-                                    )
-                                ):
-                                    return False
-                            saw_evidence = True
-                elif isinstance(sub, ast.AnnAssign) and isinstance(sub.target, ast.Attribute) and sub.target.attr == attr:
-                    if _is_known_immutable_type(ast.unparse(sub.annotation)):
-                        saw_evidence = True
-                    elif sub.value is None:
-                        return False
-                    if sub.value is not None:
-                        if not _is_immutable_rebind_expr(
-                            sub.value, "", local_imm, scope=cmod_scope, scope_id=m_sid
-                        ):
-                            return False
-                        saw_evidence = True
-                elif isinstance(sub, ast.AugAssign) and isinstance(sub.target, ast.Attribute) and sub.target.attr == attr:
-                    if not isinstance(sub.op, _IMMUTABLE_BINOPS) or not _is_immutable_rebind_expr(
-                        sub.value, "", local_imm, scope=cmod_scope, scope_id=m_sid
-                    ):
-                        return False
-                    saw_evidence = True
+        elif isinstance(member, ast.AugAssign):
+            if any(tname == attr for tname, _ in collect_target_names(member.target)):
+                return False
+        elif isinstance(member, (ast.For, ast.AsyncFor)):
+            if any(tname == attr for tname, _ in collect_target_names(member.target)):
+                return False
+        elif isinstance(member, (ast.With, ast.AsyncWith)):
+            for item in member.items:
+                if item.optional_vars is not None and any(
+                    tname == attr for tname, _ in collect_target_names(item.optional_vars)
+                ):
+                    return False
+        elif isinstance(member, ast.Delete):
+            for t in member.targets:
+                if any(tname == attr for tname, _ in collect_target_names(t)):
+                    return False
+        elif isinstance(member, ast.Match):
+            for case in member.cases:
+                if any(pname == attr for pname, _ in collect_pattern_names(case.pattern)):
+                    return False
+        elif isinstance(member, ast.Try) or (
+            hasattr(ast, "TryStar") and isinstance(member, ast.TryStar)
+        ):
+            if any(h.name == attr for h in member.handlers):
+                return False
+        elif isinstance(member, (ast.Import, ast.ImportFrom)):
+            for alias in member.names:
+                bound = alias.asname or alias.name.split(".", 1)[0]
+                if bound == attr:
+                    return False
+        elif _TYPE_ALIAS_NODE is not None and isinstance(member, _TYPE_ALIAS_NODE):
+            if isinstance(member.name, ast.Name) and member.name.id == attr:
+                return False
+    for node in _iter_direct_ast_nodes(cls_node.body):
+        if (
+            isinstance(node, ast.Attribute)
+            and node.attr == attr
+            and isinstance(node.ctx, (ast.Store, ast.Del))
+        ):
+            return False
     if not saw_evidence:
         return False
     return _no_external_mutable_attr_writes(cls_node, cmod, attr, mutex_index)

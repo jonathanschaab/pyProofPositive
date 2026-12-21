@@ -333,9 +333,10 @@ def caller_after_impure_callee(xs: list[int]) -> int:
 """
     rep = analyze_source(src)
     masked = find_check(rep, "no_raise", function="caller_violates_requires_not_masked")
-    assert masked.outcome is Outcome.REFUTED
-    assert masked.proof_basis is ProofBasis.COUNTEREXAMPLE_SMT
+    assert masked.outcome is Outcome.INCONCLUSIVE
+    assert masked.proof_basis is ProofBasis.UNPROVEN_SUBSET
     assert masked.reason_code is ReasonCode.CALLEE_PRECONDITION_FAILED
+    assert masked.counterexample is None
 
     unguarded = find_check(rep, "ensures", function="caller_cannot_use_postcond_without_precond")
     assert unguarded.outcome is Outcome.INCONCLUSIVE

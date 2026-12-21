@@ -670,6 +670,12 @@ def _find_rebind_location(
                     return (True, cls_recs[1].location)
                 if bind_sc.scope_type == "module" and cls_name in scope.mutated_globals:
                     return (True, cls_recs[-1].location if cls_recs else None)
+                if (
+                    bind_sc.scope_type == "class"
+                    and bind_sc.qualname
+                    and (bind_sc.qualname, cls_name) in scope.mutated_class_attr_locs
+                ):
+                    return (True, scope.mutated_class_attr_locs[(bind_sc.qualname, cls_name)])
             cur_sid = bind_sid
         else:
             cur_sid = cur_sc.parent_id

@@ -2184,20 +2184,8 @@ def _stmts_alloc_impl(
                     return None
                 rem = stmts[stmt_idx + 1 :]
                 if t_res.must_term != e_res.must_term and rem:
-                    mv = collect_modified_vars(
-                        [stmt],
-                        alias_map=build_alias_map(cur.env, fn.node.body, include_syntactic=True),
-                        callee_mutates_arg=callee_mut,
-                    )
-                    cont_st = cur.copy()
                     surv_st = e_res.state if t_res.must_term else t_res.state
-                    _havoc_mem_state(
-                        cont_st,
-                        mv,
-                        preserved_types=_effective_types(surv_st),
-                        preserved_static_types=_effective_static_types(surv_st),
-                    )
-                    rem_res = _sub(rem, cont_st, eff_pc)
+                    rem_res = _sub(rem, surv_st.copy(), eff_pc)
                     if rem_res is None:
                         return None
                     if t_res.must_term:

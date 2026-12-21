@@ -197,6 +197,9 @@ _CALLEE_CONTRACT_DEPS: Mapping[GuaranteeKind, frozenset[GuaranteeKind]] = {
             GuaranteeKind.REQUIRES,
             GuaranteeKind.ENSURES,
             GuaranteeKind.RETURNS,
+            GuaranteeKind.NO_RAISE,
+            GuaranteeKind.PURE,
+            GuaranteeKind.READ_ONLY,
         }
     ),
     GuaranteeKind.MAX_MEMORY: frozenset(

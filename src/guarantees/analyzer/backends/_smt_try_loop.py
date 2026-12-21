@@ -554,6 +554,9 @@ def exec_try_ir(
     for ob in try_obs:
         if z3.is_false(ob.path_cond) or z3.is_false(ob.trigger_cond):
             continue
+        if not ob.aborts_normal_flow:
+            uncaught.append(ob)
+            continue
         matched_idx: int | None = None
         ambiguous = False
         for h_idx, h_ins in enumerate(handler_matches):

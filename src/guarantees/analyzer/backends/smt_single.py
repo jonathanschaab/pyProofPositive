@@ -1812,7 +1812,7 @@ def _check_no_raise_obligation(
         )
     if defer_inductive and ob.from_inductive_loop:
         return _ObligationVerdict(_ObligationVerdictKind.INDUCTIVE_DEFER)
-    if ob.is_may_raise:
+    if ob.is_may_raise or not ob.aborts_normal_flow:
         return _ObligationVerdict(_ObligationVerdictKind.MAY_RAISE)
     chosen_model: Any
     if may_raise_flags:
