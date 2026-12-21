@@ -1319,7 +1319,7 @@ def _eval_const_bool(
             for v in expr.values:
                 bv = _eval_const_bool(v, const_ints, const_bools)
                 if bv is False:
-                    return False
+                    return None if saw_unknown else False
                 if bv is None:
                     saw_unknown = True
             return None if saw_unknown else True
@@ -1328,7 +1328,7 @@ def _eval_const_bool(
             for v in expr.values:
                 bv = _eval_const_bool(v, const_ints, const_bools)
                 if bv is True:
-                    return True
+                    return None if saw_unknown else True
                 if bv is None:
                     saw_unknown = True
             return None if saw_unknown else False

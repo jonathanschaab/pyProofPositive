@@ -1448,15 +1448,14 @@ def _stmts_may_raise_at_runtime(
                             changed = True
                 if _walk_stmts(stmt.body, body_types, body_bound):
                     return True
-                orelse_types = dict(ltypes)
-                orelse_bound = set(bound)
+                orelse_types = {k: v for k, v in ltypes.items() if body_types.get(k) == v}
+                orelse_bound = set(bound) & body_bound
                 if _walk_stmts(stmt.orelse, orelse_types, orelse_bound):
                     return True
-                merged = {k: v for k, v in orelse_types.items() if body_types.get(k) == v}
                 ltypes.clear()
-                ltypes.update(merged)
+                ltypes.update(orelse_types)
                 bound.clear()
-                bound.update(body_bound & orelse_bound)
+                bound.update(orelse_bound)
                 continue
             return True
         return False

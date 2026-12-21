@@ -374,13 +374,64 @@ def _instance_lock_parts(lock_id: str) -> tuple[str, str, str] | None:
     return (cls_part, recv, attr)
 
 
-def _normalize_instance_lock_pair(src: str, dst: str) -> tuple[str, str]:
-    """Normalize same-class, same-receiver instance locks to ``'mod.Cls@<inst>.attr'``."""
-    sp = _instance_lock_parts(src)
-    dp = _instance_lock_parts(dst)
-    if sp is not None and dp is not None and sp[0] == dp[0] and sp[1] == dp[1]:
-        return (f"{sp[0]}@<inst>.{sp[2]}", f"{dp[0]}@<inst>.{dp[2]}")
-    return (src, dst)
+def _normalize_lock_for_graph(lock_id: str) -> str:
+    """Normalize an instance lock ``'mod.Cls@recv.attr'`` to ``'mod.Cls@<inst>.attr'``."""
+    parts = _instance_lock_parts(lock_id)
+    if parts is not None:
+        return f"{parts[0]}@<inst>.{parts[2]}"
+    return lock_id
+
+
+_INSTANCE_SELF_PRESERVING_DECORATORS: frozenset[str] = frozenset(
+    {
+        "builtins.property",
+        "functools.cached_property",
+        "typing.override",
+        "abc.abstractmethod",
+    }
+)
+
+
+def _decorators_preserve_instance_self(
+    fn_node: ast.FunctionDef | ast.AsyncFunctionDef,
+    scope: ModuleScope | None,
+    cls_sid: int | None,
+) -> bool:
+    """Return True only when every decorator preserves instance ``self`` binding."""
+    if not fn_node.decorator_list:
+        return True
+    if scope is None or cls_sid is None:
+        return False
+    for dec in fn_node.decorator_list:
+        target = dec.func if isinstance(dec, ast.Call) else dec
+        ref = scope.resolve_call(target, cls_sid)
+        if ref.is_shadowed_builtin or ref.canonical is None:
+            return False
+        if ref.canonical in _INSTANCE_SELF_PRESERVING_DECORATORS:
+            if ref.kind not in ("builtin", "import"):
+                return False
+            continue
+        if ref.kind == "import" and ref.canonical.startswith("guarantees."):
+            continue
+        return False
+    return True
+
+
+def _has_nested_nonlocal_self(fn_node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    """Return True if any nested function inside ``fn_node.body`` declares ``nonlocal self``."""
+    stack: list[ast.AST] = list(fn_node.body)
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            inner_stack: list[ast.AST] = list(cur.body)
+            while inner_stack:
+                in_node = inner_stack.pop()
+                if isinstance(in_node, ast.Nonlocal) and "self" in in_node.names:
+                    return True
+                inner_stack.extend(ast.iter_child_nodes(in_node))
+            continue
+        stack.extend(ast.iter_child_nodes(cur))
+    return False
 
 
 def _split_top_level_type_args(text: str) -> list[str] | None:
@@ -1980,16 +2031,32 @@ def _no_external_mutable_attr_writes(
                 )
                 for member in node.body:
                     if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                        is_staticmethod = any(
-                            isinstance(d, ast.Name) and d.id == "staticmethod"
-                            for d in member.decorator_list
+                        fn_sc = (
+                            oscope.scopes.get(id(member))
+                            if oscope is not None
+                            else None
+                        )
+                        self_recs = (
+                            fn_sc.bindings.get("self", ())
+                            if fn_sc is not None
+                            else ()
                         )
                         pos_args = (*member.args.posonlyargs, *member.args.args)
                         member_self_ok = (
                             cls_is_unrelated
-                            and not is_staticmethod
+                            and fn_sc is not None
+                            and not fn_sc.is_staticmethod
+                            and not fn_sc.is_classmethod
+                            and _decorators_preserve_instance_self(
+                                member, oscope, next_sid
+                            )
                             and bool(pos_args)
                             and pos_args[0].arg == "self"
+                            and bool(self_recs)
+                            and all(r.kind is BindingKind.PARAM for r in self_recs)
+                            and "self" not in fn_sc.globals_declared
+                            and "self" not in fn_sc.nonlocals_declared
+                            and not _has_nested_nonlocal_self(member)
                         )
                         m_sid = (
                             id(member)
@@ -2019,7 +2086,17 @@ def _no_external_mutable_attr_writes(
                     all_param_names.add(node.args.vararg.arg)
                 if node.args.kwarg is not None:
                     all_param_names.add(node.args.kwarg.arg)
-                next_self_ok = unrelated_self_ok and ("self" not in all_param_names)
+                nested_sc = (
+                    oscope.scopes.get(id(node)) if oscope is not None else None
+                )
+                next_self_ok = (
+                    unrelated_self_ok
+                    and ("self" not in all_param_names)
+                    and nested_sc is not None
+                    and "self" not in nested_sc.bindings
+                    and "self" not in nested_sc.globals_declared
+                    and "self" not in nested_sc.nonlocals_declared
+                )
                 next_sid = (
                     id(node)
                     if oscope is not None and id(node) in oscope.scopes
@@ -2335,7 +2412,11 @@ def check_thread_safe_all(
                     data.dynamic_locks.append((raw_lk, spec.location))
                 else:
                     order_resolved.append(canon_lk)
-            if len(order_resolved) != len(set(order_resolved)):
+            order_normalized = [_normalize_lock_for_graph(lk) for lk in order_resolved]
+            if (
+                len(order_resolved) != len(set(order_resolved))
+                or len(order_normalized) != len(set(order_normalized))
+            ):
                 e = LockEdge(
                     src=order_resolved[0],
                     dst=order_resolved[0],
@@ -2344,10 +2425,11 @@ def check_thread_safe_all(
                     owner_key=key,
                 )
                 declared_order_cycles[key] = (order_resolved, [e])
-            for i in range(len(order_resolved) - 1):
-                norm_src, norm_dst = _normalize_instance_lock_pair(
-                    order_resolved[i], order_resolved[i + 1]
-                )
+            for i in range(len(order_normalized) - 1):
+                norm_src = order_normalized[i]
+                norm_dst = order_normalized[i + 1]
+                if norm_src == norm_dst:
+                    continue
                 edge = LockEdge(
                     src=norm_src,
                     dst=norm_dst,
@@ -3236,7 +3318,10 @@ def _analyze_fn_concurrency(
             if mk not in seen_multi_dl:
                 seen_multi_dl.add(mk)
                 data.multi_instance_deadlocks.append((src, dst, loc))
-        norm_src, norm_dst = _normalize_instance_lock_pair(src, dst)
+        norm_src = _normalize_lock_for_graph(src)
+        norm_dst = _normalize_lock_for_graph(dst)
+        if norm_src == norm_dst:
+            return
         ek = (norm_src, norm_dst, loc.line, loc.col, owner_key)
         if ek not in seen_edges:
             seen_edges.add(ek)

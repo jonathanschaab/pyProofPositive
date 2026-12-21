@@ -995,7 +995,12 @@ def _apply_list_mutation(
             return None
         idx_arg: SymVal | None = None
         if len(args_sv) == 1:
-            idx_arg = args_sv[0]
+            unw = _unwrap_non_none(
+                args_sv[0], "list.pop", node, env, ctx, cur_path, branch_path, record_checks
+            )
+            if unw is None:
+                return None
+            idx_arg, cur_path = unw
             if isinstance(idx_arg.typ, BoolType):
                 idx_arg = SymVal(
                     typ=INT_T, val=z3.If(idx_arg.val, z3.IntVal(1), z3.IntVal(0))
@@ -1159,6 +1164,12 @@ def _apply_list_mutation(
                 )
             return None
         idx_sv, item = args_sv
+        unw = _unwrap_non_none(
+            idx_sv, "list.insert", node, env, ctx, cur_path, branch_path, record_checks
+        )
+        if unw is None:
+            return None
+        idx_sv, cur_path = unw
         if isinstance(idx_sv.typ, BoolType):
             idx_sv = SymVal(typ=INT_T, val=z3.If(idx_sv.val, z3.IntVal(1), z3.IntVal(0)))
         if not isinstance(idx_sv.typ, IntType):
@@ -2636,7 +2647,16 @@ def _encode_math_builtin(
         if eval_res is None:
             return None
         args_sv, cur_path = eval_res
-        args_sv = [_coerce_bool_to_int(arg) for arg in args_sv]
+        unwrapped: list[SymVal] = []
+        for arg in args_sv:
+            unw = _unwrap_non_none(
+                arg, "math.gcd", node, env, ctx, cur_path, branch_path, record_checks
+            )
+            if unw is None:
+                return None
+            u_sv, cur_path = unw
+            unwrapped.append(_coerce_bool_to_int(u_sv))
+        args_sv = unwrapped
         for a in args_sv:
             if not isinstance(a.typ, IntType):
                 if record_checks:

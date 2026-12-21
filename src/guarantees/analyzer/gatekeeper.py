@@ -958,7 +958,18 @@ def _is_unspecified_broad_swallow(
                     break
             if ref.kind in ("param", "local", "global", "unknown"):
                 # Aliased or dynamic exception variable may hold Exception / BaseException.
-                if not (ref.canonical and ref.canonical.split(".")[-1] in scope.class_bases):
+                cls_name: str | None = None
+                if ref.kind == "global" and ref.canonical is not None:
+                    prefix = f"{scope.module_name}."
+                    if scope.module_name and ref.canonical.startswith(prefix):
+                        cls_name = ref.canonical[len(prefix) :]
+                    elif not scope.module_name:
+                        cls_name = ref.canonical
+                if not (
+                    cls_name is not None
+                    and cls_name in scope.class_bases
+                    and scope.is_class_binding_unambiguous(cls_name)
+                ):
                     is_broad = True
                     break
     if not is_broad:
