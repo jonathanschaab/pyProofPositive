@@ -2683,67 +2683,74 @@ class _SSABuilder:
     ) -> tuple[_MutableBlock, dict[str, SSAVar]]:
         is_async = isinstance(stmt, ast.AsyncWith)
         pushed_frames: list[_WithCleanup] = []
-        for item in stmt.items:
-            wid = self._next_with_id
-            self._next_with_id += 1
-            self._emit_expr_ghosts(item.context_expr, cur_bb, cur_env)
-            reads = self._reads_for(item.context_expr, item.optional_vars, env=cur_env)
-            with_walrus = self._define_walrus_vars(item.context_expr, item.optional_vars, env=cur_env)
-            defined: list[SSAVar] = []
-            mutated: list[str] = []
-            opt_var = (
-                self._build_unpack_target(item.optional_vars, cur_env, defined, mutated)
-                if item.optional_vars is not None
-                else None
-            )
-            cur_bb.instrs.append(
-                WithEnterInstr(
-                    context_expr=item.context_expr,
-                    optional_var=opt_var,
-                    is_async=is_async,
-                    with_id=wid,
-                    location=loc,
-                    reads=reads,
-                    defined_vars=tuple(defined),
-                    mutated_roots=tuple(mutated),
-                    scope_id=self._fn_scope_id,
-                    walrus_defs=with_walrus,
-                )
-            )
-            ctx_srcs = collect_free_reads(item.context_expr)
-            for sv in defined:
-                cur_bb.instrs.append(GhostTaint(target=sv.name, sources=ctx_srcs, location=loc))
-            for mr in mutated:
-                cur_bb.instrs.append(
-                    GhostTaint(target=mr, sources=(mr, *ctx_srcs), location=loc, is_mutation=True)
-                )
-            # Create an exceptional unwind block wired to the enclosing handler stack.
-            exc_bb = self._new_block(f"with_exc_exit_{wid}_L{stmt.lineno}")
-            exc_bb.instrs.append(
-                WithExitInstr(
-                    context_expr=item.context_expr,
-                    is_async=is_async,
-                    with_id=wid,
-                    is_exceptional=True,
-                    location=loc,
-                    reads=self._reads_for(item.context_expr, env=cur_env),
-                    scope_id=self._fn_scope_id,
-                )
-            )
-            exc_bb.instrs.append(
-                RaiseInstr(
-                    exc=None,
-                    location=loc,
-                    is_finally_reraise=True,
-                    scope_id=self._fn_scope_id,
-                )
-            )
-            self._active_handlers.append((exc_bb,))
-            frame = _WithCleanup(with_id=wid, item=item, is_async=is_async, location=loc)
-            self._cleanups.append(frame)
-            pushed_frames.append(frame)
-
         try:
+            for idx, item in enumerate(stmt.items):
+                wid = self._next_with_id
+                self._next_with_id += 1
+                self._emit_expr_ghosts(item.context_expr, cur_bb, cur_env)
+                reads = self._reads_for(item.context_expr, item.optional_vars, env=cur_env)
+                with_walrus = self._define_walrus_vars(item.context_expr, item.optional_vars, env=cur_env)
+                defined: list[SSAVar] = []
+                mutated: list[str] = []
+                opt_var = (
+                    self._build_unpack_target(item.optional_vars, cur_env, defined, mutated)
+                    if item.optional_vars is not None
+                    else None
+                )
+                cur_bb.instrs.append(
+                    WithEnterInstr(
+                        context_expr=item.context_expr,
+                        optional_var=opt_var,
+                        is_async=is_async,
+                        with_id=wid,
+                        location=loc,
+                        reads=reads,
+                        defined_vars=tuple(defined),
+                        mutated_roots=tuple(mutated),
+                        scope_id=self._fn_scope_id,
+                        walrus_defs=with_walrus,
+                    )
+                )
+                ctx_srcs = collect_free_reads(item.context_expr)
+                for sv in defined:
+                    cur_bb.instrs.append(GhostTaint(target=sv.name, sources=ctx_srcs, location=loc))
+                for mr in mutated:
+                    cur_bb.instrs.append(
+                        GhostTaint(target=mr, sources=(mr, *ctx_srcs), location=loc, is_mutation=True)
+                    )
+                # Create an exceptional unwind block wired to the enclosing handler stack.
+                exc_bb = self._new_block(f"with_exc_exit_{wid}_L{stmt.lineno}")
+                exc_bb.instrs.append(
+                    WithExitInstr(
+                        context_expr=item.context_expr,
+                        is_async=is_async,
+                        with_id=wid,
+                        is_exceptional=True,
+                        location=loc,
+                        reads=self._reads_for(item.context_expr, env=cur_env),
+                        scope_id=self._fn_scope_id,
+                    )
+                )
+                exc_bb.instrs.append(
+                    RaiseInstr(
+                        exc=None,
+                        location=loc,
+                        is_finally_reraise=True,
+                        scope_id=self._fn_scope_id,
+                    )
+                )
+                self._active_handlers.append((exc_bb,))
+                frame = _WithCleanup(with_id=wid, item=item, is_async=is_async, location=loc)
+                self._cleanups.append(frame)
+                pushed_frames.append(frame)
+                if idx + 1 < len(stmt.items):
+                    next_enter_bb = self._new_block(f"with_enter_{wid}_L{stmt.lineno}")
+                    cur_bb.instrs.append(
+                        JumpInstr(target_bb=next_enter_bb.id, location=loc, scope_id=self._fn_scope_id)
+                    )
+                    self._connect(cur_bb, next_enter_bb, EdgeKind.NORMAL)
+                    cur_bb = next_enter_bb
+
             body_bb = self._new_block(f"with_body_L{stmt.lineno}")
             cur_bb.instrs.append(
                 JumpInstr(target_bb=body_bb.id, location=loc, scope_id=self._fn_scope_id)

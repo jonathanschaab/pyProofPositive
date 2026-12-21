@@ -5036,6 +5036,152 @@ def _find_unbounded_bigint_growth(
         # Directed edges: dst -> list of (src, kind, step_bits, node),
         # where kind in {"add", "mul", "square"}.
         edges: dict[str, list[tuple[str, str, int | None, ast.AST]]] = {}
+        assign_exprs: dict[str, list[ast.expr]] = {}
+        loop_assigned_names = _collected_assigned_names([loop])
+        loop_var_bits: dict[str, int] = {}
+        if (
+            isinstance(loop, ast.For)
+            and const_iters is not None
+            and isinstance(loop.target, ast.Name)
+            and _is_range_node(loop.iter, mod, fn_sid)
+        ):
+            assert isinstance(loop.iter, ast.Call)
+            rargs = loop.iter.args
+            range_bounds: list[int] = []
+            if len(rargs) == 1:
+                hi = const_int(rargs[0])
+                if hi is not None and hi > 0:
+                    range_bounds = [0, hi - 1]
+            elif len(rargs) == 2:
+                lo = const_int(rargs[0])
+                hi = const_int(rargs[1])
+                if lo is not None and hi is not None and hi > lo:
+                    range_bounds = [lo, hi - 1]
+            elif len(rargs) == 3:
+                lo = const_int(rargs[0])
+                hi = const_int(rargs[1])
+                st = const_int(rargs[2])
+                if lo is not None and hi is not None and st is not None and st != 0:
+                    rng = range(lo, hi, st)
+                    if len(rng) > 0:
+                        range_bounds = [rng[0], rng[-1]]
+            if range_bounds:
+                loop_var_bits[loop.target.id] = max(abs(v).bit_length() for v in range_bounds)
+
+        def _combine_bits(a: int | None, b: int | None) -> int | None:
+            if a is None or b is None:
+                return None
+            return max(a, b)
+
+        def _combine_additive(
+            a: tuple[bool, int | None], b: tuple[bool, int | None]
+        ) -> tuple[bool, int | None]:
+            return (a[0] or b[0], _combine_bits(a[1], b[1]))
+
+        def _expr_additive_bits(
+            expr: ast.expr, cyclic_nodes: AbstractSet[str]
+        ) -> tuple[bool, int | None]:
+            if _is_small_mod_wrapped(expr) or _is_shrinking_div(expr):
+                return (False, 0)
+            names = load_names(expr)
+            if not (names & cyclic_nodes):
+                cb = _const_expr_bits(expr)
+                if cb == 0:
+                    return (False, 0)
+                if cb is not None:
+                    return (True, cb)
+                if isinstance(expr, ast.Name):
+                    if expr.id in loop_var_bits:
+                        b = loop_var_bits[expr.id]
+                        return (b > 0, b)
+                    if expr.id in const_init_bits and expr.id not in loop_assigned_names:
+                        b = const_init_bits[expr.id]
+                        return (b is None or b > 0, b)
+                return (True, None)
+            if isinstance(expr, ast.Name):
+                return (False, 0)
+            if isinstance(expr, ast.UnaryOp):
+                if isinstance(expr.op, ast.Invert):
+                    _, b = _expr_additive_bits(expr.operand, cyclic_nodes)
+                    return (True, None if b is None else max(1, b))
+                if isinstance(expr.op, (ast.UAdd, ast.USub)):
+                    return _expr_additive_bits(expr.operand, cyclic_nodes)
+                return (True, None)
+            if isinstance(expr, ast.BinOp):
+                if isinstance(expr.op, (ast.Add, ast.Sub)):
+                    return _combine_additive(
+                        _expr_additive_bits(expr.left, cyclic_nodes),
+                        _expr_additive_bits(expr.right, cyclic_nodes),
+                    )
+                if isinstance(expr.op, ast.Mult):
+                    lc = const_int(expr.left)
+                    rc = const_int(expr.right)
+                    if lc == 0 or rc == 0:
+                        return (False, 0)
+                    l_cyc = bool(load_names(expr.left) & cyclic_nodes)
+                    r_cyc = bool(load_names(expr.right) & cyclic_nodes)
+                    if lc is not None and r_cyc:
+                        has_a, b = _expr_additive_bits(expr.right, cyclic_nodes)
+                        if has_a:
+                            return (True, None if b is None else b + abs(lc).bit_length())
+                        return (False, 0)
+                    if rc is not None and l_cyc:
+                        has_a, b = _expr_additive_bits(expr.left, cyclic_nodes)
+                        if has_a:
+                            return (True, None if b is None else b + abs(rc).bit_length())
+                        return (False, 0)
+                    if l_cyc and r_cyc:
+                        return _combine_additive(
+                            _expr_additive_bits(expr.left, cyclic_nodes),
+                            _expr_additive_bits(expr.right, cyclic_nodes),
+                        )
+                    return (True, None)
+                if isinstance(expr.op, ast.LShift):
+                    sc = const_int(expr.right)
+                    if sc is not None and sc >= 0 and (load_names(expr.left) & cyclic_nodes):
+                        has_a, b = _expr_additive_bits(expr.left, cyclic_nodes)
+                        if has_a:
+                            return (True, None if b is None else b + sc)
+                        return (False, 0)
+                    return (True, None)
+                if isinstance(expr.op, ast.Pow):
+                    if (load_names(expr.left) & cyclic_nodes) and not (
+                        load_names(expr.right) & cyclic_nodes
+                    ):
+                        ec = const_int(expr.right)
+                        if ec == 0:
+                            return (True, 1)
+                        if ec is not None and ec >= 1:
+                            return _expr_additive_bits(expr.left, cyclic_nodes)
+                    return (True, None)
+                return (True, None)
+            if isinstance(expr, ast.Call) and mod.scope is not None and fn_sid in mod.scope.scopes:
+                ref = mod.scope.resolve_call(expr.func, fn_sid)
+                if not ref.is_shadowed_builtin and ref.canonical == "builtins.pow":
+                    if len(expr.args) == 3:
+                        mc = const_int(expr.args[2])
+                        if mc is not None and 0 < abs(mc) <= _MAX_SAFE_MODULUS:
+                            return (False, 0)
+                        return (True, None)
+                    if (
+                        len(expr.args) >= 2
+                        and (load_names(expr.args[0]) & cyclic_nodes)
+                        and not (load_names(expr.args[1]) & cyclic_nodes)
+                    ):
+                        ec = const_int(expr.args[1])
+                        if ec == 0:
+                            return (True, 1)
+                        if ec is not None and ec >= 1:
+                            return _expr_additive_bits(expr.args[0], cyclic_nodes)
+                return (True, None)
+            if isinstance(expr, ast.IfExp):
+                return _combine_additive(
+                    _expr_additive_bits(expr.body, cyclic_nodes),
+                    _expr_additive_bits(expr.orelse, cyclic_nodes),
+                )
+            if isinstance(expr, ast.NamedExpr):
+                return _expr_additive_bits(expr.value, cyclic_nodes)
+            return (True, None)
 
         def _collect_deps(
             expr: ast.expr, mult_ctx: bool = False, mult_bits: int | None = 0
@@ -5118,11 +5264,6 @@ def _find_unbounded_bigint_growth(
                 return _collect_deps(expr.value, mult_ctx, mult_bits)
             return []
 
-        def _combine_bits(a: int | None, b: int | None) -> int | None:
-            if a is None or b is None:
-                return None
-            return max(a, b)
-
         def _record_assign(tname: str, val: ast.expr, node: ast.AST) -> None:
             tk = state.types.get(tname) or _infer_kind(val, state, mod, fn_sid)
             if tk == "float":
@@ -5131,6 +5272,7 @@ def _find_unbounded_bigint_growth(
                 # Sequence doubling (`s += s`, `s = s + s`, `s *= 2`) handled by `_prepare_loop_mem_state` too,
                 # and checking here ensures no silent pass on dead-alloc paths.
                 return
+            assign_exprs.setdefault(tname, []).append(val)
             deps = _collect_deps(val)
             if not deps:
                 return
@@ -5190,10 +5332,12 @@ def _find_unbounded_bigint_growth(
                 stack.extend(s for s, _, _, _ in edges.get(cur_n, ()))
             return False
 
-        def _square_bounded(init_b: int | None, step_b: int | None) -> bool:
+        def _square_bounded(
+            init_b: int | None, step_b: int | None, *, has_additive: bool = False
+        ) -> bool:
             if const_iters is None or init_b is None or step_b is None:
                 return False
-            if init_b == 0:
+            if init_b == 0 and not has_additive:
                 return True
             if const_iters > 6 or step_b > 60:
                 return False
@@ -5209,6 +5353,16 @@ def _find_unbounded_bigint_growth(
         cyclic_nodes = {v for v in edges if _can_reach(v, v)}
         for dst in sorted(cyclic_nodes):
             init_bits = const_init_bits.get(dst)
+            add_res: tuple[bool, int | None] = (False, 0)
+            for aexpr in assign_exprs.get(dst, ()):
+                add_res = _combine_additive(add_res, _expr_additive_bits(aexpr, cyclic_nodes))
+            has_add, add_bits = add_res
+            if init_bits is None or add_bits is None:
+                eff_init: int | None = None
+            else:
+                eff_init = max(init_bits, add_bits)
+                if has_add and eff_init == 0:
+                    eff_init = 1
             cyc_preds: list[tuple[str, str, int | None, ast.AST]] = [
                 (src, dk, sb, nd)
                 for src, dk, sb, nd in edges.get(dst, ())
@@ -5217,7 +5371,7 @@ def _find_unbounded_bigint_growth(
             square_preds = [p for p in cyc_preds if p[1] == "square"]
             mul_preds = [p for p in cyc_preds if p[1] == "mul"]
             for _, _, sb, nd in square_preds:
-                if not _square_bounded(init_bits, sb):
+                if not _square_bounded(eff_init, sb, has_additive=has_add):
                     return (
                         _bigint_hint(
                             fn,
@@ -5228,7 +5382,7 @@ def _find_unbounded_bigint_growth(
                         {},
                         {},
                     )
-            if square_preds and (len(square_preds) > 1 or mul_preds) and init_bits != 0:
+            if square_preds and (len(square_preds) > 1 or mul_preds) and (eff_init != 0 or has_add):
                 first_sq_nd = square_preds[0][3]
                 return (
                     _bigint_hint(
@@ -5240,6 +5394,53 @@ def _find_unbounded_bigint_growth(
                     {},
                     {},
                 )
+            if (
+                square_preds
+                and not mul_preds
+                and len(square_preds) == 1
+                and len(cyc_preds) == 1
+                and len(assign_exprs.get(dst, ())) == 1
+                and const_iters is not None
+                and const_iters >= 1
+                and init_bits is not None
+                and add_bits is not None
+            ):
+                sq_sb = square_preds[0][2]
+                sq_expr = assign_exprs[dst][0]
+                is_simple_pow = (
+                    sq_sb is not None
+                    and isinstance(sq_expr, ast.BinOp)
+                    and isinstance(sq_expr.op, ast.Pow)
+                    and const_int(sq_expr.right) == sq_sb
+                    and (
+                        (isinstance(sq_expr.left, ast.Name) and sq_expr.left.id == dst)
+                        or (
+                            isinstance(sq_expr.left, ast.BinOp)
+                            and isinstance(sq_expr.left.op, (ast.Add, ast.Sub))
+                            and (
+                                (isinstance(sq_expr.left.left, ast.Name) and sq_expr.left.left.id == dst)
+                                != (isinstance(sq_expr.left.right, ast.Name) and sq_expr.left.right.id == dst)
+                            )
+                        )
+                    )
+                )
+                if is_simple_pow and sq_sb is not None:
+                    if not has_add and init_bits == 0:
+                        pre_last_bits[dst] = 0
+                        post_loop_bits[dst] = 0
+                    elif const_iters <= 6:
+                        cur_b = init_bits
+                        for _ in range(const_iters - 1):
+                            if has_add and add_bits > 0:
+                                cur_b = add_bits if cur_b == 0 else max(cur_b, add_bits) + 1
+                            cur_b = 0 if cur_b == 0 else cur_b * sq_sb
+                        pre_b = cur_b
+                        if has_add and add_bits > 0:
+                            cur_b = add_bits if cur_b == 0 else max(cur_b, add_bits) + 1
+                        post_b = 0 if cur_b == 0 else cur_b * sq_sb
+                        if pre_b <= 60 and post_b <= 60:
+                            pre_last_bits[dst] = pre_b
+                            post_loop_bits[dst] = post_b
             if mul_preds:
                 unknown_mul = next((nd for _, _, sb, nd in mul_preds if sb is None), None)
                 if unknown_mul is not None:
@@ -5254,7 +5455,7 @@ def _find_unbounded_bigint_growth(
                         {},
                     )
                 total_mul_bits = sum(sb for _, _, sb, _ in mul_preds if sb is not None)
-                if not _mul_bounded(init_bits, total_mul_bits):
+                if not _mul_bounded(eff_init, total_mul_bits):
                     first_mul_nd = mul_preds[0][3]
                     return (
                         _bigint_hint(
@@ -5266,9 +5467,9 @@ def _find_unbounded_bigint_growth(
                         {},
                         {},
                     )
-                if const_iters is not None and const_iters >= 1 and init_bits is not None:
-                    pre_last_bits[dst] = init_bits + (const_iters - 1) * total_mul_bits
-                    post_loop_bits[dst] = init_bits + const_iters * total_mul_bits
+                if const_iters is not None and const_iters >= 1 and eff_init is not None:
+                    pre_last_bits[dst] = eff_init + (const_iters - 1) * total_mul_bits
+                    post_loop_bits[dst] = eff_init + const_iters * total_mul_bits
             # Multiple distinct cyclic additive predecessors (e.g. Fibonacci `a, b = b, a + b`) grow exponentially!
             distinct_add_srcs = {src for src, _, _, _ in cyc_preds}
             if len(distinct_add_srcs) >= 2:
@@ -5611,32 +5812,59 @@ def _const_expr_bits(
     *,
     const_init_vals: Mapping[str, int | None] | None = None,
 ) -> int | None:
-    """Return bit-length of a constant integer, shift, or bounded power expression."""
+    """Return bit-length upper bound of a constant integer, arithmetic, shift, or power expression."""
     if isinstance(expr, ast.Name):
         return const_init_bits.get(expr.id) if const_init_bits is not None else None
     c = const_int(expr)
     if c is not None:
         return abs(c).bit_length()
-    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.LShift):
-        lb = _const_expr_bits(expr.left, const_init_bits, const_init_vals=const_init_vals)
-        rc = _const_expr_val(expr.right, const_init_vals)
-        if lb is not None and rc is not None and rc >= 0:
-            return 0 if lb == 0 else lb + rc
-    elif isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Pow):
-        lb = _const_expr_bits(expr.left, const_init_bits, const_init_vals=const_init_vals)
-        rc = _const_expr_val(expr.right, const_init_vals)
-        if lb is not None and rc is not None and rc >= 0:
-            if lb == 0:
-                return 0
-            if rc == 0 or lb == 1:
-                return 1
-            if rc == 1:
-                return lb
-            ev = _const_expr_val(expr, const_init_vals)
-            if ev is not None:
-                return abs(ev).bit_length()
-            if rc <= 60:
+    if isinstance(expr, ast.UnaryOp):
+        inner = _const_expr_bits(expr.operand, const_init_bits, const_init_vals=const_init_vals)
+        if inner is None:
+            return None
+        if isinstance(expr.op, (ast.UAdd, ast.USub)):
+            return inner
+        if isinstance(expr.op, ast.Invert):
+            return inner + 1
+        return None
+    if isinstance(expr, ast.BinOp):
+        if isinstance(expr.op, (ast.Add, ast.Sub)):
+            lb = _const_expr_bits(expr.left, const_init_bits, const_init_vals=const_init_vals)
+            rb = _const_expr_bits(expr.right, const_init_bits, const_init_vals=const_init_vals)
+            if lb is not None and rb is not None:
+                if lb == 0 and rb == 0:
+                    return 0
+                if lb == 0 or rb == 0:
+                    return max(lb, rb)
+                return max(lb, rb) + 1
+            return None
+        if isinstance(expr.op, ast.Mult):
+            lb = _const_expr_bits(expr.left, const_init_bits, const_init_vals=const_init_vals)
+            rb = _const_expr_bits(expr.right, const_init_bits, const_init_vals=const_init_vals)
+            if lb is not None and rb is not None:
+                return 0 if (lb == 0 or rb == 0) else lb + rb
+            return None
+        if isinstance(expr.op, ast.LShift):
+            lb = _const_expr_bits(expr.left, const_init_bits, const_init_vals=const_init_vals)
+            rc = _const_expr_val(expr.right, const_init_vals)
+            if lb is not None and rc is not None and rc >= 0:
+                return 0 if lb == 0 else lb + rc
+            return None
+        if isinstance(expr.op, ast.Pow):
+            lb = _const_expr_bits(expr.left, const_init_bits, const_init_vals=const_init_vals)
+            rc = _const_expr_val(expr.right, const_init_vals)
+            if lb is not None and rc is not None and rc >= 0:
+                if rc == 0 or lb == 1:
+                    return 1
+                if lb == 0:
+                    return 0
+                if rc == 1:
+                    return lb
+                ev = _const_expr_val(expr, const_init_vals)
+                if ev is not None:
+                    return abs(ev).bit_length()
                 return lb * rc
+            return None
     return None
 
 

@@ -3855,6 +3855,10 @@ def _has_unconditional_call_to(
             return _expr_eager(expr.body) and _expr_eager(expr.orelse)
         if isinstance(expr, ast.BoolOp):
             return bool(expr.values) and _expr_eager(expr.values[0])
+        if isinstance(expr, ast.Compare):
+            return _expr_eager(expr.left) or (
+                bool(expr.comparators) and _expr_eager(expr.comparators[0])
+            )
         if isinstance(expr, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
             return bool(expr.generators) and _expr_eager(expr.generators[0].iter)
         if isinstance(expr, ast.Call):

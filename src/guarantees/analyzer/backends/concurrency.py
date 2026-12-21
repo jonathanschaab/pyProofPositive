@@ -6,6 +6,7 @@ import ast
 import math
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
+from typing import NamedTuple
 
 from guarantees.analyzer.callgraph import CallGraph
 from guarantees.analyzer.exceptions_hierarchy import exception_is_covered, normalize_exc_name
@@ -1982,6 +1983,80 @@ def _is_unrelated_class(
     return True
 
 
+def _collect_resolvable_ancestors(
+    cls_node: ast.ClassDef,
+    cmod: ParsedModule,
+    mutex_index: _WorkspaceMutexIndex,
+) -> list[tuple[ast.ClassDef, ParsedModule]]:
+    """Recursively collect every resolvable ancestor ``(ClassDef, ParsedModule)`` pair."""
+    ancestors: list[tuple[ast.ClassDef, ParsedModule]] = []
+    visited: set[int] = {id(cls_node)}
+
+    def _visit(cur_cls: ast.ClassDef, cur_mod: ParsedModule) -> None:
+        if not cur_cls.bases:
+            return
+        cur_scope = cur_mod.scope
+        parent_sid = _class_enclosing_scope_id(cur_cls, cur_mod)
+        if cur_scope is None or parent_sid is None:
+            return
+        for base in cur_cls.bases:
+            if (
+                isinstance(base, ast.Name)
+                and base.id == "object"
+                and cur_scope.is_builtin_shadowed("object", parent_sid) is None
+            ):
+                continue
+            resolved = _resolve_base_class(base, cur_mod, parent_sid, mutex_index)
+            if resolved is None:
+                continue
+            base_cls, base_mod = resolved
+            base_id = id(base_cls)
+            if base_id in visited:
+                continue
+            visited.add(base_id)
+            ancestors.append((base_cls, base_mod))
+            _visit(base_cls, base_mod)
+
+    _visit(cls_node, cmod)
+    return ancestors
+
+
+def _collect_co_base_classes(
+    vetted_cls_ids: frozenset[int],
+    target_hierarchy_names: frozenset[tuple[str, str]],
+    mutex_index: _WorkspaceMutexIndex,
+) -> tuple[frozenset[int], frozenset[tuple[str, str]]]:
+    """Collect ancestor classes of subclasses that co-inherit with any vetted class."""
+    co_ids: set[int] = set()
+    co_names: set[tuple[str, str]] = set()
+    for omod in mutex_index.modules_by_name.values():
+        if omod.tree is None:
+            continue
+        local_classes: dict[str, list[ast.ClassDef]] = {}
+        for stmt in omod.tree.body:
+            if isinstance(stmt, ast.ClassDef):
+                local_classes.setdefault(stmt.name, []).append(stmt)
+        for cls_def in ast.walk(omod.tree):
+            if not isinstance(cls_def, ast.ClassDef):
+                continue
+            if id(cls_def) in vetted_cls_ids:
+                continue
+            if not _is_unrelated_class(
+                cls_def,
+                omod,
+                vetted_cls_ids,
+                target_hierarchy_names,
+                local_classes,
+                mutex_index=mutex_index,
+            ):
+                for anc_cls, anc_mod in _collect_resolvable_ancestors(
+                    cls_def, omod, mutex_index
+                ):
+                    co_ids.add(id(anc_cls))
+                    co_names.add((anc_mod.module_name, anc_cls.name))
+    return frozenset(co_ids), frozenset(co_names)
+
+
 def _no_external_mutable_attr_writes(
     vetted_cls_ids: frozenset[int],
     target_hierarchy_names: frozenset[tuple[str, str]],
@@ -1989,6 +2064,11 @@ def _no_external_mutable_attr_writes(
     mutex_index: _WorkspaceMutexIndex,
 ) -> bool:
     """Return True if no code outside ``vetted_cls_ids`` across the workspace mutably writes or deletes ``.<attr>``."""
+    co_ids, co_names = _collect_co_base_classes(
+        vetted_cls_ids, target_hierarchy_names, mutex_index
+    )
+    related_cls_ids = vetted_cls_ids | co_ids
+    related_hierarchy_names = target_hierarchy_names | co_names
     for omod in mutex_index.modules_by_name.values():
         if omod.tree is None:
             continue
@@ -2019,8 +2099,8 @@ def _no_external_mutable_attr_writes(
                 cls_is_unrelated = _is_unrelated_class(
                     node,
                     omod,
-                    vetted_cls_ids,
-                    target_hierarchy_names,
+                    related_cls_ids,
+                    related_hierarchy_names,
                     local_classes,
                     mutex_index=mutex_index,
                 )
@@ -2950,36 +3030,68 @@ def _resolve_lock_expr(
     return frozenset()
 
 
-def _is_nonblocking_or_timed_acquire(call: ast.Call) -> bool:
-    """Return True if ``lock.acquire(...)`` may return ``False`` without acquiring."""
-    if len(call.args) >= 2:
-        return True
-    if len(call.args) == 1:
-        a0 = call.args[0]
-        if not (isinstance(a0, ast.Constant) and a0.value is True):
-            return True
+class _AcquireSemantics(NamedTuple):
+    must_block: bool
+    may_block: bool
+
+
+def _eval_num_const(expr: ast.expr) -> int | float | None:
+    if isinstance(expr, ast.Constant) and type(expr.value) in (int, float):
+        return expr.value
+    if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, (ast.UAdd, ast.USub)):
+        inner = _eval_num_const(expr.operand)
+        if inner is None:
+            return None
+        return inner if isinstance(expr.op, ast.UAdd) else -inner
+    return None
+
+
+def _classify_acquire_call(call: ast.Call) -> _AcquireSemantics:
+    """Classify whether ``lock.acquire(...)`` must block and whether it may block."""
+    if len(call.args) > 2 or any(isinstance(a, ast.Starred) for a in call.args):
+        return _AcquireSemantics(must_block=False, may_block=True)
+    blocking_expr: ast.expr | None = call.args[0] if len(call.args) >= 1 else None
+    timeout_expr: ast.expr | None = call.args[1] if len(call.args) >= 2 else None
     for kw in call.keywords:
-        if kw.arg is None:
-            return True
         if kw.arg == "blocking":
-            if not (isinstance(kw.value, ast.Constant) and kw.value.value is True):
-                return True
+            if blocking_expr is not None:
+                return _AcquireSemantics(must_block=False, may_block=True)
+            blocking_expr = kw.value
         elif kw.arg == "timeout":
-            val = kw.value
-            is_neg_one = (
-                (isinstance(val, ast.Constant) and val.value == -1)
-                or (
-                    isinstance(val, ast.UnaryOp)
-                    and isinstance(val.op, ast.USub)
-                    and isinstance(val.operand, ast.Constant)
-                    and val.operand.value == 1
-                )
-            )
-            if not is_neg_one:
-                return True
+            if timeout_expr is not None:
+                return _AcquireSemantics(must_block=False, may_block=True)
+            timeout_expr = kw.value
         else:
-            return True
-    return False
+            return _AcquireSemantics(must_block=False, may_block=True)
+
+    if blocking_expr is None:
+        blk_val: bool | None = True
+    elif isinstance(blocking_expr, ast.Constant) and isinstance(
+        blocking_expr.value, (bool, int)
+    ):
+        blk_val = bool(blocking_expr.value)
+    else:
+        blk_val = None
+
+    if timeout_expr is None:
+        to_val: int | float | None = -1
+    elif isinstance(timeout_expr, ast.Constant) and isinstance(
+        timeout_expr.value, bool
+    ):
+        to_val = int(timeout_expr.value)
+    else:
+        to_val = _eval_num_const(timeout_expr)
+
+    is_neg_one = to_val is not None and to_val == -1
+    try:
+        is_finite_nonneg = (
+            to_val is not None and math.isfinite(float(to_val)) and to_val >= 0
+        )
+    except OverflowError:
+        is_finite_nonneg = False
+    must_block = (blk_val is True) and is_neg_one
+    may_block = not (blk_val is False or is_finite_nonneg)
+    return _AcquireSemantics(must_block=must_block, may_block=may_block)
 
 
 def _eval_int_const(expr: ast.expr) -> int | None:
@@ -4305,15 +4417,15 @@ def _analyze_fn_concurrency(
                         _record_dyn(recv_txt, loc)
                         return True
                     _emit_own(expr, dyn_acquired)
-                    non_blk = _is_nonblocking_or_timed_acquire(expr)
+                    acq = _classify_acquire_call(expr)
                     _do_acquire(
                         lks,
                         loc,
                         recv_txt,
                         min_d,
                         max_d,
-                        guaranteed=not non_blk,
-                        blocking=not non_blk,
+                        guaranteed=acq.must_block,
+                        blocking=acq.may_block,
                     )
                     return dyn_acquired
                 else:
@@ -5009,9 +5121,9 @@ def _analyze_fn_concurrency(
                     continue
                 if isinstance(ins, BranchInstr):
                     # Recognize `if lock.acquire(...):` and `if not lock.acquire(...):`.
-                    # Non-blocking/timed calls split acquired vs unacquired states across branches;
-                    # blocking calls on known mutexes always return True when unexceptional, so
-                    # only the acquired branch is reachable.
+                    # Non-blocking, timed, or dynamic calls split acquired vs unacquired states
+                    # across branches; guaranteed-blocking calls on known mutexes always return True
+                    # when unexceptional, so only the acquired branch is reachable.
                     negated = (
                         isinstance(ins.cond, ast.UnaryOp)
                         and isinstance(ins.cond.op, ast.Not)
@@ -5023,12 +5135,8 @@ def _analyze_fn_concurrency(
                         and isinstance(acq_call.func, ast.Attribute)
                         and acq_call.func.attr == "acquire"
                     )
-                    non_blk = (
-                        _is_nonblocking_or_timed_acquire(acq_call)
-                        if is_acq_branch
-                        else False
-                    )
-                    if is_acq_branch and non_blk:
+                    acq = _classify_acquire_call(acq_call) if is_acq_branch else None
+                    if is_acq_branch and acq is not None and not acq.must_block:
                         if _scan_expr(
                             acq_call,
                             min_d,
@@ -5059,7 +5167,7 @@ def _analyze_fn_concurrency(
                                 t_min,
                                 t_max,
                                 guaranteed=True,
-                                blocking=False,
+                                blocking=acq.may_block,
                             )
                         acquired_snap = _LockState(
                             min_depth=_pack_depths(t_min),

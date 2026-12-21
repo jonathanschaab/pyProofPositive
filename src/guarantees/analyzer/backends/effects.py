@@ -950,6 +950,11 @@ def _expr_has_unconditional_yielding_await(
         return bool(node.values) and _expr_has_unconditional_yielding_await(
             node.values[0], yield_call_ids
         )
+    if isinstance(node, ast.Compare):
+        return _expr_has_unconditional_yielding_await(node.left, yield_call_ids) or (
+            bool(node.comparators)
+            and _expr_has_unconditional_yielding_await(node.comparators[0], yield_call_ids)
+        )
     if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp)):
         return bool(node.generators) and _expr_has_unconditional_yielding_await(
             node.generators[0].iter, yield_call_ids
