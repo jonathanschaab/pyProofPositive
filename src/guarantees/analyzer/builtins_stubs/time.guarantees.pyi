@@ -5,6 +5,7 @@
 @no_raise(allowed=(ValueError, OverflowError, TypeError))
 def sleep(secs: float, /) -> None: ...
 
+@read_only
 @nondeterministic
 @no_io
 @non_blocking
@@ -13,6 +14,7 @@ def sleep(secs: float, /) -> None: ...
 @complexity(O("1"))
 def time() -> float: ...
 
+@read_only
 @nondeterministic
 @no_io
 @non_blocking
@@ -21,6 +23,7 @@ def time() -> float: ...
 @complexity(O("1"))
 def monotonic() -> float: ...
 
+@read_only
 @nondeterministic
 @no_io
 @non_blocking

@@ -76,7 +76,6 @@ _MAX_REC_ROUNDS = 16
 _STUB_EFFECT_KINDS: tuple[GuaranteeKind, ...] = (
     GuaranteeKind.PURE,
     GuaranteeKind.READ_ONLY,
-    GuaranteeKind.NO_IO,
     GuaranteeKind.IO,
     GuaranteeKind.IMPURE,
     GuaranteeKind.SINK,
@@ -1771,7 +1770,8 @@ def _run_taint_cfg(
                             code=ReasonCode.MISSING_CALLEE_SPEC,
                             message=(
                                 f"stub `{cb_stub.canonical_name}` has no effect declaration "
-                                "(`@pure`/`@read_only`/`@no_io`/`@io`/`@impure`/`@sink`)"
+                                "(`@pure`/`@read_only`/`@io`/`@impure`/`@sink`); "
+                                "`@no_io` alone does not rule out mutable-state leaks"
                             ),
                             location=loc,
                             suggestion=f"Annotate `{cb_stub.canonical_name}` with an explicit effect guarantee.",
@@ -2546,7 +2546,8 @@ def _run_taint_cfg(
                             code=ReasonCode.MISSING_CALLEE_SPEC,
                             message=(
                                 f"stub `{stub.canonical_name}` has no effect declaration "
-                                "(`@pure`/`@read_only`/`@no_io`/`@io`/`@impure`/`@sink`)"
+                                "(`@pure`/`@read_only`/`@io`/`@impure`/`@sink`); "
+                                "`@no_io` alone does not rule out mutable-state leaks"
                             ),
                             location=loc,
                             suggestion=f"Annotate `{stub.canonical_name}` with an explicit effect guarantee.",

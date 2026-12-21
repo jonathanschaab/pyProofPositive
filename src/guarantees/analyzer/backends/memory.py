@@ -2054,6 +2054,9 @@ def _stmts_alloc_impl(
                     cur_pc,
                     cond_b if z3.is_true(cur_alive) else z3.Implies(cur_alive, cond_b),
                 )
+                cur_alive = conjoin(cur_alive, cond_b)
+            else:
+                cur_exact_alive = False
         elif isinstance(stmt, ast.Delete):
             for tgt in stmt.targets:
                 if isinstance(tgt, ast.Subscript):

@@ -5193,6 +5193,19 @@ def _apply_named_exprs_in_expr(
         )
 
 
+def _stmts_may_return_or_raise(stmts: Sequence[ast.stmt]) -> bool:
+    """Return True if any statement may exit the current function via return, raise, or assert."""
+    stack: list[ast.AST] = list(stmts)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            continue
+        if isinstance(node, (ast.Return, ast.Raise, ast.Assert)):
+            return True
+        stack.extend(ast.iter_child_nodes(node))
+    return False
+
+
 def _infer_stmts_impl(
     *,
     stmts: Sequence[ast.stmt],
@@ -5799,6 +5812,37 @@ def _infer_stmts_impl(
                 if mc is None:
                     return None
                 upper = upper.add(mc.upper)
+            test_has_walrus = any(isinstance(n, ast.NamedExpr) for n in ast.walk(stmt.test))
+            if (
+                not test_has_walrus
+                and cur_pre is not None
+                and pre_ctx is not None
+                and param_syms is not None
+            ):
+                test_mod = collect_modified_vars(
+                    [ast.Expr(value=stmt.test)],
+                    alias_map=alias_map,
+                    callee_mutates_arg=callee_mut,
+                )
+                clean_param_syms = {
+                    k: v for k, v in param_syms.items() if k not in modified_names and k not in test_mod
+                }
+                unsup_b = len(pre_ctx.unsupported)
+                axioms_b = len(pre_ctx.axioms)
+                tsv = encode_expr(stmt.test, clean_param_syms, pre_ctx, cur_pre, record_checks=False)
+                ok = tsv is not None and len(pre_ctx.unsupported) == unsup_b
+                del pre_ctx.unsupported[unsup_b:]
+                cond_b = truthy_bool(tsv) if (ok and tsv is not None) else None
+                if cond_b is not None:
+                    cur_pre = conjoin(cur_pre, cond_b)
+                    cur_unbounded = _compute_unbounded_params(param_syms, cur_pre, pre_ctx.axioms, timeout_ms)
+                else:
+                    del pre_ctx.axioms[axioms_b:]
+                    cur_pre = None
+                    cur_unbounded = frozenset()
+            else:
+                cur_pre = None
+                cur_unbounded = frozenset()
         elif isinstance(stmt, ast.Delete):
             for tgt in stmt.targets:
                 if isinstance(tgt, ast.Subscript):
@@ -5881,7 +5925,12 @@ def _infer_stmts_impl(
             cond_b = None
             if need_cond:
                 test_has_walrus = any(isinstance(n, ast.NamedExpr) for n in ast.walk(stmt.test))
-                if not test_has_walrus and pre_ctx is not None and param_syms is not None:
+                if (
+                    not test_has_walrus
+                    and cur_pre is not None
+                    and pre_ctx is not None
+                    and param_syms is not None
+                ):
                     test_mod = collect_modified_vars(
                         [ast.Expr(value=stmt.test)],
                         alias_map=alias_map,
@@ -6050,10 +6099,12 @@ def _infer_stmts_impl(
                     exit_types.pop(tname, None)
                 if tname not in static_types or exit_st.get(tname) != static_types[tname]:
                     exit_st.pop(tname, None)
+            for_orelse_terminated = False
             if stmt.orelse:
                 orr = _sub(stmt.orelse, dict(loop_sizes), dict(exit_types), dict(exit_st))
                 if orr is None:
                     return None
+                for_orelse_terminated = orr.terminated
                 upper = upper.add(orr.bound.upper)
                 if not has_loop_exit(stmt.body):
                     lower = lower.add(orr.bound.lower)
@@ -6062,6 +6113,14 @@ def _infer_stmts_impl(
                 static_types = {k: v for k, v in exit_st.items() if orr.static_types.get(k) == v}
             else:
                 sizes, types, static_types = loop_sizes, exit_types, exit_st
+            if (
+                br.terminated
+                or for_orelse_terminated
+                or _stmts_may_return_or_raise(stmt.body)
+                or _stmts_may_return_or_raise(stmt.orelse)
+            ):
+                cur_pre = None
+                cur_unbounded = frozenset()
         elif isinstance(stmt, ast.AsyncFor):
             hints.append(
                 Hint(
@@ -6141,16 +6200,26 @@ def _infer_stmts_impl(
                     lower = lower.add(w_iters.lower.mul(test_c.lower.add(br.bound.lower)))
                 except InvalidSpecError:
                     pass
+            while_orelse_terminated = False
             if stmt.orelse:
                 orr = _sub(stmt.orelse, dict(loop_sizes), dict(loop_types), dict(loop_st))
                 if orr is None:
                     return None
+                while_orelse_terminated = orr.terminated
                 upper = upper.add(orr.bound.upper)
                 sizes = _merge_var_sizes(loop_sizes, orr.sizes)
                 types = {k: v for k, v in loop_types.items() if orr.types.get(k) == v}
                 static_types = {k: v for k, v in loop_st.items() if orr.static_types.get(k) == v}
             else:
                 sizes, types, static_types = loop_sizes, loop_types, loop_st
+            if (
+                br.terminated
+                or while_orelse_terminated
+                or _stmts_may_return_or_raise(stmt.body)
+                or _stmts_may_return_or_raise(stmt.orelse)
+            ):
+                cur_pre = None
+                cur_unbounded = frozenset()
         elif isinstance(stmt, (ast.With, ast.AsyncWith)):
             with_mod: set[str] = set()
             for item in stmt.items:
@@ -6323,6 +6392,16 @@ def _infer_stmts_impl(
                     return _StmtFlowResult(
                         CostBound(upper, lower), sizes, types, static_types, True, None, frozenset()
                     )
+            if (
+                br.terminated
+                or any(
+                    _stmts_may_return_or_raise(s_seq)
+                    for s_seq in (stmt.body, stmt.orelse, stmt.finalbody)
+                )
+                or any(_stmts_may_return_or_raise(h.body) for h in stmt.handlers)
+            ):
+                cur_pre = None
+                cur_unbounded = frozenset()
         elif isinstance(stmt, ast.Match):
             sc = _ec(stmt.subject)
             if sc is None:
@@ -6427,6 +6506,9 @@ def _infer_stmts_impl(
                     callgraph=callgraph,
                     stubs=stubs,
                 )
+            if any(_stmts_may_return_or_raise(case.body) for case in stmt.cases):
+                cur_pre = None
+                cur_unbounded = frozenset()
         elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
             for dec in stmt.decorator_list:
                 dc = _ec(dec)

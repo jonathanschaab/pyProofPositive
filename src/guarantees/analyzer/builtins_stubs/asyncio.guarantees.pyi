@@ -1,5 +1,6 @@
 """Bundled guarantees stubs for asyncio."""
 
+@read_only
 @non_blocking
 @no_io
 @no_raise(allowed=(ValueError, TypeError, asyncio.CancelledError))

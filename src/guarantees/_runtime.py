@@ -975,7 +975,17 @@ def _build_wrapper(
                             raise pending
                         yield item
                 finally:
-                    await agen.aclose()
+                    close_pending: GuaranteeViolationError | None = None
+                    try:
+                        await agen.aclose()
+                    except GeneratorExit:
+                        raise
+                    except BaseException as exc:  # noqa: BLE001
+                        close_pending = _check_exc(exc, arg_map)
+                        if close_pending is None:
+                            raise
+                    if close_pending is not None:
+                        raise close_pending
 
             return _agen()
 

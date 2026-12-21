@@ -180,6 +180,7 @@ def ord(c: str, /) -> int: ...
 @complexity(O("1"))
 def chr(i: int, /) -> str: ...
 
+@read_only
 @nondeterministic
 @no_io
 @terminates
@@ -194,6 +195,7 @@ def repr(x: object, /) -> str: ...
 @complexity(O("1"))
 def callable(x: object, /) -> bool: ...
 
+@read_only
 @nondeterministic
 @no_io
 @non_blocking
@@ -202,6 +204,7 @@ def callable(x: object, /) -> bool: ...
 @complexity(O("1"))
 def id(x: object, /) -> int: ...
 
+@read_only
 @nondeterministic
 @no_io
 @non_blocking

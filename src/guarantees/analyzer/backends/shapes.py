@@ -2444,25 +2444,55 @@ def _dim_product(dims: tuple[Any, ...]) -> Any:
     return acc
 
 
-def _eval_dim_bool(node: ast.AST, ctx: _ShapeContext) -> Any | None:
+def _eval_dim_bool_with_divs(node: ast.AST, ctx: _ShapeContext) -> tuple[Any, list[Any]] | None:
     z3 = require_z3()
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
-        inner = _eval_dim_bool(node.operand, ctx)
-        return z3.Not(inner) if inner is not None else None
-    if isinstance(node, ast.BoolOp):
-        parts = [_eval_dim_bool(v, ctx) for v in node.values]
-        if any(p is None for p in parts):
+        inner = _eval_dim_bool_with_divs(node.operand, ctx)
+        if inner is None:
             return None
-        return z3.And(*parts) if isinstance(node.op, ast.And) else z3.Or(*parts)
+        inner_c, inner_divs = inner
+        return (z3.Not(inner_c), inner_divs)
+    if isinstance(node, ast.BoolOp) and node.values:
+        is_and = isinstance(node.op, ast.And)
+        prev_conds: list[Any] = []
+        divs: list[Any] = []
+        for value in node.values:
+            part = _eval_dim_bool_with_divs(value, ctx)
+            if part is None:
+                return None
+            part_c, part_divs = part
+            if part_divs:
+                if prev_conds:
+                    if is_and:
+                        guard = prev_conds[0] if len(prev_conds) == 1 else z3.And(*prev_conds)
+                    else:
+                        neg_prev = [z3.Not(p) for p in prev_conds]
+                        guard = neg_prev[0] if len(neg_prev) == 1 else z3.And(*neg_prev)
+                    divs.extend(z3.Implies(guard, d_clause) for d_clause in part_divs)
+                else:
+                    divs.extend(part_divs)
+            prev_conds.append(part_c)
+        if len(prev_conds) == 1:
+            cond = prev_conds[0]
+        else:
+            cond = z3.And(*prev_conds) if is_and else z3.Or(*prev_conds)
+        return (cond, divs)
     if isinstance(node, ast.Compare) and node.ops:
         try:
+            local_divs: list[Any] = []
             left = ctx._eval_dim_ast(
-                node.left, allow_create=False, forbidden_names=ctx.param_names
+                node.left,
+                allow_create=False,
+                forbidden_names=ctx.param_names,
+                div_checks=local_divs,
             )
             clauses: list[Any] = []
             for op, comp in zip(node.ops, node.comparators):
                 right = ctx._eval_dim_ast(
-                    comp, allow_create=False, forbidden_names=ctx.param_names
+                    comp,
+                    allow_create=False,
+                    forbidden_names=ctx.param_names,
+                    div_checks=local_divs,
                 )
                 if isinstance(op, ast.Eq):
                     clauses.append(left == right)
@@ -2479,10 +2509,21 @@ def _eval_dim_bool(node: ast.AST, ctx: _ShapeContext) -> Any | None:
                 else:
                     return None
                 left = right
-            return clauses[0] if len(clauses) == 1 else z3.And(*clauses)
+            cmp_cond = clauses[0] if len(clauses) == 1 else z3.And(*clauses)
+            div_clauses = [d != 0 for d in local_divs]
+            return (cmp_cond, div_clauses)
         except ValueError:
             return None
     return None
+
+
+def _eval_dim_bool(node: ast.AST, ctx: _ShapeContext) -> Any | None:
+    z3 = require_z3()
+    res = _eval_dim_bool_with_divs(node, ctx)
+    if res is None:
+        return None
+    cond, divs = res
+    return z3.And(cond, *divs) if divs else cond
 
 
 def _dedupe_hints(hints: list[Hint]) -> list[Hint]:

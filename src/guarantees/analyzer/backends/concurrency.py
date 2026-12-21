@@ -2156,9 +2156,13 @@ def _join_lock_state(a: _LockState, b: _LockState) -> _LockState:
     new_min = {k: min(a_min.get(k, 0), b_min.get(k, 0)) for k in all_keys}
     new_max = {k: max(a_max.get(k, 0), b_max.get(k, 0)) for k in all_keys}
 
-    la: dict[str, frozenset[str]] = dict(a.lock_aliases)
-    for k, v in b.lock_aliases:
-        la[k] = la.get(k, frozenset()) | v
+    a_la = dict(a.lock_aliases)
+    b_la = dict(b.lock_aliases)
+    la: dict[str, frozenset[str]] = {
+        k: a_la.get(k, frozenset({_DYNAMIC_SENTINEL}))
+        | b_la.get(k, frozenset({_DYNAMIC_SENTINEL}))
+        for k in set(a_la) | set(b_la)
+    }
 
     sa: dict[str, frozenset[str]] = dict(a.shared_aliases)
     for k, v in b.shared_aliases:
@@ -3908,8 +3912,13 @@ def _analyze_fn_concurrency(
         out_min.update(new_min)
         out_max.clear()
         out_max.update(new_max)
-        for k, v in b_la.items():
-            out_la[k] = out_la.get(k, frozenset()) | v
+        new_la = {
+            k: out_la.get(k, frozenset({_DYNAMIC_SENTINEL}))
+            | b_la.get(k, frozenset({_DYNAMIC_SENTINEL}))
+            for k in set(out_la) | set(b_la)
+        }
+        out_la.clear()
+        out_la.update(new_la)
         for k, v in b_sa.items():
             out_sa[k] = out_sa.get(k, frozenset()) | v
 

@@ -2825,7 +2825,30 @@ class _FnEffectAnalyzer:
             and recv_val is not None
             and recv_val.inferred_type is not None
         ):
-            canonical = f"{recv_val.inferred_type}.{call.func.attr}"
+            inferred = recv_val.inferred_type
+            candidate = f"{inferred}.{call.func.attr}"
+            if (
+                candidate not in _RECEIVER_ONLY_MUTATORS
+                and candidate not in self.callgraph.canonical_to_key
+                and candidate not in self.callgraph.functions
+                and self.stubs.lookup(candidate) is None
+            ):
+                root_cls = inferred.split(".", 1)[0]
+                t_ref = self.scope.resolve_name(root_cls, scope_id)
+                if t_ref.kind == "import" and t_ref.canonical:
+                    qualified = f"{t_ref.canonical}{inferred[len(root_cls):]}.{call.func.attr}"
+                else:
+                    qualified = f"{self.mod.module_name}.{inferred}.{call.func.attr}"
+                if (
+                    qualified in self.callgraph.canonical_to_key
+                    or qualified in self.callgraph.functions
+                    or self.stubs.lookup(qualified) is not None
+                ):
+                    canonical = qualified
+                else:
+                    canonical = candidate
+            else:
+                canonical = candidate
 
         # Check order-sensitive set/frozenset operations.
         self._check_set_order_call(canonical, call, recv_val, arg_vals, loc)
